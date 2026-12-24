@@ -1,0 +1,16 @@
+"$schema" = "schemas/schema.json"
+
+[[permission]]
+identifier = "allow-query-v1-start"
+description = "Allow starting a versioned query_v1 streaming task on the main window"
+commands.allow = ["query_v1_start"]
+
+[[permission]]
+identifier = "allow-query-v1-ack"
+description = "Allow sending cumulative credit ACK for an owned query_v1 task"
+commands.allow = ["query_v1_ack"]
+
+[[permission]]
+identifier = "allow-query-v1-cancel"
+description = "Allow cancelling an owned query_v1 task"
+commands.allow = ["query_v1_cancel"]

@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="320" viewBox="0 0 960 320" fill="none">
+  <defs>
+    <linearGradient id="bg-dark" x1="0" y1="0" x2="960" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D0E12"/>
+      <stop offset="100%" stop-color="#11131A"/>
+    </linearGradient>
+    <radialGradient id="banner-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(328 164) rotate(10) scale(340 160)">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0D0E12" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="d-tile-bg" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1C202D"/>
+      <stop offset="52%" stop-color="#12141B"/>
+      <stop offset="100%" stop-color="#0B0C10"/>
+    </linearGradient>
+    <radialGradient id="d-ambient-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(302 316) rotate(132) scale(240 220)">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.34"/>
+      <stop offset="58%" stop-color="#4F46E5" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0D0E12" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="d-tile-rim" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="42%" stop-color="#64748B" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.38"/>
+    </linearGradient>
+    <linearGradient id="d-frame-grad" x1="150" y1="126" x2="338" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="56%" stop-color="#E8ECF4"/>
+      <stop offset="100%" stop-color="#C1CADB"/>
+    </linearGradient>
+    <linearGradient id="d-leg-grad" x1="264" y1="274" x2="366" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B8FF9"/>
+      <stop offset="46%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <linearGradient id="d-leg-shadow" x1="280" y1="290" x2="280" y2="334" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#07080D" stop-opacity="0.58"/>
+      <stop offset="55%" stop-color="#07080D" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#07080D" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="d-rivet-dome" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(267 266) rotate(48) scale(21)">
+      <stop offset="0%" stop-color="#E0E7FF"/>
+      <stop offset="32%" stop-color="#818CF8"/>
+      <stop offset="72%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#312E81"/>
+    </radialGradient>
+    <clipPath id="d-squircle-clip">
+      <rect x="24" y="24" width="464" height="464" rx="108"/>
+    </clipPath>
+    <clipPath id="d-leg-clip">
+      <path d="M 248 274 L 304 274 L 365 369 C 370 377 364.5 384 355 384 L 311 384 C 305.5 384 300.5 381 297.5 376.2 L 246 296 L 248 274 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Background -->
+  <rect width="960" height="320" rx="20" fill="url(#bg-dark)"/>
+  <rect width="960" height="320" rx="20" fill="url(#banner-glow)"/>
+  <rect x="0.75" y="0.75" width="958.5" height="318.5" rx="19.25" stroke="#222736" stroke-width="1.5"/>
+
+  <!-- Optically Centered Lockup: Icon (156x156) + Wordmark -->
+  <g transform="translate(232, 74) scale(0.336)">
+    <g clip-path="url(#d-squircle-clip)">
+      <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#d-tile-bg)"/>
+      <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#d-ambient-glow)"/>
+      <rect x="44" y="44" width="424" height="424" rx="88" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="2"/>
+      <circle cx="88" cy="88" r="4" fill="#FFFFFF" fill-opacity="0.08"/>
+      <circle cx="424" cy="88" r="4" fill="#FFFFFF" fill-opacity="0.08"/>
+      <circle cx="88" cy="424" r="4" fill="#FFFFFF" fill-opacity="0.08"/>
+      <circle cx="424" cy="424" r="4" fill="#818CF8" fill-opacity="0.18"/>
+    </g>
+    <rect x="25" y="25" width="462" height="462" rx="107" stroke="url(#d-tile-rim)" stroke-width="3"/>
+
+    <path d="M 248 274 L 304 274 L 365 369 C 370 377 364.5 384 355 384 L 311 384 C 305.5 384 300.5 381 297.5 376.2 L 246 296 L 248 274 Z" fill="url(#d-leg-grad)"/>
+    <g clip-path="url(#d-leg-clip)">
+      <rect x="236" y="286" width="120" height="56" fill="url(#d-leg-shadow)"/>
+    </g>
+    <path fill-rule="evenodd" clip-rule="evenodd"
+          d="M 164 128 L 280 128 C 326.39 128 364 165.61 364 212 C 364 258.39 326.39 296 280 296 L 198 296 L 198 368 C 198 376.84 190.84 384 182 384 L 160 384 C 151.16 384 144 376.84 144 368 L 144 148 C 144 136.95 152.95 128 164 128 Z M 198 178 L 198 246 L 278 246 C 296.78 246 312 230.78 312 212 C 312 193.22 296.78 178 278 178 L 198 178 Z"
+          fill="url(#d-frame-grad)"/>
+    <circle cx="271" cy="271" r="16.5" fill="#12141C"/>
+    <circle cx="271" cy="271" r="12" fill="url(#d-rivet-dome)"/>
+    <circle cx="271" cy="271" r="11.2" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="1"/>
+  </g>
+
+  <!-- Wordmark + Crisp Tagline -->
+  <text x="434" y="172" fill="#F1F3F8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="88" font-weight="600" letter-spacing="-2.4">Rivet</text>
+  <text x="438" y="212" fill="#8B93A5" font-family="'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="16" font-weight="500" letter-spacing="3.0">MODERN DATABASE CLIENT</text>
+</svg>

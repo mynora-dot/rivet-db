@@ -1,0 +1,37 @@
+[package]
+name = "rivet-db"
+version = "0.0.1"
+description = "Rivet Phase 0 / Spike 1 — Secure IPC, Bounded Channel Streaming & SQLite Worker"
+authors = ["Rivet Contributors"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "rivet_db_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "postgres",
+  "bigdecimal",
+  "uuid",
+  "chrono",
+  "json",
+] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+bigdecimal = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+
+[dev-dependencies]
+tempfile = "3"

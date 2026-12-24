@@ -1,0 +1,42 @@
+name: Phase 0 — Spike 1 (Windows + macOS)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  spike-1:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck & build frontend
+        run: pnpm build
+
+      - name: Run Rust Spike 1 tests (stream, cancel, acl)
+        working-directory: src-tauri
+        run: cargo test --locked -- --nocapture
+
+      - name: Verify Tauri binary builds
+        working-directory: src-tauri
+        run: cargo check --locked --bins

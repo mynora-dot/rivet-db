@@ -1,0 +1,164 @@
+import { Channel, invoke } from '@tauri-apps/api/core';
+import type { CancelAck, TerminalStatus } from '../ipc';
+
+export const QUERY_PROTOCOL_VERSION = 1 as const;
+
+export type ErrorCode =
+  | 'FORBIDDEN'
+  | 'INVALID_REQUEST'
+  | 'INVALID_SQL'
+  | 'SQL_PARSE_FAILED'
+  | 'SQL_WRITE_BLOCKED'
+  | 'MULTI_STATEMENT_BLOCKED'
+  | 'DANGEROUS_SQL_CONFIRMATION_REQUIRED'
+  | 'STALE_GENERATION'
+  | 'TASK_NOT_FOUND'
+  | 'INVALID_ACK'
+  | 'TASK_TERMINAL'
+  | 'ACK_TIMEOUT'
+  | 'CANCEL_NOT_SUPPORTED'
+  | 'CANCEL_SIGNAL_FAILED'
+  | 'CONNECTION_FAILED'
+  | 'CONNECTION_CLOSED'
+  | 'CREDENTIAL_STORE_UNAVAILABLE'
+  | 'CREDENTIAL_NOT_FOUND'
+  | 'INVALID_URI'
+  | 'UNSUPPORTED_ENGINE'
+  | 'UNSUPPORTED_CAPABILITY'
+  | 'TYPE_RANGE'
+  | 'PRECISION_LOSS'
+  | 'UNSUPPORTED_VALUE'
+  | 'CONFLICT'
+  | 'PII_REVEAL_DENIED'
+  | 'EXPORT_PATH_DENIED'
+  | 'IMPORT_PARSE_FAILED'
+  | 'IMPORT_CONFLICT'
+  | 'MIGRATION_INVALID'
+  | 'AUDIT_WRITE_FAILED'
+  | 'INTERNAL';
+
+export interface ApiErrorShape {
+  code: ErrorCode;
+  message: string;
+  requestId: string;
+  details?: Record<string, unknown>;
+}
+
+export type FloatSpecial = 'NaN' | 'PositiveInfinity' | 'NegativeInfinity';
+
+export type ValueEnvelopeV2 =
+  | { kind: 'null'; nullable: boolean }
+  | { kind: 'int64'; text: string; signed: boolean }
+  | { kind: 'uInt64'; text: string }
+  | { kind: 'decimal'; text: string; precision: number | null; scale: number | null }
+  | { kind: 'float64'; text: string; special: FloatSpecial | null; precisionUnknown: boolean }
+  | { kind: 'text'; text: string }
+  | { kind: 'uuid'; text: string }
+  | { kind: 'timestamp'; text: string; offsetMinutes: number | null }
+  | { kind: 'json'; text: string; binary: boolean }
+  | { kind: 'blob'; byteLen: number; previewHex: string; truncated: boolean };
+
+export type PageMode = 'offset' | 'keyset';
+
+export interface PageRequest {
+  mode: PageMode;
+  limit: number;
+  cursor?: string | null;
+}
+
+export interface QueryRequest {
+  protocolVersion: typeof QUERY_PROTOCOL_VERSION;
+  connId: string;
+  generation: number;
+  ownerId: string;
+  sql: string;
+  page: PageRequest;
+  readOnly: boolean;
+  ackTimeoutMs?: number;
+  maxRowsPerChunk?: number;
+}
+
+export interface QueryV1StartResponse {
+  protocolVersion: typeof QUERY_PROTOCOL_VERSION;
+  taskId: string;
+  connId: string;
+  generation: number;
+  maxInFlight: number;
+  maxRowsPerChunk: number;
+  maxChunkBytes: number;
+}
+
+export interface QueryV1AckRequest {
+  protocolVersion: typeof QUERY_PROTOCOL_VERSION;
+  taskId: string;
+  connId: string;
+  generation: number;
+  ownerId: string;
+  ackSeq: number;
+}
+
+export interface QueryV1AckResponse {
+  protocolVersion: typeof QUERY_PROTOCOL_VERSION;
+  taskId: string;
+  acceptedSeq: number;
+  inFlight: number;
+}
+
+export interface QueryV1CancelRequest {
+  protocolVersion: typeof QUERY_PROTOCOL_VERSION;
+  taskId: string;
+  connId: string;
+  generation: number;
+  ownerId: string;
+  reason?: string;
+}
+
+export type QueryStreamEventV1 =
+  | {
+      event: 'chunk';
+      protocolVersion: typeof QUERY_PROTOCOL_VERSION;
+      taskId: string;
+      connId: string;
+      connGeneration: number;
+      seq: number;
+      columns: string[];
+      rows: ValueEnvelopeV2[][];
+      byteSize: number;
+    }
+  | {
+      event: 'terminal';
+      protocolVersion: typeof QUERY_PROTOCOL_VERSION;
+      taskId: string;
+      connId: string;
+      connGeneration: number;
+      status: TerminalStatus;
+      totalRows: number;
+      totalChunks: number;
+      reason?: string | null;
+    };
+
+export interface QueryV1CancelAck {
+  protocolVersion: typeof QUERY_PROTOCOL_VERSION;
+  taskId: string;
+  state: CancelAck['state'];
+}
+
+export async function startQueryV1(
+  request: QueryRequest,
+  onEvent: (event: QueryStreamEventV1) => void,
+): Promise<QueryV1StartResponse> {
+  const channel = new Channel<QueryStreamEventV1>();
+  channel.onmessage = onEvent;
+  return invoke<QueryV1StartResponse>('query_v1_start', {
+    request,
+    onEvent: channel,
+  });
+}
+
+export async function ackQueryV1(request: QueryV1AckRequest): Promise<QueryV1AckResponse> {
+  return invoke<QueryV1AckResponse>('query_v1_ack', { request });
+}
+
+export async function cancelQueryV1(request: QueryV1CancelRequest): Promise<QueryV1CancelAck> {
+  return invoke<QueryV1CancelAck>('query_v1_cancel', { request });
+}

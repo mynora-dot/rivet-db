@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <!-- Base Obsidian Squircle Surface -->
+    <linearGradient id="tile-bg" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1C202D"/>
+      <stop offset="52%" stop-color="#12141B"/>
+      <stop offset="100%" stop-color="#0B0C10"/>
+    </linearGradient>
+
+    <!-- Subtle Indigo Ambient Glow behind the Rivet Hinge -->
+    <radialGradient id="ambient-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(302 316) rotate(132) scale(240 220)">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.32"/>
+      <stop offset="58%" stop-color="#4F46E5" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0D0E12" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle Top-Left Anodized Sheen -->
+    <radialGradient id="top-sheen" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(148 64) rotate(52) scale(280 180)">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Outer Rim Precision Highlight -->
+    <linearGradient id="tile-rim" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="42%" stop-color="#64748B" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.38"/>
+    </linearGradient>
+
+    <!-- Brushed Platinum-White for Primary R Frame -->
+    <linearGradient id="frame-grad" x1="150" y1="126" x2="338" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="56%" stop-color="#E8ECF4"/>
+      <stop offset="100%" stop-color="#C1CADB"/>
+    </linearGradient>
+
+    <!-- Vibrant Restrained Indigo for Fastened Leg -->
+    <linearGradient id="leg-grad" x1="264" y1="274" x2="366" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B8FF9"/>
+      <stop offset="46%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+
+    <!-- Overlap Cast Shadow of Upper Frame onto Indigo Leg -->
+    <linearGradient id="leg-overlap-shadow" x1="280" y1="290" x2="280" y2="334" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#07080D" stop-opacity="0.58"/>
+      <stop offset="55%" stop-color="#07080D" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#07080D" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Precision Machined Indigo Rivet Dome -->
+    <radialGradient id="rivet-dome" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(267 266) rotate(48) scale(21)">
+      <stop offset="0%" stop-color="#E0E7FF"/>
+      <stop offset="32%" stop-color="#818CF8"/>
+      <stop offset="72%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#312E81"/>
+    </radialGradient>
+
+    <!-- Drop Shadow for Mark Depth -->
+    <filter id="mark-shadow" x="100" y="100" width="320" height="330" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#050608" flood-opacity="0.58"/>
+    </filter>
+
+    <clipPath id="squircle-clip">
+      <rect x="24" y="24" width="464" height="464" rx="108"/>
+    </clipPath>
+
+    <clipPath id="leg-clip">
+      <path d="M 248 274
+               L 304 274
+               L 365 369
+               C 370 377 364.5 384 355 384
+               L 311 384
+               C 305.5 384 300.5 381 297.5 376.2
+               L 246 296
+               L 248 274 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- App Icon Base Squircle -->
+  <g clip-path="url(#squircle-clip)">
+    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#tile-bg)"/>
+    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#ambient-glow)"/>
+    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#top-sheen)"/>
+
+    <!-- Subtle Recessed Inner Chamfer Frame -->
+    <rect x="44" y="44" width="424" height="424" rx="88" stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="1.5"/>
+
+    <!-- Subtle Precision Corner Micro-Rivets -->
+    <circle cx="88" cy="88" r="4" fill="#FFFFFF" fill-opacity="0.08"/>
+    <circle cx="424" cy="88" r="4" fill="#FFFFFF" fill-opacity="0.08"/>
+    <circle cx="88" cy="424" r="4" fill="#FFFFFF" fill-opacity="0.08"/>
+    <circle cx="424" cy="424" r="4" fill="#818CF8" fill-opacity="0.18"/>
+  </g>
+
+  <!-- Crisp Outer Precision Rim -->
+  <rect x="25" y="25" width="462" height="462" rx="107" stroke="url(#tile-rim)" stroke-width="2"/>
+
+  <!-- Main Rivet Architectural Monogram -->
+  <g filter="url(#mark-shadow)">
+    <!-- 1. Indigo Fastened Diagonal Leg (cleanly tucked under upper plate, matched 52px optical width) -->
+    <path d="M 248 274
+             L 304 274
+             L 365 369
+             C 370 377 364.5 384 355 384
+             L 311 384
+             C 305.5 384 300.5 381 297.5 376.2
+             L 246 296
+             L 248 274 Z"
+          fill="url(#leg-grad)"/>
+
+    <!-- Subtle cast shadow from upper silver plate onto the indigo leg -->
+    <g clip-path="url(#leg-clip)">
+      <rect x="236" y="286" width="120" height="56" fill="url(#leg-overlap-shadow)"/>
+    </g>
+
+    <!-- 2. Upper Monolithic Silver-White P-Frame -->
+    <path fill-rule="evenodd" clip-rule="evenodd"
+          d="M 164 128
+             L 280 128
+             C 326.39 128 364 165.61 364 212
+             C 364 258.39 326.39 296 280 296
+             L 198 296
+             L 198 368
+             C 198 376.84 190.84 384 182 384
+             L 160 384
+             C 151.16 384 144 376.84 144 368
+             L 144 148
+             C 144 136.95 152.95 128 164 128 Z
+             M 198 178
+             L 198 246
+             L 278 246
+             C 296.78 246 312 230.78 312 212
+             C 312 193.22 296.78 178 278 178
+             L 198 178 Z"
+          fill="url(#frame-grad)"/>
+
+    <!-- 3. Signature Precision Machined Rivet Fastener seated flush inside the middle bar (271, 271) -->
+    <circle cx="271" cy="271" r="16.5" fill="#12141C"/>
+    <circle cx="271" cy="271" r="12" fill="url(#rivet-dome)"/>
+    <circle cx="271" cy="271" r="11.2" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="1"/>
+  </g>
+</svg>

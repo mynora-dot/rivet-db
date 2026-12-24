@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-capability",
+  "description": "Minimal capability matrix for Rivet Spike 1 main window only",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "allow-task-start",
+    "allow-task-ack",
+    "allow-task-cancel",
+    "allow-spike-dataset-info",
+    "allow-query-v1-start",
+    "allow-query-v1-ack",
+    "allow-query-v1-cancel"
+  ]
+}

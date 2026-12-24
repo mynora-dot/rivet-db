@@ -1,0 +1,82 @@
+name: Rivet CI (Windows + macOS)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  ci:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check Rust formatting
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Check Tauri binary target
+        working-directory: src-tauri
+        run: cargo check --locked --bins
+
+      - name: Run Rust unit & integration tests (CI-safe without live PG/MySQL)
+        working-directory: src-tauri
+        run: cargo test --locked -- --nocapture
+
+      - name: Install frontend dependencies (macOS)
+        if: runner.os != 'Windows'
+        run: pnpm install --frozen-lockfile
+
+      - name: Install frontend dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: pnpm.cmd install --frozen-lockfile
+
+      - name: TypeScript strict typecheck (macOS)
+        if: runner.os != 'Windows'
+        run: pnpm exec tsc --noEmit
+
+      - name: TypeScript strict typecheck (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: pnpm.cmd exec tsc --noEmit
+
+      - name: Frontend unit & benchmark tests (macOS)
+        if: runner.os != 'Windows'
+        run: pnpm test
+
+      - name: Frontend unit & benchmark tests (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: pnpm.cmd test
+
+      - name: Production Vite build (macOS)
+        if: runner.os != 'Windows'
+        run: pnpm build
+
+      - name: Production Vite build (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: pnpm.cmd build

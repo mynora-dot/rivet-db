@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="m-frame" x1="48" y1="24" x2="188" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="m-leg" x1="126" y1="142" x2="212" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B8FF9"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <radialGradient id="m-rivet" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(136 136) rotate(48) scale(18)">
+      <stop offset="0%" stop-color="#E0E7FF"/>
+      <stop offset="40%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Indigo Fastened Diagonal Leg -->
+  <path d="M 121 142
+           L 166 142
+           L 215 218
+           C 219 224.5 214.5 230 207 230
+           L 172 230
+           C 167.5 230 163.5 227.6 161 223.8
+           L 120 160
+           L 121 142 Z"
+        fill="url(#m-leg)"/>
+
+  <!-- Monolithic Geometric R Frame -->
+  <path fill-rule="evenodd" clip-rule="evenodd"
+        d="M 54 26
+           L 146 26
+           C 183 26 213 56 213 93
+           C 213 130 183 160 146 160
+           L 81 160
+           L 81 217
+           C 81 224.18 75.18 230 68 230
+           L 51 230
+           C 43.82 230 38 224.18 38 217
+           L 38 42
+           C 38 33.16 45.16 26 54 26 Z
+           M 81 66
+           L 81 120
+           L 145 120
+           C 159.91 120 172 107.91 172 93
+           C 172 78.09 159.91 66 145 66
+           L 81 66 Z"
+        fill="url(#m-frame)"/>
+
+  <!-- Precision Machined Rivet Fastener Pivot -->
+  <circle cx="139" cy="140" r="13.5" fill="#0D0E12"/>
+  <circle cx="139" cy="140" r="9.6" fill="url(#m-rivet)"/>
+</svg>
