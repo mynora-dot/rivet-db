@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { DatasetInfo, getSpikeDatasetInfo } from './ipc';
 import { ackQueryV1, QUERY_PROTOCOL_VERSION, startQueryV1 } from './ipc/query_v1';
+import { UnlockProdModal } from './connection/UnlockProdModal';
 import { DataGrid } from './grid/DataGrid';
 import {
   buildKeysetPageRequest,
@@ -264,13 +265,17 @@ function App() {
   const activeTask = useWorkspaceStore(selectActiveTabTask);
   const modalStack = useWorkspaceStore((s) => s.security.modalStack);
   const aiEnabled = useWorkspaceStore((s) => s.security.aiEnabled);
+  const capabilityByConnId = useWorkspaceStore((s) => s.security.capabilityByConnId);
+  const lastSecurityNotice = useWorkspaceStore((s) => s.security.lastSecurityNotice);
 
   const openTab = useWorkspaceStore((s) => s.openTab);
   const selectConnection = useWorkspaceStore((s) => s.selectConnection);
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
   const closeTab = useWorkspaceStore((s) => s.closeTab);
+  const openModal = useWorkspaceStore((s) => s.openModal);
   const toggleCommandPalette = useWorkspaceStore((s) => s.toggleCommandPalette);
   const closeTopModal = useWorkspaceStore((s) => s.closeTopModal);
+  const revokeConnectionCapability = useWorkspaceStore((s) => s.revokeConnectionCapability);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -340,7 +345,21 @@ function App() {
   }, [activeConn?.id, activeTab, aiEnabled, closeTab, closeTopModal, modalStack, openTab, toggleCommandPalette]);
 
   const showCommandPalette = modalStack[modalStack.length - 1] === 'commandPalette';
+  const showUnlockModal = modalStack[modalStack.length - 1] === 'unlockProd';
   const envClass = activeConn ? `rv-env-${activeConn.environment.toLowerCase()}` : 'rv-env-dev';
+  const activeCap = activeConn ? capabilityByConnId[activeConn.id] : undefined;
+  const isProdUnlocked = Boolean(
+    activeConn &&
+      activeCap &&
+      !activeCap.revoked &&
+      activeCap.generation === activeGen &&
+      Date.now() < activeCap.expiresAtMs,
+  );
+  const effectiveReadOnly = activeConn
+    ? activeConn.environment === 'PROD'
+      ? !isProdUnlocked
+      : activeConn.readOnly
+    : true;
 
   return (
     <div className="rv-app">
@@ -353,7 +372,29 @@ function App() {
               <span className={`rv-env-dot ${envClass}`} />
               <span className="rv-truncate">{activeConn.name}</span>
               <span className={`rv-env-tag mono ${envClass}`}>{activeConn.environment}</span>
-              {activeConn.readOnly && <span className="rv-ro-pill mono">RO</span>}
+              {effectiveReadOnly ? (
+                <span className="rv-ro-pill mono">RO</span>
+              ) : (
+                <span className="rv-unlocked-pill mono">UNLOCKED</span>
+              )}
+              {activeConn.environment === 'PROD' &&
+                (isProdUnlocked ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => revokeConnectionCapability(activeConn.id)}
+                  >
+                    立即复锁
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => openModal('unlockProd')}
+                  >
+                    临时解锁
+                  </button>
+                ))}
             </div>
           )}
         </div>
@@ -459,7 +500,7 @@ function App() {
               <SqlConsole
                 tab={activeTab}
                 generation={activeGen}
-                readOnly={activeConn?.readOnly ?? true}
+                readOnly={effectiveReadOnly}
                 executeSignal={executeSignal}
               />
             ) : (
@@ -472,11 +513,23 @@ function App() {
       <footer className="rv-statusbar mono">
         <span>
           {activeConn ? `${activeConn.engine.toUpperCase()} · ${activeConn.database}` : '无活动连接'}
+          {lastSecurityNotice ? ` · ${lastSecurityNotice}` : ''}
         </span>
         <span>
-          Gen #{activeGen} · {activeTask ? `Task ${activeTask.status}` : 'Idle'}
+          Gen #{activeGen} · {effectiveReadOnly ? 'ReadOnly' : 'TempWrite'} ·{' '}
+          {activeTask ? `Task ${activeTask.status}` : 'Idle'}
         </span>
       </footer>
+
+      {showUnlockModal && activeConn && (
+        <UnlockProdModal
+          connId={activeConn.id}
+          connName={activeConn.name}
+          generation={activeGen}
+          ownerId={activeTab?.id ?? 'main'}
+          onClose={closeTopModal}
+        />
+      )}
 
       {showCommandPalette && (
         <div className="rv-modal-backdrop" onClick={closeTopModal}>

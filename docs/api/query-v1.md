@@ -72,3 +72,8 @@
 - 已通过 Rust/TS 线格式快照测试（`protocol_v1`）、Tauri command/permission/capability 二进制校验（`cargo check --locked --bins`）与 SQLite 100,000 行流式背压集成测试（`src-tauri/tests/query_v1.rs`）。
 - 10 秒 ACK 暂停期间 `rows_read` 保持静止且 `in_flight == 4`；重复 ACK、超前 ACK、跨 owner、跨 `connId`、过期 `generation`（`STALE_GENERATION`）与非法 `protocolVersion`（`INVALID_REQUEST`）均已通过负例回归。
 - SQLite 存储类 `REAL` 强制输出 `ValueEnvelopeV2::Float64 { precisionUnknown: true }`，禁止无提示精确回写。
+
+## 5. M2 PostgreSQL 与生产安全护栏扩展（2026-12-25）
+
+- 新增前端 IPC 镜像：`unlockProdConnection`（`conn_unlock_prod`）与 `parseConnectionUri`（`connection_parse_uri`）。
+- PostgreSQL 侧采用双层只读防线（`DefaultSqlGuard` + `SET TRANSACTION READ ONLY`）、独立 `control_pool` + `pg_cancel_backend` PID/用户/指纹/权限核验、`DefaultMaskingPolicy` 六类出口统一脱敏，以及 `SqliteAuditStore` 密文审计落库。

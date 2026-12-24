@@ -722,16 +722,22 @@ fn analyze_single_statement(
             })
         }
         "SET" | "RESET" | "USE" | "ATTACH" | "DETACH" | "VACUUM" | "REINDEX" | "GRANT"
-        | "REVOKE" | "RENAME" | "LOCK" | "UNLOCK" | "LOAD" => Ok(StatementAnalysis {
-            index,
-            kind: StatementKind::Set,
-            is_write: true,
-            is_ddl: matches!(first, "ATTACH" | "DETACH" | "GRANT" | "REVOKE" | "RENAME"),
-            has_where: false,
-            is_dangerous: false,
-            target_objects: Vec::new(),
-            summary: format!("session/admin statement ({first}) treated as write"),
-        }),
+        | "REVOKE" | "RENAME" | "LOCK" | "UNLOCK" | "LOAD" | "LISTEN" | "UNLISTEN" | "NOTIFY"
+        | "DISCARD" | "CLUSTER" | "CHECKPOINT" | "REFRESH" | "COMMENT" | "SECURITY" => {
+            Ok(StatementAnalysis {
+                index,
+                kind: StatementKind::Set,
+                is_write: true,
+                is_ddl: matches!(
+                    first,
+                    "ATTACH" | "DETACH" | "GRANT" | "REVOKE" | "RENAME" | "COMMENT" | "SECURITY"
+                ),
+                has_where: false,
+                is_dangerous: false,
+                target_objects: Vec::new(),
+                summary: format!("session/admin statement ({first}) treated as write"),
+            })
+        }
         other => Err(SqlGuardError::ParseFailed(format!(
             "unrecognized or unsupported SQL statement starting with '{other}'"
         ))),
@@ -842,6 +848,21 @@ fn analyze_select(
         });
     }
 
+    // In PostgreSQL, block well-known side-effecting admin/file/sequence functions in ReadOnly mode
+    if dialect == SqlDialect::Postgres && contains_pg_side_effect_function(tokens) {
+        return Ok(StatementAnalysis {
+            index,
+            kind: StatementKind::Select,
+            is_write: true,
+            is_ddl: false,
+            has_where: has_top_level_non_empty_where(tokens),
+            is_dangerous: false,
+            target_objects: Vec::new(),
+            summary: "SELECT invokes side-effecting PostgreSQL administrative/mutation function"
+                .into(),
+        });
+    }
+
     Ok(StatementAnalysis {
         index,
         kind: StatementKind::Select,
@@ -852,6 +873,41 @@ fn analyze_select(
         target_objects: Vec::new(),
         summary: "read-only SELECT query".into(),
     })
+}
+
+fn contains_pg_side_effect_function(tokens: &[Token]) -> bool {
+    for (idx, tok) in tokens.iter().enumerate() {
+        let name = match tok {
+            Token::Word(w) => w.as_str(),
+            Token::QuotedIdent(q) => q.as_str(),
+            _ => continue,
+        };
+        if !matches!(tokens.get(idx + 1), Some(Token::LParen)) {
+            continue;
+        }
+        let upper = name.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "PG_TERMINATE_BACKEND"
+                | "PG_CANCEL_BACKEND"
+                | "PG_RELOAD_CONF"
+                | "PG_ROTATE_LOGFILE"
+                | "PG_WRITE_FILE"
+                | "PG_FILE_WRITE"
+                | "PG_FILE_UNLINK"
+                | "PG_FILE_RENAME"
+                | "LO_IMPORT"
+                | "LO_EXPORT"
+                | "LO_UNLINK"
+                | "SETVAL"
+                | "NEXTVAL"
+                | "SET_CONFIG"
+                | "DBLINK_EXEC"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn analyze_with_cte(

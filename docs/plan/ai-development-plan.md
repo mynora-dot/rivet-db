@@ -557,7 +557,16 @@ M4 不与 v1.0 主线混做，后续应为每个模块单独创建 `T4-*` 任务
 | T1-06 | M1 | DONE | Antigravity | `WORKTREE-2026-12-25-sql-console-shortcuts-8of8-vite` |
 | T1-07 | M1 | DONE | Antigravity | `WORKTREE-2026-12-25-sqlite-100k-bench-theme-9of9-vitest` |
 | T1-08 | M1 | DONE | Antigravity | `WORKTREE-2026-12-25-m1-gate-ci-34rust-9vitest-vite` |
-| T2-01～T2-10 | M2 | TODO | unassigned | — |
+| T2-01 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-pg-pools-lease-backend-id` |
+| T2-02 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-pg-envelope-schema-hash-3of3` |
+| T2-03 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-pg-cancel-backend-37of37` |
+| T2-04 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-pg-readonly-sql-guard-dialect` |
+| T2-05 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-conn-unlock-prod-keyring-cap` |
+| T2-06 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-grid-commit-optimistic-40of40` |
+| T2-07 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-masking-policy-6-egresses-2of2` |
+| T2-08 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-audit-store-pg-ssh-ssl-refs-2of2` |
+| T2-09 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-pg-frontend-unlock-masking-11of11` |
+| T2-10 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-m2-gate-44rust-11vitest-clippy-vite` |
 | T3-01～T3-09 | M3 | TODO | unassigned | — |
 | T4-* | M4 | TODO | future ADR/task split | — |
 

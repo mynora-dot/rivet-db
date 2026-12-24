@@ -1,9 +1,16 @@
-use rivet_db_lib::api::protocol_v1::ValueEnvelopeV2;
-use rivet_db_lib::drivers::error::redact_connection_error;
+use rivet_db_lib::api::protocol_v1::{ErrorCode, FloatSpecial, ValueEnvelopeV2};
+use rivet_db_lib::api::schema::compute_stable_schema_hash;
+use rivet_db_lib::drivers::error::{redact_connection_error, DriverError};
+use rivet_db_lib::drivers::lease::{ConnectionRegistry, GenerationReason};
 use rivet_db_lib::drivers::postgres::{
-    encode_pg_blob, run_pg_high_precision_round_trip, PgRoundTripRecord, PostgresDriver,
+    encode_pg_blob, encode_pg_float, run_pg_high_precision_round_trip, PgRoundTripRecord,
+    PostgresDriver,
 };
-use rivet_db_lib::drivers::{DriverConnectionConfig, EngineDriver, EngineKind, RivetDriver};
+use rivet_db_lib::drivers::{
+    BackendIdentity, ColumnMeta, ConnectionGeneration, ConnectionLease, DriverConnectionConfig,
+    EngineDriver, EngineKind, RivetDriver, TableMeta,
+};
+use std::sync::Arc;
 
 #[test]
 fn postgres_driver_is_object_safe_and_redacts_secrets_from_errors() {
@@ -36,6 +43,122 @@ fn postgres_driver_is_object_safe_and_redacts_secrets_from_errors() {
         }
         other => panic!("expected Blob, got {other:?}"),
     }
+
+    // Verify special float values map through FloatSpecial (never raw JS Number)
+    assert_eq!(
+        encode_pg_float(f64::NAN),
+        ValueEnvelopeV2::Float64 {
+            text: "NaN".into(),
+            special: Some(FloatSpecial::NaN),
+            precision_unknown: false,
+        }
+    );
+    assert_eq!(
+        encode_pg_float(f64::INFINITY),
+        ValueEnvelopeV2::Float64 {
+            text: "Infinity".into(),
+            special: Some(FloatSpecial::PositiveInfinity),
+            precision_unknown: false,
+        }
+    );
+}
+
+#[test]
+fn postgres_schema_hash_is_order_independent_and_lease_enforces_generation() {
+    let t_orders = TableMeta {
+        schema: Some("public".into()),
+        name: "orders".into(),
+        columns: vec![
+            ColumnMeta {
+                name: "id".into(),
+                data_type: "int8".into(),
+                nullable: false,
+                is_primary_key: true,
+            },
+            ColumnMeta {
+                name: "total".into(),
+                data_type: "numeric".into(),
+                nullable: false,
+                is_primary_key: false,
+            },
+        ],
+    };
+    let t_users = TableMeta {
+        schema: Some("public".into()),
+        name: "users".into(),
+        columns: vec![ColumnMeta {
+            name: "id".into(),
+            data_type: "uuid".into(),
+            nullable: false,
+            is_primary_key: true,
+        }],
+    };
+
+    let h1 = compute_stable_schema_hash(EngineKind::Postgres, &[t_orders.clone(), t_users.clone()]);
+    let h2 = compute_stable_schema_hash(EngineKind::Postgres, &[t_users, t_orders]);
+    assert_eq!(
+        h1, h2,
+        "schema_hash must be deterministic regardless of table order"
+    );
+    assert!(h1.starts_with("postgres-2t-"));
+
+    // Lease & QueryLease generation mismatch returns STALE_GENERATION
+    let registry = ConnectionRegistry::new();
+    let driver = Arc::new(EngineDriver::Postgres(PostgresDriver::new()));
+    let lease = registry
+        .register(
+            DriverConnectionConfig {
+                conn_id: "pg-prod-1".into(),
+                engine: EngineKind::Postgres,
+                host: Some("db.internal".into()),
+                port: Some(5432),
+                database: "orders".into(),
+                username: Some("ro_user".into()),
+                credential_ref: Some("keyring://db-password/pg-prod-1".into()),
+                ephemeral_uri: None,
+                read_only: true,
+            },
+            driver,
+        )
+        .unwrap();
+
+    let ql = registry
+        .lease_query_with_backend(
+            "pg-prod-1",
+            "task-pg-1",
+            1,
+            Some(BackendIdentity {
+                server_instance: "2026-12-25T00:00:00Z".into(),
+                process_id: Some(4242),
+                fingerprint: "pgfp:1234567890abcdef".into(),
+            }),
+        )
+        .expect("gen 1 query lease should succeed");
+    assert_eq!(ql.connection, lease);
+    assert_eq!(ql.backend.as_ref().and_then(|b| b.process_id), Some(4242));
+
+    let next_gen = registry
+        .bump_generation("pg-prod-1", GenerationReason::Reconnect)
+        .unwrap();
+    assert_eq!(next_gen, ConnectionGeneration(2));
+
+    let stale = registry
+        .validate_lease(&ConnectionLease {
+            conn_id: "pg-prod-1".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::StaleGeneration);
+
+    // Closed / unregistered connection lease returns ConnectionClosed on PostgresDriver
+    let pg = PostgresDriver::new();
+    let err = pg
+        .validate_lease(&ConnectionLease {
+            conn_id: "missing-pg".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .unwrap_err();
+    assert!(matches!(err, DriverError::ConnectionClosed(_)));
 }
 
 #[tokio::test]

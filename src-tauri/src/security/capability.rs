@@ -13,6 +13,66 @@ pub const MAX_CAPABILITY_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CapabilityScopeDto {
+    pub grid_write: bool,
+    pub sql_write: bool,
+    pub ddl: bool,
+    pub import: bool,
+    pub export_unmasked: bool,
+}
+
+impl From<CapabilityScope> for CapabilityScopeDto {
+    fn from(s: CapabilityScope) -> Self {
+        Self {
+            grid_write: s.grid_write,
+            sql_write: s.sql_write,
+            ddl: s.ddl,
+            import: s.import,
+            export_unmasked: s.export_unmasked,
+        }
+    }
+}
+
+impl From<CapabilityScopeDto> for CapabilityScope {
+    fn from(s: CapabilityScopeDto) -> Self {
+        Self {
+            grid_write: s.grid_write,
+            sql_write: s.sql_write,
+            ddl: s.ddl,
+            import: s.import,
+            export_unmasked: s.export_unmasked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnlockProdRequest {
+    pub conn_id: String,
+    pub generation: u64,
+    pub owner_id: String,
+    pub reason: String,
+    pub ticket: String,
+    pub reauth_token: String,
+    #[serde(default)]
+    pub scopes: Option<CapabilityScopeDto>,
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteCapabilityResponse {
+    pub token: String,
+    pub conn_id: String,
+    pub generation: u64,
+    pub scopes: CapabilityScopeDto,
+    pub expires_in_seconds: u64,
+    pub audit_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CapabilityScope {
     pub grid_write: bool,
     pub sql_write: bool,
@@ -115,6 +175,14 @@ pub trait CapabilityStore: Send + Sync {
         window_label: &str,
         required: CapabilityScope,
     ) -> Result<(), SecurityError>;
+    fn verify_token(
+        &self,
+        token_id: &str,
+        conn: &ConnectionLease,
+        owner_id: &str,
+        window_label: &str,
+        required: CapabilityScope,
+    ) -> Result<WriteCapability, SecurityError>;
     fn revoke(&self, conn_id: &str, generation: ConnectionGeneration);
     fn revoke_window(&self, window_label: &str);
 }
@@ -208,6 +276,23 @@ impl CapabilityStore for InMemoryCapabilityStore {
         window_label: &str,
         required: CapabilityScope,
     ) -> Result<(), SecurityError> {
+        self.verify_token(&cap.token_id, conn, owner_id, window_label, required)
+            .map(|_| ())
+    }
+
+    fn verify_token(
+        &self,
+        token_id: &str,
+        conn: &ConnectionLease,
+        owner_id: &str,
+        window_label: &str,
+        required: CapabilityScope,
+    ) -> Result<WriteCapability, SecurityError> {
+        if token_id.trim().is_empty() {
+            return Err(SecurityError::Forbidden(
+                "missing write capability token".into(),
+            ));
+        }
         if required.is_empty() {
             return Err(SecurityError::InvalidRequest(
                 "required capability scope must not be empty".into(),
@@ -215,13 +300,13 @@ impl CapabilityStore for InMemoryCapabilityStore {
         }
 
         let mut map = self.tokens.lock().unwrap();
-        let stored = map.get(&cap.token_id).cloned().ok_or_else(|| {
+        let stored = map.get(token_id).cloned().ok_or_else(|| {
             SecurityError::Forbidden("write capability unknown or revoked".into())
         })?;
 
         // Check monotonic expiry first and prune expired token immediately
         if Instant::now() >= stored.expires_at {
-            map.remove(&cap.token_id);
+            map.remove(token_id);
             return Err(SecurityError::Forbidden("write capability expired".into()));
         }
 
@@ -250,7 +335,7 @@ impl CapabilityStore for InMemoryCapabilityStore {
             return Err(SecurityError::InsufficientScope);
         }
 
-        Ok(())
+        Ok(stored)
     }
 
     fn revoke(&self, conn_id: &str, generation: ConnectionGeneration) {

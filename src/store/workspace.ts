@@ -1,5 +1,10 @@
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
-import { cancelQueryV1, type QueryStreamEventV1, type ValueEnvelopeV2 } from '../ipc/query_v1';
+import {
+  cancelQueryV1,
+  type QueryStreamEventV1,
+  type ValueEnvelopeV2,
+  type WriteCapabilityResponse,
+} from '../ipc/query_v1';
 import {
   createInitialConnectionSlice,
   DEFAULT_SQLITE_CONNECTION,
@@ -106,6 +111,8 @@ export interface WorkspaceStore {
   closeTopModal(): void;
   toggleCommandPalette(): void;
   setAiEnabled(enabled: boolean): void;
+  applyBackendCapability(resp: WriteCapabilityResponse, nowMs?: number): void;
+  revokeConnectionCapability(connId: string, notice?: string): void;
 }
 
 function emptyResult(): QueryResultSnapshot {
@@ -205,6 +212,19 @@ export function createWorkspaceStore(
             ...state.tasks,
             byId: nextById,
             retiredTaskIds: nextRetired,
+          },
+          security: {
+            ...state.security,
+            lastSecurityNotice: `连接 ${connId} 代次更新至 #${nextGen}，已自动复锁`,
+            capabilityByConnId: state.security.capabilityByConnId[connId]
+              ? {
+                  ...state.security.capabilityByConnId,
+                  [connId]: {
+                    ...state.security.capabilityByConnId[connId],
+                    revoked: true,
+                  },
+                }
+              : state.security.capabilityByConnId,
           },
         };
       });
@@ -573,6 +593,45 @@ export function createWorkspaceStore(
       set((state) => ({
         security: { ...state.security, aiEnabled: enabled },
       }));
+    },
+
+    applyBackendCapability(resp, nowMs = Date.now()) {
+      set((state) => ({
+        security: {
+          ...state.security,
+          lastSecurityNotice: `已通过后端签发临时写能力（审计 ${resp.auditId.slice(0, 8)}，${resp.expiresInSeconds}s 后自动复锁）`,
+          capabilityByConnId: {
+            ...state.security.capabilityByConnId,
+            [resp.connId]: {
+              token: resp.token,
+              connId: resp.connId,
+              generation: resp.generation,
+              scopes: resp.scopes,
+              expiresAtMs: nowMs + resp.expiresInSeconds * 1000,
+              auditId: resp.auditId,
+              revoked: false,
+            },
+          },
+        },
+      }));
+    },
+
+    revokeConnectionCapability(connId, notice = '生产环境已恢复只读锁定') {
+      set((state) => {
+        const existing = state.security.capabilityByConnId[connId];
+        return {
+          security: {
+            ...state.security,
+            lastSecurityNotice: notice,
+            capabilityByConnId: existing
+              ? {
+                  ...state.security.capabilityByConnId,
+                  [connId]: { ...existing, revoked: true },
+                }
+              : state.security.capabilityByConnId,
+          },
+        };
+      });
     },
   }));
 }

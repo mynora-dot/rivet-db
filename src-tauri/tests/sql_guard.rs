@@ -121,6 +121,12 @@ fn rejects_write_cte_explain_analyze_call_do_and_prepare_execute_in_readonly() {
         ),
         (SqlDialect::Postgres, "EXECUTE p1(42)"),
         (SqlDialect::Postgres, "COPY orders TO '/tmp/orders.csv' CSV"),
+        (SqlDialect::Postgres, "SELECT pg_terminate_backend(12345)"),
+        (
+            SqlDialect::Postgres,
+            "SELECT set_config('transaction_read_only', 'off', false)",
+        ),
+        (SqlDialect::Postgres, "NOTIFY orders_channel, 'payload'"),
         (SqlDialect::Sqlite, "PRAGMA journal_mode = WAL"),
     ];
 

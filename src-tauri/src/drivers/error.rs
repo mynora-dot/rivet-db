@@ -8,6 +8,12 @@ pub enum DriverError {
     ConnectionFailed(String),
     #[error("connection closed: {0}")]
     ConnectionClosed(String),
+    #[error("stale connection generation: expected {expected}, got {actual}")]
+    StaleGeneration { expected: u64, actual: u64 },
+    #[error("cancel not supported: {0}")]
+    CancelNotSupported(String),
+    #[error("cancel signal failed: {0}")]
+    CancelSignalFailed(String),
     #[error("unsupported capability: {0}")]
     UnsupportedCapability(String),
     #[error("invalid request: {0}")]
@@ -27,6 +33,9 @@ impl DriverError {
         match self {
             Self::ConnectionFailed(_) => ErrorCode::ConnectionFailed,
             Self::ConnectionClosed(_) => ErrorCode::ConnectionClosed,
+            Self::StaleGeneration { .. } => ErrorCode::StaleGeneration,
+            Self::CancelNotSupported(_) => ErrorCode::CancelNotSupported,
+            Self::CancelSignalFailed(_) => ErrorCode::CancelSignalFailed,
             Self::UnsupportedCapability(_) => ErrorCode::UnsupportedCapability,
             Self::InvalidRequest(_) => ErrorCode::InvalidRequest,
             Self::TypeRange(_) => ErrorCode::TypeRange,

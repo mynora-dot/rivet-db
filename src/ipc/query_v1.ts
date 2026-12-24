@@ -162,3 +162,58 @@ export async function ackQueryV1(request: QueryV1AckRequest): Promise<QueryV1Ack
 export async function cancelQueryV1(request: QueryV1CancelRequest): Promise<QueryV1CancelAck> {
   return invoke<QueryV1CancelAck>('query_v1_cancel', { request });
 }
+
+export interface CapabilityScopeDto {
+  gridWrite: boolean;
+  sqlWrite: boolean;
+  ddl: boolean;
+  import: boolean;
+  exportUnmasked: boolean;
+}
+
+export interface UnlockProdRequest {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  reason: string;
+  ticket: string;
+  reauthToken: string;
+  scopes?: CapabilityScopeDto;
+  ttlSeconds?: number;
+}
+
+export interface WriteCapabilityResponse {
+  token: string;
+  connId: string;
+  generation: number;
+  scopes: CapabilityScopeDto;
+  expiresInSeconds: number;
+  auditId: string;
+}
+
+export interface ParseUriRequest {
+  rawUri: string;
+}
+
+export interface ParsedConnection {
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  username?: string | null;
+  host?: string | null;
+  port?: number | null;
+  database: string;
+  useTls: boolean;
+  credentialInput: {
+    provided: boolean;
+    kind: 'databasePassword' | 'sshKey' | 'none';
+  };
+}
+
+export async function unlockProdConnection(
+  request: UnlockProdRequest,
+): Promise<WriteCapabilityResponse> {
+  return invoke<WriteCapabilityResponse>('conn_unlock_prod', { request });
+}
+
+export async function parseConnectionUri(request: ParseUriRequest): Promise<ParsedConnection> {
+  return invoke<ParsedConnection>('connection_parse_uri', { request });
+}

@@ -136,6 +136,8 @@ pub trait CredentialStore: Send + Sync {
         kind: CredentialKind,
         reference: &CredentialRef,
     ) -> Result<(), CredentialError>;
+    /// Checks whether the backing OS Keyring is accessible without mutating or leaking credentials.
+    fn health_check(&self) -> Result<(), CredentialError>;
 }
 
 /// Production OS Keychain / Windows Credential Manager store powered by `keyring`.
@@ -212,6 +214,15 @@ impl CredentialStore for OsKeyringStore {
             Err(::keyring::Error::NoEntry) => {
                 Err(CredentialError::NotFound(reference.as_str().to_string()))
             }
+            Err(e) => Err(CredentialError::StoreUnavailable(e.to_string())),
+        }
+    }
+
+    fn health_check(&self) -> Result<(), CredentialError> {
+        let probe = CredentialRef("keyring://db-password/__health_probe__".into());
+        let entry = self.entry(CredentialKind::DatabasePassword, &probe)?;
+        match entry.get_secret() {
+            Ok(_) | Err(::keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(CredentialError::StoreUnavailable(e.to_string())),
         }
     }
@@ -302,5 +313,9 @@ impl CredentialStore for InMemoryCredentialStore {
             .remove(&(kind, reference.0.clone()))
             .map(|_| ())
             .ok_or_else(|| CredentialError::NotFound(reference.0.clone()))
+    }
+
+    fn health_check(&self) -> Result<(), CredentialError> {
+        self.ensure_available()
     }
 }

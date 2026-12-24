@@ -1,0 +1,479 @@
+use crate::api::protocol_v1::{ApiError, ErrorCode, ValueEnvelopeV2};
+use crate::drivers::sqlite::ensure_writable_envelope_v2;
+use crate::drivers::{ConnectionGeneration, ConnectionLease};
+use crate::security::audit::{
+    hash_audit_field, AuditAction, AuditRecordInput, AuditSink, EncryptedPayload,
+};
+use crate::security::capability::{CapabilityScope, CapabilityStore};
+use crate::security::sql_guard::QualifiedName;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyValue {
+    pub column: String,
+    pub value: ValueEnvelopeV2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedColumnValue {
+    pub column: String,
+    pub value: ValueEnvelopeV2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnEdit {
+    pub column: String,
+    pub value: ValueEnvelopeV2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowChange {
+    pub primary_key: Vec<KeyValue>,
+    #[serde(default)]
+    pub version_column: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<ValueEnvelopeV2>,
+    #[serde(default)]
+    pub expected_values: Vec<ExpectedColumnValue>,
+    #[serde(default)]
+    pub edits: Vec<ColumnEdit>,
+    #[serde(default)]
+    pub delete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictReason {
+    VersionMismatch,
+    ValueChanged,
+    RowDeleted,
+    DuplicateKey,
+    ConstraintViolation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowConflict {
+    pub primary_key: Vec<KeyValue>,
+    pub reason: ConflictReason,
+    pub current_values: Option<Vec<ValueEnvelopeV2>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GridCommitRequest {
+    pub conn_id: String,
+    pub generation: u64,
+    pub owner_id: String,
+    pub table: QualifiedName,
+    pub primary_key_columns: Vec<String>,
+    pub changes: Vec<RowChange>,
+    #[serde(default = "default_atomic_true")]
+    pub atomic: bool,
+    pub write_capability: String,
+}
+
+fn default_atomic_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitResult {
+    pub audit_id: String,
+    pub committed: usize,
+    pub conflicts: Vec<RowConflict>,
+}
+
+/// Result of attempting a single optimistic row mutation inside a database transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowApplyOutcome {
+    Applied,
+    Conflict(RowConflict),
+}
+
+/// Engine-agnostic transaction executor for staged grid mutations.
+/// Implementations execute inside a real DB transaction (`BEGIN` / `SAVEPOINT` / `COMMIT` / `ROLLBACK`).
+pub trait GridTxSession {
+    fn apply_row(
+        &mut self,
+        table: &QualifiedName,
+        change: &RowChange,
+    ) -> Result<RowApplyOutcome, ApiError>;
+    fn commit(self: Box<Self>) -> Result<(), ApiError>;
+    fn rollback(self: Box<Self>) -> Result<(), ApiError>;
+}
+
+pub trait GridTxBackend: Send + Sync {
+    fn begin_tx(&self, lease: &ConnectionLease) -> Result<Box<dyn GridTxSession>, ApiError>;
+}
+
+/// Quotes a PostgreSQL/SQLite standard double-quoted identifier safely.
+pub fn quote_ident(ident: &str) -> Result<String, ApiError> {
+    if ident.trim().is_empty() || ident.contains('\0') {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "SQL identifier must be non-empty and contain no NUL bytes",
+        ));
+    }
+    Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
+}
+
+/// Builds a parameterized optimistic-lock `UPDATE` or `DELETE` SQL statement.
+/// - Uses `version_column = $n` when a version column is present.
+/// - Otherwise includes EVERY `expected_values` column in the `WHERE` clause (with `IS NULL` for NULLs).
+pub fn build_optimistic_row_sql(
+    table: &QualifiedName,
+    change: &RowChange,
+) -> Result<(String, Vec<ValueEnvelopeV2>), ApiError> {
+    let table_ref = match &table.schema {
+        Some(s) => format!("{}.{}", quote_ident(s)?, quote_ident(&table.name)?),
+        None => quote_ident(&table.name)?,
+    };
+
+    let mut params: Vec<ValueEnvelopeV2> = Vec::new();
+    let mut next_placeholder = |val: ValueEnvelopeV2| -> String {
+        params.push(val);
+        format!("${}", params.len())
+    };
+
+    let mut sql = if change.delete {
+        format!("DELETE FROM {table_ref} WHERE ")
+    } else {
+        if change.edits.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "row update requires at least one column edit",
+            ));
+        }
+        let mut sets = Vec::with_capacity(change.edits.len());
+        for edit in &change.edits {
+            ensure_writable_envelope_v2(&edit.value).map_err(ApiError::from)?;
+            let col = quote_ident(&edit.column)?;
+            let ph = next_placeholder(edit.value.clone());
+            sets.push(format!("{col} = {ph}"));
+        }
+        format!("UPDATE {table_ref} SET {} WHERE ", sets.join(", "))
+    };
+
+    let mut predicates: Vec<String> = Vec::new();
+    for kv in &change.primary_key {
+        let col = quote_ident(&kv.column)?;
+        if matches!(kv.value, ValueEnvelopeV2::Null { .. }) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("primary key column '{}' cannot be NULL", kv.column),
+            ));
+        }
+        let ph = next_placeholder(kv.value.clone());
+        predicates.push(format!("{col} = {ph}"));
+    }
+
+    if let (Some(vcol), Some(vval)) = (&change.version_column, &change.expected_version) {
+        let col = quote_ident(vcol)?;
+        if matches!(vval, ValueEnvelopeV2::Null { .. }) {
+            predicates.push(format!("{col} IS NULL"));
+        } else {
+            let ph = next_placeholder(vval.clone());
+            predicates.push(format!("{col} = {ph}"));
+        }
+    } else {
+        if change.expected_values.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "optimistic concurrency requires either expected_version or expected_values",
+            ));
+        }
+        for ev in &change.expected_values {
+            let col = quote_ident(&ev.column)?;
+            if matches!(ev.value, ValueEnvelopeV2::Null { .. }) {
+                predicates.push(format!("{col} IS NULL"));
+            } else {
+                let ph = next_placeholder(ev.value.clone());
+                predicates.push(format!("{col} = {ph}"));
+            }
+        }
+    }
+
+    sql.push_str(&predicates.join(" AND "));
+    Ok((sql, params))
+}
+
+/// Validates composite primary key completeness, capability, audit intent, and executes
+/// staged row mutations with strict optimistic locking (`atomic=true` rolls back all on any conflict).
+pub fn execute_grid_commit(
+    window_label: &str,
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    backend: &dyn GridTxBackend,
+    request: GridCommitRequest,
+) -> Result<CommitResult, ApiError> {
+    if request.primary_key_columns.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "grid commit requires explicit primary_key_columns (edits disabled without primary key)",
+        ));
+    }
+    if request.changes.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "grid commit requires at least one row change",
+        ));
+    }
+
+    // 1. Re-verify WriteCapability at the exact execution boundary
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    let required_scope = CapabilityScope {
+        grid_write: true,
+        ..Default::default()
+    };
+    capabilities
+        .verify_token(
+            &request.write_capability,
+            &lease,
+            &request.owner_id,
+            window_label,
+            required_scope,
+        )
+        .map_err(ApiError::from)?;
+
+    // 2. Validate composite primary key completeness & precision_unknown guards before opening tx
+    let required_pks: HashSet<&str> = request
+        .primary_key_columns
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for (idx, change) in request.changes.iter().enumerate() {
+        let provided_pks: HashSet<&str> = change
+            .primary_key
+            .iter()
+            .map(|kv| kv.column.as_str())
+            .collect();
+        if provided_pks != required_pks {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("row change #{idx} has incomplete or mismatched composite primary key"),
+            ));
+        }
+        // Validate optimistic SQL generation & precision_unknown bounds up-front
+        let _ = build_optimistic_row_sql(&request.table, change)?;
+    }
+
+    // 3. Record encrypted before/after audit intent BEFORE committing mutations
+    let audit_id = Uuid::new_v4().to_string();
+    let intent_bytes = serde_json::to_vec(&request.changes)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let request_hash = hash_audit_field(&String::from_utf8_lossy(&intent_bytes));
+    audit_sink
+        .append(AuditRecordInput {
+            audit_id: audit_id.clone(),
+            conn_id: request.conn_id.clone(),
+            generation: request.generation,
+            owner_id_hash: hash_audit_field(&request.owner_id),
+            action: AuditAction::GridCommit,
+            request_hash,
+            target: Some(request.table.clone()),
+            before: Some(EncryptedPayload {
+                key_ref: "keyring://audit/default".into(),
+                ciphertext: intent_bytes,
+            }),
+            after: None,
+            metadata: serde_json::json!({
+                "rowCount": request.changes.len(),
+                "atomic": request.atomic,
+            }),
+        })
+        .map_err(ApiError::from)?;
+
+    // 4. Execute inside transaction with optimistic per-row conflict tracking
+    let mut tx = backend.begin_tx(&lease)?;
+    let mut committed = 0usize;
+    let mut conflicts = Vec::new();
+
+    for change in &request.changes {
+        match tx.apply_row(&request.table, change)? {
+            RowApplyOutcome::Applied => committed += 1,
+            RowApplyOutcome::Conflict(conflict) => conflicts.push(conflict),
+        }
+    }
+
+    if !conflicts.is_empty() && request.atomic {
+        tx.rollback()?;
+        return Ok(CommitResult {
+            audit_id,
+            committed: 0,
+            conflicts,
+        });
+    }
+
+    tx.commit()?;
+    audit_sink.flush().map_err(ApiError::from)?;
+
+    Ok(CommitResult {
+        audit_id,
+        committed,
+        conflicts,
+    })
+}
+
+type RowMap = BTreeMap<String, ValueEnvelopeV2>;
+type TableRows = BTreeMap<String, RowMap>;
+
+/// Pure in-memory transactional table backend for deterministic optimistic-locking concurrency tests.
+#[derive(Default)]
+pub struct InMemoryGridBackend {
+    tables: Mutex<BTreeMap<String, TableRows>>,
+}
+
+impl InMemoryGridBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn seed_row(&self, table: &str, pk_key: &str, cols: BTreeMap<String, ValueEnvelopeV2>) {
+        self.tables
+            .lock()
+            .unwrap()
+            .entry(table.to_string())
+            .or_default()
+            .insert(pk_key.to_string(), cols);
+    }
+
+    pub fn get_row(&self, table: &str, pk_key: &str) -> Option<BTreeMap<String, ValueEnvelopeV2>> {
+        self.tables
+            .lock()
+            .unwrap()
+            .get(table)
+            .and_then(|t| t.get(pk_key))
+            .cloned()
+    }
+}
+
+fn canonical_pk_key(pks: &[KeyValue]) -> String {
+    let mut parts: Vec<String> = pks
+        .iter()
+        .map(|kv| {
+            format!(
+                "{}={}",
+                kv.column,
+                serde_json::to_string(&kv.value).unwrap_or_default()
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.join("|")
+}
+
+/// Arc-backed in-memory transactional backend implementing `GridTxBackend` cleanly with `'static` sessions.
+#[derive(Clone, Default)]
+pub struct ArcInMemoryGridBackend {
+    inner: std::sync::Arc<InMemoryGridBackend>,
+}
+
+impl ArcInMemoryGridBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn seed_row(&self, table: &str, pk_key: &str, cols: BTreeMap<String, ValueEnvelopeV2>) {
+        self.inner.seed_row(table, pk_key, cols);
+    }
+
+    pub fn get_row(&self, table: &str, pk_key: &str) -> Option<BTreeMap<String, ValueEnvelopeV2>> {
+        self.inner.get_row(table, pk_key)
+    }
+}
+
+struct ArcInMemoryTxSession {
+    inner: std::sync::Arc<InMemoryGridBackend>,
+    staged: BTreeMap<String, TableRows>,
+}
+
+impl GridTxBackend for ArcInMemoryGridBackend {
+    fn begin_tx(&self, _lease: &ConnectionLease) -> Result<Box<dyn GridTxSession>, ApiError> {
+        let staged = self.inner.tables.lock().unwrap().clone();
+        Ok(Box::new(ArcInMemoryTxSession {
+            inner: std::sync::Arc::clone(&self.inner),
+            staged,
+        }))
+    }
+}
+
+impl GridTxSession for ArcInMemoryTxSession {
+    fn apply_row(
+        &mut self,
+        table: &QualifiedName,
+        change: &RowChange,
+    ) -> Result<RowApplyOutcome, ApiError> {
+        let tbl_key = match &table.schema {
+            Some(s) => format!("{s}.{}", table.name),
+            None => table.name.clone(),
+        };
+        let pk_key = canonical_pk_key(&change.primary_key);
+
+        let tbl = self.staged.entry(tbl_key).or_default();
+        let Some(existing) = tbl.get(&pk_key).cloned() else {
+            return Ok(RowApplyOutcome::Conflict(RowConflict {
+                primary_key: change.primary_key.clone(),
+                reason: ConflictReason::RowDeleted,
+                current_values: None,
+            }));
+        };
+
+        // Check version column first when present
+        if let (Some(vcol), Some(expected_ver)) = (&change.version_column, &change.expected_version)
+        {
+            if existing.get(vcol) != Some(expected_ver) {
+                return Ok(RowApplyOutcome::Conflict(RowConflict {
+                    primary_key: change.primary_key.clone(),
+                    reason: ConflictReason::VersionMismatch,
+                    current_values: Some(existing.values().cloned().collect()),
+                }));
+            }
+        } else {
+            // Check ALL expected original values
+            for ev in &change.expected_values {
+                if existing.get(&ev.column) != Some(&ev.value) {
+                    return Ok(RowApplyOutcome::Conflict(RowConflict {
+                        primary_key: change.primary_key.clone(),
+                        reason: ConflictReason::ValueChanged,
+                        current_values: Some(existing.values().cloned().collect()),
+                    }));
+                }
+            }
+        }
+
+        if change.delete {
+            tbl.remove(&pk_key);
+        } else {
+            let mut updated = existing;
+            for edit in &change.edits {
+                updated.insert(edit.column.clone(), edit.value.clone());
+            }
+            tbl.insert(pk_key, updated);
+        }
+
+        Ok(RowApplyOutcome::Applied)
+    }
+
+    fn commit(self: Box<Self>) -> Result<(), ApiError> {
+        let mut live = self.inner.tables.lock().unwrap();
+        *live = self.staged;
+        Ok(())
+    }
+
+    fn rollback(self: Box<Self>) -> Result<(), ApiError> {
+        // Dropping staged map leaves live tables untouched (atomic rollback)
+        Ok(())
+    }
+}

@@ -1,6 +1,7 @@
 use crate::api::protocol_v1::{ApiError, ErrorCode};
 use crate::drivers::{
-    ConnectionGeneration, ConnectionLease, DriverConnectionConfig, EngineDriver, QueryLease,
+    BackendIdentity, ConnectionGeneration, ConnectionLease, DriverConnectionConfig, EngineDriver,
+    QueryLease,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -159,6 +160,16 @@ impl ConnectionRegistry {
         task_id: &str,
         expected_generation: u64,
     ) -> Result<QueryLease, ApiError> {
+        self.lease_query_with_backend(conn_id, task_id, expected_generation, None)
+    }
+
+    pub fn lease_query_with_backend(
+        &self,
+        conn_id: &str,
+        task_id: &str,
+        expected_generation: u64,
+        backend: Option<BackendIdentity>,
+    ) -> Result<QueryLease, ApiError> {
         let lease = ConnectionLease {
             conn_id: conn_id.to_string(),
             generation: ConnectionGeneration(expected_generation),
@@ -167,7 +178,7 @@ impl ConnectionRegistry {
         Ok(QueryLease {
             connection: lease,
             task_id: task_id.to_string(),
-            backend: None,
+            backend,
         })
     }
 

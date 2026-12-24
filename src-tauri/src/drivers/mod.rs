@@ -1,3 +1,4 @@
+pub mod cancel;
 pub mod error;
 pub mod lease;
 pub mod postgres;

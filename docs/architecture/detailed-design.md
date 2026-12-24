@@ -1707,6 +1707,12 @@ const activeTabConnection = (s: WorkspaceStore) => {
 7. SSH/SSL：凭证库、主机指纹、证书路径和错误 redaction。
 8. 10 万行服务端查询：chunk bound、ACK pause、cancel P95、RSS 上限和窗口销毁。
 
+> **Phase 2（M2）退出闸门验收记录（2026-12-25）**：
+> - **结论**：**GO（准入 Phase 3 / M3）**。
+> - **后端 44 / 44 Rust 测试全绿**：覆盖 `postgres_integration`（3）、`postgres_cancel`（2）、`sql_guard`（6，含 PG 副作用函数阻断）、`security_capability`（4，含 `conn_unlock_prod` Keyring 健康检查与单调时钟复锁）、`grid_commit`（2，复合主键/版本列乐观锁与 `atomic=true` 回滚）、`masking`（2，六类出口 + JSON 嵌套 PII + 单行 reveal TTL 防扩散）、`audit_redaction`（2，密文审计落库 + 日志脱敏 + Keyring 不可用阻断保存），以及全部 Spike 1/M0/M1 回归。
+> - **前端 11 / 11 Vitest 测试 + `tsc --noEmit` + Vite 生产构建全绿**：新增 `src/connection/connection.test.ts` 验证 PROD PostgreSQL 标题栏联动、临时解锁到期/代次递增立即复锁、PII DTO 展示与 `unlockProd` Modal 快捷键隔离。
+> - **无真实库 CI 规则**：未设置 `RIVET_TEST_PG_URL` 时，仅 `postgres_integration` 与 `postgres_cancel` 的在线 PG 用例显式输出 `[SKIPPED]`，其余全部核心测试全绿。
+
 ### 6.5 发布门槛
 
 Phase 3 v1.0 发布前必须同时满足：

@@ -182,3 +182,102 @@ fn keyring_mock_enforces_ref_validation_and_unavailable_error_code() {
         ErrorCode::CredentialStoreUnavailable
     );
 }
+
+#[test]
+fn conn_unlock_prod_flow_enforces_keyring_generation_and_token_reverification() {
+    use rivet_db_lib::commands::connection::unlock_prod_with_stores;
+    use rivet_db_lib::drivers::lease::{ConnectionRegistry, GenerationReason};
+    use rivet_db_lib::drivers::postgres::PostgresDriver;
+    use rivet_db_lib::drivers::{DriverConnectionConfig, EngineDriver, EngineKind};
+    use rivet_db_lib::security::capability::{CapabilityScopeDto, UnlockProdRequest};
+    use std::sync::Arc;
+
+    let registry = ConnectionRegistry::new();
+    let cap_store = Arc::new(InMemoryCapabilityStore::new());
+    {
+        let cap_ref = Arc::clone(&cap_store);
+        registry.on_revoke(Arc::new(move |conn_id, gen, _| {
+            cap_ref.revoke(conn_id, gen);
+        }));
+    }
+
+    let lease = registry
+        .register(
+            DriverConnectionConfig {
+                conn_id: "prod-pg-orders".into(),
+                engine: EngineKind::Postgres,
+                host: Some("db.prod.internal".into()),
+                port: Some(5432),
+                database: "orders".into(),
+                username: Some("ops_ro".into()),
+                credential_ref: Some("keyring://db-password/prod-pg-orders".into()),
+                ephemeral_uri: None,
+                read_only: true,
+            },
+            Arc::new(EngineDriver::Postgres(PostgresDriver::new())),
+        )
+        .unwrap();
+
+    let raw_reauth = "MY_SUPER_SECRET_BIOMETRIC_TOKEN_999";
+    let unlock_req = UnlockProdRequest {
+        conn_id: "prod-pg-orders".into(),
+        generation: 1,
+        owner_id: "tab-orders".into(),
+        reason: "fix stuck invoice settlement".into(),
+        ticket: "INC-9001".into(),
+        reauth_token: raw_reauth.into(),
+        scopes: Some(CapabilityScopeDto {
+            grid_write: true,
+            sql_write: false,
+            ddl: false,
+            import: false,
+            export_unmasked: false,
+        }),
+        ttl_seconds: Some(900),
+    };
+
+    // 1. Keyring unavailable -> blocks unlock with CREDENTIAL_STORE_UNAVAILABLE
+    let locked_kr = InMemoryCredentialStore::unavailable();
+    let err = unlock_prod_with_stores(
+        "main",
+        &registry,
+        &locked_kr,
+        cap_store.as_ref(),
+        unlock_req.clone(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CredentialStoreUnavailable);
+
+    // 2. Valid unlock returns opaque token containing ZERO secret bytes
+    let ok_kr = InMemoryCredentialStore::new();
+    let resp = unlock_prod_with_stores("main", &registry, &ok_kr, cap_store.as_ref(), unlock_req)
+        .expect("unlock_prod_with_stores should succeed");
+    assert_eq!(resp.conn_id, "prod-pg-orders");
+    assert_eq!(resp.generation, 1);
+    assert_eq!(resp.expires_in_seconds, 900);
+    assert!(!resp.token.contains(raw_reauth));
+
+    // 3. Write entry re-verifies opaque token strictly
+    let grid_scope = CapabilityScope {
+        grid_write: true,
+        ..Default::default()
+    };
+    cap_store
+        .verify_token(&resp.token, &lease, "tab-orders", "main", grid_scope)
+        .expect("valid token passes write re-verification");
+
+    // Wrong window denied
+    let wrong_win = cap_store
+        .verify_token(&resp.token, &lease, "tab-orders", "other-win", grid_scope)
+        .unwrap_err();
+    assert_eq!(ApiError::from(wrong_win).code, ErrorCode::Forbidden);
+
+    // Reconnect bumps generation -> auto-revokes token
+    registry
+        .bump_generation("prod-pg-orders", GenerationReason::Reconnect)
+        .unwrap();
+    let after_reconnect = cap_store
+        .verify_token(&resp.token, &lease, "tab-orders", "main", grid_scope)
+        .unwrap_err();
+    assert_eq!(ApiError::from(after_reconnect).code, ErrorCode::Forbidden);
+}

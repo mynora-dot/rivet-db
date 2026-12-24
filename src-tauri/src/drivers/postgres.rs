@@ -1,21 +1,35 @@
-use crate::api::protocol_v1::ValueEnvelopeV2;
+use crate::api::protocol_v1::{ApiError, ErrorCode, FloatSpecial, ValueEnvelopeV2};
+use crate::api::schema::compute_stable_schema_hash;
+use crate::drivers::cancel::{
+    compute_pg_backend_fingerprint, verify_pg_cancel_target, CancelResult, PgBackendTarget,
+    PgObservedBackend,
+};
 use crate::drivers::error::{redact_connection_error, DriverError};
 use crate::drivers::value::{bind_decimal, parse_int64_text};
 use crate::drivers::{
-    ConnectionGeneration, ConnectionLease, DriverCapabilities, DriverConnectionConfig,
-    DriverFuture, EngineKind, PingInfo, RivetDriver, SchemaSnapshot,
+    BackendIdentity, ColumnMeta, ConnectionGeneration, ConnectionLease, DriverCapabilities,
+    DriverConnectionConfig, DriverFuture, EngineKind, PingInfo, QueryLease, RivetDriver,
+    SchemaSnapshot, TableMeta,
 };
+use crate::security::keyring::{CredentialKind, CredentialRef, CredentialStore, SecretBytes};
+use crate::security::sql_guard::{
+    DefaultSqlGuard, SqlDialect, SqlExecutionMode, SqlGuard, SqlGuardRequest,
+};
+use crate::storage::meta::{ConnectionRecord, Environment, MetaStore, NewConnectionRecord};
 use bigdecimal::BigDecimal;
-use chrono::{DateTime, FixedOffset};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Row};
-use std::collections::HashMap;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::{Column, PgPool, Row, TypeInfo, ValueRef};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 struct PgPoolPair {
+    generation: u64,
     query_pool: PgPool,
+    /// Dedicated control pool reserved strictly for fixed `pg_cancel_backend` verification SQL.
     control_pool: PgPool,
 }
 
@@ -31,6 +45,20 @@ impl PostgresDriver {
         Self::default()
     }
 
+    fn resolve_pools(&self, lease: &ConnectionLease) -> Result<(PgPool, PgPool), DriverError> {
+        let map = self.pools.lock().unwrap();
+        let pair = map
+            .get(&lease.conn_id)
+            .ok_or_else(|| DriverError::ConnectionClosed(lease.conn_id.clone()))?;
+        if pair.generation != lease.generation.0 {
+            return Err(DriverError::StaleGeneration {
+                expected: pair.generation,
+                actual: lease.generation.0,
+            });
+        }
+        Ok((pair.query_pool.clone(), pair.control_pool.clone()))
+    }
+
     /// Returns a cloned `query_pool` handle for internal driver-level integration tests.
     pub fn query_pool(&self, conn_id: &str) -> Option<PgPool> {
         self.pools
@@ -40,9 +68,276 @@ impl PostgresDriver {
             .map(|p| p.query_pool.clone())
     }
 
-    /// Verifies `control_pool` separation exists for dedicated `pg_cancel_backend` commands.
+    /// Returns whether an isolated `control_pool` exists alongside `query_pool`.
     pub fn has_separate_control_pool(&self, conn_id: &str) -> bool {
         self.pools.lock().unwrap().contains_key(conn_id)
+    }
+
+    /// Bumps the driver's internal connection generation so stale leases are rejected immediately.
+    pub fn bump_generation(&self, conn_id: &str) -> Result<ConnectionGeneration, DriverError> {
+        let mut map = self.pools.lock().unwrap();
+        let pair = map
+            .get_mut(conn_id)
+            .ok_or_else(|| DriverError::ConnectionClosed(conn_id.to_string()))?;
+        pair.generation += 1;
+        Ok(ConnectionGeneration(pair.generation))
+    }
+
+    /// Validates a `ConnectionLease` against this driver's active pool generation.
+    pub fn validate_lease(&self, lease: &ConnectionLease) -> Result<(), DriverError> {
+        let _ = self.resolve_pools(lease)?;
+        Ok(())
+    }
+
+    /// Dual-layer read-only query execution for PostgreSQL:
+    /// 1. Enforces fail-closed `DefaultSqlGuard` (Postgres dialect, ReadOnly, single-statement).
+    /// 2. Opens an explicit server-side `SET TRANSACTION READ ONLY` transaction on `query_pool`.
+    /// 3. Decodes every column through `pg_row_value_to_envelope_v2` and rolls back on completion.
+    pub async fn execute_readonly_query(
+        &self,
+        lease: &ConnectionLease,
+        sql: &str,
+    ) -> Result<(Vec<String>, Vec<Vec<ValueEnvelopeV2>>), DriverError> {
+        DefaultSqlGuard
+            .analyze(SqlGuardRequest {
+                dialect: SqlDialect::Postgres,
+                sql,
+                mode: SqlExecutionMode::ReadOnly,
+                allow_multi_statement: false,
+            })
+            .map_err(|e| DriverError::InvalidRequest(e.to_string()))?;
+
+        let (query_pool, _) = self.resolve_pools(lease)?;
+        let mut tx = query_pool
+            .begin()
+            .await
+            .map_err(|e| DriverError::ConnectionFailed(redact_connection_error(&e.to_string())))?;
+
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+        let pg_rows = sqlx::query(sql)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+        let columns: Vec<String> = pg_rows
+            .first()
+            .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+            .unwrap_or_default();
+
+        let mut rows = Vec::with_capacity(pg_rows.len());
+        for pg_row in &pg_rows {
+            let mut cells = Vec::with_capacity(pg_row.len());
+            for idx in 0..pg_row.len() {
+                cells.push(pg_row_value_to_envelope_v2(pg_row, idx)?);
+            }
+            rows.push(cells);
+        }
+
+        let _ = tx.rollback().await;
+        Ok((columns, rows))
+    }
+
+    /// Acquires a dedicated PostgreSQL session identity (`pid`, `database`, `username`, `fingerprint`)
+    /// for a leased query task so subsequent `cancel_backend` calls can verify ownership and instance identity.
+    pub async fn inspect_query_lease(
+        &self,
+        lease: &ConnectionLease,
+        task_id: &str,
+    ) -> Result<(QueryLease, PgBackendTarget), DriverError> {
+        let (query_pool, _) = self.resolve_pools(lease)?;
+        let row = sqlx::query(
+            "SELECT pg_backend_pid() AS pid,
+                    current_database()::text AS db,
+                    current_user::text AS usr,
+                    pg_postmaster_start_time()::text AS start_ts",
+        )
+        .fetch_one(&query_pool)
+        .await
+        .map_err(|e| DriverError::ConnectionFailed(redact_connection_error(&e.to_string())))?;
+
+        let pid: i32 = row
+            .try_get("pid")
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let database: String = row
+            .try_get("db")
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let username: String = row
+            .try_get("usr")
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let start_ts: String = row
+            .try_get("start_ts")
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+
+        let fingerprint = compute_pg_backend_fingerprint(&database, &username, &start_ts);
+        let backend = BackendIdentity {
+            server_instance: start_ts,
+            process_id: u64::try_from(pid).ok(),
+            fingerprint: fingerprint.clone(),
+        };
+
+        let query_lease = QueryLease {
+            connection: lease.clone(),
+            task_id: task_id.to_string(),
+            backend: Some(backend),
+        };
+        let target = PgBackendTarget {
+            task_id: task_id.to_string(),
+            pid,
+            database,
+            username,
+            fingerprint,
+        };
+        Ok((query_lease, target))
+    }
+
+    /// Issues a verified `pg_cancel_backend` exclusively via `control_pool`.
+    /// Checks PID, database, username, server fingerprint, and `pg_signal_backend` privilege first.
+    /// Explicitly distinguishes `CancelStatus::Signaled` from `CancelStatus::ConfirmedTerminated`.
+    pub async fn cancel_backend(
+        &self,
+        lease: &ConnectionLease,
+        target: &PgBackendTarget,
+    ) -> Result<CancelResult, DriverError> {
+        let (_, control_pool) = self.resolve_pools(lease)?;
+
+        if target.pid <= 0 {
+            return Err(DriverError::CancelSignalFailed(
+                "invalid PostgreSQL backend PID (must be > 0)".into(),
+            ));
+        }
+
+        // Fixed control query — never accepts user SQL
+        let caller_user: String = sqlx::query_scalar("SELECT current_user::text")
+            .fetch_one(&control_pool)
+            .await
+            .map_err(|e| {
+                DriverError::CancelSignalFailed(redact_connection_error(&e.to_string()))
+            })?;
+
+        let observed_row = sqlx::query(
+            "SELECT pid,
+                    COALESCE(datname::text, '') AS db,
+                    COALESCE(usename::text, '') AS usr,
+                    pg_postmaster_start_time()::text AS start_ts,
+                    (usename = current_user OR pg_has_role(current_user, 'pg_signal_backend', 'MEMBER')) AS can_signal,
+                    state::text AS state
+             FROM pg_stat_activity
+             WHERE pid = $1",
+        )
+        .bind(target.pid)
+        .fetch_optional(&control_pool)
+        .await
+        .map_err(|e| DriverError::CancelSignalFailed(redact_connection_error(&e.to_string())))?;
+
+        let observed = match observed_row {
+            Some(row) => {
+                let pid: i32 = row
+                    .try_get("pid")
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let db: String = row
+                    .try_get("db")
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let usr: String = row
+                    .try_get("usr")
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let start_ts: String = row
+                    .try_get("start_ts")
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let can_signal: bool = row
+                    .try_get("can_signal")
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let state: Option<String> = row.try_get("state").ok();
+
+                Some(PgObservedBackend {
+                    pid,
+                    fingerprint: compute_pg_backend_fingerprint(&db, &usr, &start_ts),
+                    database: db,
+                    username: usr,
+                    can_signal,
+                    state,
+                })
+            }
+            None => None,
+        };
+
+        let should_signal = verify_pg_cancel_target(target, observed.as_ref(), &caller_user)?;
+        if !should_signal {
+            return Ok(CancelResult::already_terminal(
+                &target.task_id,
+                Some("PostgreSQL backend session no longer active".into()),
+            ));
+        }
+
+        let signaled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+            .bind(target.pid)
+            .fetch_one(&control_pool)
+            .await
+            .map_err(|e| {
+                DriverError::CancelSignalFailed(redact_connection_error(&e.to_string()))
+            })?;
+
+        if !signaled {
+            return Err(DriverError::CancelSignalFailed(
+                "pg_cancel_backend returned false (insufficient privileges or backend exited)"
+                    .into(),
+            ));
+        }
+
+        Ok(CancelResult::signaled(
+            &target.task_id,
+            Some(format!("pg_cancel_backend signaled pid {}", target.pid)),
+        ))
+    }
+
+    /// Polls `pg_stat_activity` on `control_pool` until the cancelled backend leaves `active` state
+    /// so callers can upgrade `Signaled` -> `ConfirmedTerminated`.
+    pub async fn confirm_backend_terminated(
+        &self,
+        lease: &ConnectionLease,
+        target: &PgBackendTarget,
+        timeout: Duration,
+    ) -> Result<CancelResult, DriverError> {
+        let (_, control_pool) = self.resolve_pools(lease)?;
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            let state: Option<Option<String>> =
+                sqlx::query_scalar("SELECT state::text FROM pg_stat_activity WHERE pid = $1")
+                    .bind(target.pid)
+                    .fetch_optional(&control_pool)
+                    .await
+                    .map_err(|e| {
+                        DriverError::CancelSignalFailed(redact_connection_error(&e.to_string()))
+                    })?;
+
+            match state {
+                None => {
+                    return Ok(CancelResult::confirmed_terminated(
+                        &target.task_id,
+                        Some("backend exited".into()),
+                    ));
+                }
+                Some(Some(ref st)) if st != "active" => {
+                    return Ok(CancelResult::confirmed_terminated(
+                        &target.task_id,
+                        Some(format!("backend state transitioned to '{st}'")),
+                    ));
+                }
+                _ => {
+                    if Instant::now() >= deadline {
+                        return Ok(CancelResult::signaled(
+                            &target.task_id,
+                            Some("signal issued; server termination still pending".into()),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
     }
 }
 
@@ -91,26 +386,33 @@ impl RivetDriver for PostgresDriver {
                     DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
                 })?;
 
-            self.pools.lock().unwrap().insert(
-                cfg.conn_id.clone(),
-                PgPoolPair {
-                    query_pool,
-                    control_pool,
-                },
-            );
+            let next_gen = {
+                let mut map = self.pools.lock().unwrap();
+                let next_gen = map
+                    .get(&cfg.conn_id)
+                    .map(|existing| existing.generation + 1)
+                    .unwrap_or(1);
+                map.insert(
+                    cfg.conn_id.clone(),
+                    PgPoolPair {
+                        generation: next_gen,
+                        query_pool,
+                        control_pool,
+                    },
+                );
+                next_gen
+            };
 
             Ok(ConnectionLease {
                 conn_id: cfg.conn_id,
-                generation: ConnectionGeneration(1),
+                generation: ConnectionGeneration(next_gen),
             })
         })
     }
 
     fn ping(&self, lease: ConnectionLease) -> DriverFuture<'_, PingInfo> {
         Box::pin(async move {
-            let pool = self
-                .query_pool(&lease.conn_id)
-                .ok_or_else(|| DriverError::ConnectionClosed(lease.conn_id.clone()))?;
+            let (pool, _) = self.resolve_pools(&lease)?;
             let t0 = Instant::now();
             let row = sqlx::query("SELECT version()")
                 .fetch_one(&pool)
@@ -130,22 +432,120 @@ impl RivetDriver for PostgresDriver {
 
     fn schema_snapshot(&self, lease: ConnectionLease) -> DriverFuture<'_, SchemaSnapshot> {
         Box::pin(async move {
-            let _pool = self
-                .query_pool(&lease.conn_id)
-                .ok_or_else(|| DriverError::ConnectionClosed(lease.conn_id.clone()))?;
-            // Placeholder snapshot for Spike 2 skeleton (expanded in T2-02)
+            let (pool, _) = self.resolve_pools(&lease)?;
+
+            // 1. Fetch primary key columns for all user schemas
+            let pk_rows = sqlx::query(
+                "SELECT kcu.table_schema::text, kcu.table_name::text, kcu.column_name::text
+                 FROM information_schema.table_constraints tc
+                 JOIN information_schema.key_column_usage kcu
+                   ON tc.constraint_name = kcu.constraint_name
+                  AND tc.table_schema = kcu.table_schema
+                 WHERE tc.constraint_type = 'PRIMARY KEY'
+                   AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+            let mut pk_set: HashSet<(String, String, String)> = HashSet::new();
+            for row in pk_rows {
+                let s: String = row
+                    .try_get(0)
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let t: String = row
+                    .try_get(1)
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let c: String = row
+                    .try_get(2)
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                pk_set.insert((s, t, c));
+            }
+
+            // 2. Fetch all user tables & columns in deterministic order
+            let col_rows = sqlx::query(
+                "SELECT c.table_schema::text,
+                        c.table_name::text,
+                        c.column_name::text,
+                        c.udt_name::text,
+                        (c.is_nullable = 'YES') AS nullable
+                 FROM information_schema.columns c
+                 JOIN information_schema.tables t
+                   ON c.table_schema = t.table_schema
+                  AND c.table_name = t.table_name
+                 WHERE t.table_type IN ('BASE TABLE', 'VIEW')
+                   AND c.table_schema NOT IN ('pg_catalog', 'information_schema')
+                 ORDER BY c.table_schema, c.table_name, c.ordinal_position",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+            let mut grouped: BTreeMap<(String, String), Vec<ColumnMeta>> = BTreeMap::new();
+            for row in col_rows {
+                let schema: String = row
+                    .try_get(0)
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let table: String = row
+                    .try_get(1)
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let col_name: String = row
+                    .try_get(2)
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let data_type: String = row
+                    .try_get(3)
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let nullable: bool = row
+                    .try_get(4)
+                    .map_err(|e| DriverError::Internal(e.to_string()))?;
+                let is_primary_key =
+                    pk_set.contains(&(schema.clone(), table.clone(), col_name.clone()));
+
+                grouped
+                    .entry((schema, table))
+                    .or_default()
+                    .push(ColumnMeta {
+                        name: col_name,
+                        data_type,
+                        nullable,
+                        is_primary_key,
+                    });
+            }
+
+            let tables: Vec<TableMeta> = grouped
+                .into_iter()
+                .map(|((schema, name), columns)| TableMeta {
+                    schema: Some(schema),
+                    name,
+                    columns,
+                })
+                .collect();
+
+            let schema_hash = compute_stable_schema_hash(EngineKind::Postgres, &tables);
             Ok(SchemaSnapshot {
                 conn_id: lease.conn_id,
                 generation: lease.generation.0,
-                schema_hash: "pg-skeleton-v0".into(),
-                tables: Vec::new(),
+                schema_hash,
+                tables,
             })
         })
     }
 
     fn disconnect(&self, lease: ConnectionLease) -> DriverFuture<'_, ()> {
         Box::pin(async move {
-            let pair = self.pools.lock().unwrap().remove(&lease.conn_id);
+            let pair = {
+                let mut map = self.pools.lock().unwrap();
+                match map.get(&lease.conn_id) {
+                    Some(p) if p.generation != lease.generation.0 => {
+                        return Err(DriverError::StaleGeneration {
+                            expected: p.generation,
+                            actual: lease.generation.0,
+                        });
+                    }
+                    Some(_) => map.remove(&lease.conn_id),
+                    None => None,
+                }
+            };
             if let Some(p) = pair {
                 p.query_pool.close().await;
                 p.control_pool.close().await;
@@ -155,7 +555,174 @@ impl RivetDriver for PostgresDriver {
     }
 }
 
-/// Typed high-precision row bundle for Spike 2 PostgreSQL round-trip verification.
+/// Lossless PostgreSQL `PgRow` column decoder into `ValueEnvelopeV2`.
+/// Never transits `INT8` or `NUMERIC` through binary floats (`f64`).
+pub fn pg_row_value_to_envelope_v2(
+    row: &PgRow,
+    idx: usize,
+) -> Result<ValueEnvelopeV2, DriverError> {
+    let raw = row
+        .try_get_raw(idx)
+        .map_err(|e| DriverError::Internal(e.to_string()))?;
+    if raw.is_null() {
+        return Ok(ValueEnvelopeV2::Null { nullable: true });
+    }
+
+    let type_name = row.column(idx).type_info().name();
+    match type_name {
+        "INT2" => {
+            let v: i16 = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Int64 {
+                text: v.to_string(),
+                signed: true,
+            })
+        }
+        "INT4" => {
+            let v: i32 = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Int64 {
+                text: v.to_string(),
+                signed: true,
+            })
+        }
+        "INT8" => {
+            let v: i64 = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Int64 {
+                text: v.to_string(),
+                signed: true,
+            })
+        }
+        "NUMERIC" => {
+            let v: BigDecimal = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            let scale = u16::try_from(v.fractional_digit_count().max(0)).ok();
+            Ok(ValueEnvelopeV2::Decimal {
+                text: v.to_string(),
+                precision: None,
+                scale,
+            })
+        }
+        "FLOAT4" => {
+            let v: f32 = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(encode_pg_float(f64::from(v)))
+        }
+        "FLOAT8" => {
+            let v: f64 = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(encode_pg_float(v))
+        }
+        "UUID" => {
+            let v: Uuid = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Uuid {
+                text: v.to_string(),
+            })
+        }
+        "TIMESTAMPTZ" => {
+            let v: DateTime<FixedOffset> = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Timestamp {
+                text: v.to_rfc3339(),
+                offset_minutes: Some(v.offset().local_minus_utc() / 60),
+            })
+        }
+        "TIMESTAMP" => {
+            let v: NaiveDateTime = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Timestamp {
+                text: v.format("%Y-%m-%dT%H:%M:%S%.f").to_string(),
+                offset_minutes: None,
+            })
+        }
+        "DATE" => {
+            let v: NaiveDate = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Timestamp {
+                text: v.format("%Y-%m-%d").to_string(),
+                offset_minutes: None,
+            })
+        }
+        "TIME" => {
+            let v: NaiveTime = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Text {
+                text: v.format("%H:%M:%S%.f").to_string(),
+            })
+        }
+        "JSON" | "JSONB" => {
+            let v: serde_json::Value = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Json {
+                text: v.to_string(),
+                binary: type_name == "JSONB",
+            })
+        }
+        "BYTEA" => {
+            let bytes: Vec<u8> = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(encode_pg_blob(&bytes))
+        }
+        "BOOL" => {
+            let b: bool = row
+                .try_get(idx)
+                .map_err(|e| DriverError::Internal(e.to_string()))?;
+            Ok(ValueEnvelopeV2::Text {
+                text: if b { "true".into() } else { "false".into() },
+            })
+        }
+        _ => {
+            let s: String = row
+                .try_get(idx)
+                .map_err(|e| DriverError::UnsupportedValue(format!("{type_name}: {e}")))?;
+            Ok(ValueEnvelopeV2::Text { text: s })
+        }
+    }
+}
+
+pub fn encode_pg_float(v: f64) -> ValueEnvelopeV2 {
+    if v.is_nan() {
+        ValueEnvelopeV2::Float64 {
+            text: "NaN".into(),
+            special: Some(FloatSpecial::NaN),
+            precision_unknown: false,
+        }
+    } else if v.is_infinite() {
+        let (text, special) = if v.is_sign_positive() {
+            ("Infinity".into(), FloatSpecial::PositiveInfinity)
+        } else {
+            ("-Infinity".into(), FloatSpecial::NegativeInfinity)
+        };
+        ValueEnvelopeV2::Float64 {
+            text,
+            special: Some(special),
+            precision_unknown: false,
+        }
+    } else {
+        ValueEnvelopeV2::Float64 {
+            text: v.to_string(),
+            special: None,
+            precision_unknown: false,
+        }
+    }
+}
+
+/// Typed high-precision row bundle for Spike 2 / M2 PostgreSQL round-trip verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgRoundTripRecord {
     pub id: ValueEnvelopeV2,
@@ -297,53 +864,113 @@ async fn fetch_probe_record(
     .await
     .map_err(|e| DriverError::Internal(e.to_string()))?;
 
-    let id: i64 = row
-        .try_get("id")
-        .map_err(|e| DriverError::Internal(e.to_string()))?;
-    let amount: BigDecimal = row
-        .try_get("amount")
-        .map_err(|e| DriverError::Internal(e.to_string()))?;
-    let doc: serde_json::Value = row
-        .try_get("doc")
-        .map_err(|e| DriverError::Internal(e.to_string()))?;
-    let bytes: Vec<u8> = row
-        .try_get("raw_bytes")
-        .map_err(|e| DriverError::Internal(e.to_string()))?;
-    let created_at: DateTime<FixedOffset> = row
-        .try_get("created_at")
-        .map_err(|e| DriverError::Internal(e.to_string()))?;
-    let trace_id: Uuid = row
-        .try_get("trace_id")
-        .map_err(|e| DriverError::Internal(e.to_string()))?;
-    let opt_note: Option<String> = row
-        .try_get("opt_note")
-        .map_err(|e| DriverError::Internal(e.to_string()))?;
-
     Ok(PgRoundTripRecord {
-        id: ValueEnvelopeV2::Int64 {
-            text: id.to_string(),
-            signed: true,
-        },
-        amount: ValueEnvelopeV2::Decimal {
-            text: amount.to_string(),
-            precision: Some(38),
-            scale: Some(18),
-        },
-        doc: ValueEnvelopeV2::Json {
-            text: doc.to_string(),
-            binary: true,
-        },
-        raw_bytes: encode_pg_blob(&bytes),
-        created_at: ValueEnvelopeV2::Timestamp {
-            text: created_at.to_rfc3339(),
-            offset_minutes: Some(created_at.offset().local_minus_utc() / 60),
-        },
-        trace_id: ValueEnvelopeV2::Uuid {
-            text: trace_id.to_string(),
-        },
-        opt_note: match opt_note {
-            None => ValueEnvelopeV2::Null { nullable: true },
-            Some(t) => ValueEnvelopeV2::Text { text: t },
-        },
+        id: pg_row_value_to_envelope_v2(&row, 0)?,
+        amount: pg_row_value_to_envelope_v2(&row, 1)?,
+        doc: pg_row_value_to_envelope_v2(&row, 2)?,
+        raw_bytes: pg_row_value_to_envelope_v2(&row, 3)?,
+        created_at: pg_row_value_to_envelope_v2(&row, 4)?,
+        trace_id: pg_row_value_to_envelope_v2(&row, 5)?,
+        opt_note: pg_row_value_to_envelope_v2(&row, 6)?,
     })
+}
+
+/// Non-secret PostgreSQL TLS configuration persisted in `rivet_meta.db`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgTlsConfigRef {
+    pub mode: String,
+    pub ca_cert_path: Option<String>,
+    pub client_cert_path: Option<String>,
+    /// Keyring reference for client private key (`keyring://...`), never plaintext key material.
+    pub client_key_ref: Option<String>,
+}
+
+/// Non-secret PostgreSQL SSH tunnel configuration persisted in `rivet_meta.db`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgSshConfigRef {
+    pub enabled: bool,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub private_key_ref: Option<String>,
+    pub passphrase_ref: Option<String>,
+    pub known_hosts_ref: Option<String>,
+}
+
+/// Persists a PostgreSQL connection safely:
+/// 1. Checks Keyring health FIRST — blocks saving with `CREDENTIAL_STORE_UNAVAILABLE` if unavailable.
+/// 2. Stores password / SSH private key / passphrase exclusively in `CredentialStore` (OS Keyring).
+/// 3. Persists ONLY `keyring://...` refs and non-secret TLS/SSH metadata into `rivet_meta.db`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_pg_connection_with_refs(
+    meta: &MetaStore,
+    keyring: &dyn CredentialStore,
+    name: String,
+    environment: Environment,
+    host: String,
+    port: u16,
+    database: String,
+    username: String,
+    password: Option<SecretBytes>,
+    tls: PgTlsConfigRef,
+    mut ssh: PgSshConfigRef,
+    ssh_private_key: Option<SecretBytes>,
+    ssh_passphrase: Option<SecretBytes>,
+    readonly_default: bool,
+) -> Result<ConnectionRecord, ApiError> {
+    // Keyring MUST be healthy before saving credentials or refs
+    keyring.health_check().map_err(ApiError::from)?;
+
+    let key_slug = format!("pg-{}", uuid::Uuid::new_v4());
+    let credential_ref = if let Some(pwd) = password {
+        let cref = CredentialRef::new(CredentialKind::DatabasePassword, &key_slug)
+            .map_err(ApiError::from)?;
+        keyring
+            .put(CredentialKind::DatabasePassword, &cref, pwd)
+            .map_err(ApiError::from)?;
+        Some(cref.0)
+    } else {
+        None
+    };
+
+    if let Some(ssh_key) = ssh_private_key {
+        let kref =
+            CredentialRef::new(CredentialKind::SshPrivateKey, &key_slug).map_err(ApiError::from)?;
+        keyring
+            .put(CredentialKind::SshPrivateKey, &kref, ssh_key)
+            .map_err(ApiError::from)?;
+        ssh.private_key_ref = Some(kref.0);
+    }
+
+    if let Some(pass) = ssh_passphrase {
+        let pref =
+            CredentialRef::new(CredentialKind::SshPassphrase, &key_slug).map_err(ApiError::from)?;
+        keyring
+            .put(CredentialKind::SshPassphrase, &pref, pass)
+            .map_err(ApiError::from)?;
+        ssh.passphrase_ref = Some(pref.0);
+    }
+
+    let tls_config_json = serde_json::to_string(&tls)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let ssh_config_json = serde_json::to_string(&ssh)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+
+    meta.insert_connection(NewConnectionRecord {
+        name,
+        engine: EngineKind::Postgres,
+        environment,
+        group_name: None,
+        host: Some(host),
+        port: Some(port),
+        database_name: database,
+        username: Some(username),
+        credential_ref,
+        tls_config_json,
+        ssh_config_json,
+        readonly_default,
+    })
+    .map_err(ApiError::from)
 }

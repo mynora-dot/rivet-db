@@ -1,4 +1,5 @@
 pub mod connection;
+pub mod mutation;
 pub mod query;
 
 use crate::protocol::{

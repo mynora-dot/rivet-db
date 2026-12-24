@@ -55,15 +55,20 @@ export function formatEnvelopeForGrid(value: ValueEnvelopeV2 | undefined): Displ
         precisionUnknown: value.precisionUnknown,
         badge: value.precisionUnknown ? 'REAL?' : null,
       };
-    case 'text':
+    case 'text': {
+      const isMasked =
+        value.text === '[MASKED_SECRET]' ||
+        value.text === '[MASKED]' ||
+        value.text.includes('***');
       return {
         text: value.text.length === 0 ? '""' : value.text,
         isNull: false,
         isEmptyString: value.text.length === 0,
         isNumeric: false,
         precisionUnknown: false,
-        badge: null,
+        badge: isMasked ? 'PII' : null,
       };
+    }
     case 'uuid':
     case 'timestamp':
       return {
