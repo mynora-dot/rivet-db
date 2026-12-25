@@ -1148,3 +1148,245 @@ fn envelope_to_sql_literal(engine: EngineKind, val: &ValueEnvelopeV2) -> String 
         other => format!("'{}'", envelope_to_plain_text(other).replace('\'', "''")),
     }
 }
+
+/// Runtime-managed sandboxed root directory for scoped import/export dialog handles.
+#[derive(Debug, Clone)]
+pub struct RuntimeExportRoot(pub std::path::PathBuf);
+
+/// Real SQLite transactional import backend executing parameterized 4-state `INSERT`/`UPSERT`/`IGNORE`.
+pub struct SqliteImportBackend {
+    db_path: std::path::PathBuf,
+}
+
+impl SqliteImportBackend {
+    pub fn new(db_path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+struct SqliteImportTx {
+    conn: rusqlite::Connection,
+    finished: bool,
+}
+
+impl Drop for SqliteImportTx {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+impl ImportBackend for SqliteImportBackend {
+    fn begin_batch(&self, _lease: &ConnectionLease) -> Result<Box<dyn ImportBatchTx>, ApiError> {
+        let conn = rusqlite::Connection::open(&self.db_path).map_err(|e| {
+            ApiError::new(
+                ErrorCode::ConnectionFailed,
+                format!("failed to open SQLite DB for import batch: {e}"),
+            )
+        })?;
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+        Ok(Box::new(SqliteImportTx {
+            conn,
+            finished: false,
+        }))
+    }
+}
+
+impl ImportBatchTx for SqliteImportTx {
+    fn apply_row(
+        &mut self,
+        table: &QualifiedName,
+        conflict: ConflictMode,
+        pk_columns: &[String],
+        row: &BTreeMap<String, ImportCell>,
+    ) -> Result<ImportRowOutcome, ImportRowError> {
+        let (sql, raw_params) =
+            build_import_row_sql(EngineKind::Sqlite, table, conflict, pk_columns, row).map_err(
+                |e| ImportRowError {
+                    row_number: 0,
+                    column: None,
+                    error_code: e.code,
+                    message: e.message,
+                    retryable: false,
+                },
+            )?;
+        let params: Vec<rusqlite::types::Value> = raw_params
+            .into_iter()
+            .map(|opt| match opt {
+                None => rusqlite::types::Value::Null,
+                Some(s) => rusqlite::types::Value::Text(s),
+            })
+            .collect();
+        let affected = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))
+            .map_err(|e| ImportRowError {
+                row_number: 0,
+                column: None,
+                error_code: ErrorCode::ImportConflict,
+                message: e.to_string(),
+                retryable: false,
+            })?;
+        if affected == 0 && conflict == ConflictMode::Ignore {
+            Ok(ImportRowOutcome::Skipped)
+        } else if conflict == ConflictMode::Upsert {
+            Ok(ImportRowOutcome::Updated)
+        } else {
+            Ok(ImportRowOutcome::Inserted)
+        }
+    }
+
+    fn commit(mut self: Box<Self>) -> Result<(), ApiError> {
+        self.conn
+            .execute_batch("COMMIT")
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+        self.finished = true;
+        Ok(())
+    }
+
+    fn rollback(mut self: Box<Self>) -> Result<(), ApiError> {
+        self.conn
+            .execute_batch("ROLLBACK")
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+/// Issues an opaque backend-owned `scoped-file-...` handle inside `RuntimeExportRoot`
+/// so frontend callers never pass raw arbitrary OS paths to `import_start` / `export_start`.
+#[tauri::command]
+pub fn transfer_register_scoped_file(
+    export_root: tauri::State<'_, Arc<RuntimeExportRoot>>,
+    scoped_files: tauri::State<'_, Arc<crate::storage::paths::ScopedFileRegistry>>,
+    relative_path: String,
+) -> Result<String, ApiError> {
+    std::fs::create_dir_all(&export_root.0)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    scoped_files.register_under(&export_root.0, Path::new(&relative_path))
+}
+
+#[tauri::command]
+pub fn import_start(
+    window: tauri::WebviewWindow,
+    registry: tauri::State<'_, Arc<crate::drivers::lease::ConnectionRegistry>>,
+    capabilities: tauri::State<'_, Arc<dyn CapabilityStore>>,
+    scoped_files: tauri::State<'_, Arc<crate::storage::paths::ScopedFileRegistry>>,
+    request: ImportRequest,
+) -> Result<ImportResult, ApiError> {
+    let scoped_src = scoped_files.resolve_handle(&request.source_handle)?;
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    let driver = registry.driver_for_lease(&lease)?;
+    let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
+
+    let conn = rusqlite::Connection::open(&db_path)
+        .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+    let pragma = format!(
+        "PRAGMA table_info(\"{}\")",
+        request.table.name.replace('"', "\"\"")
+    );
+    let mut stmt = conn
+        .prepare(&pragma)
+        .map_err(|e| ApiError::new(ErrorCode::InvalidRequest, e.to_string()))?;
+    let table_cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+    drop(conn);
+
+    if table_cols.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("target table '{}' not found", request.table.name),
+        ));
+    }
+
+    let file = std::fs::File::open(scoped_src.as_path()).map_err(|e| {
+        ApiError::new(
+            ErrorCode::ImportParseFailed,
+            format!("failed to open scoped import file: {e}"),
+        )
+    })?;
+    let backend = SqliteImportBackend::new(db_path);
+    execute_csv_import(
+        window.label(),
+        EngineKind::Sqlite,
+        &table_cols,
+        capabilities.as_ref(),
+        &backend,
+        file,
+        &request,
+        &AtomicBool::new(false),
+    )
+}
+
+#[tauri::command]
+pub fn export_start(
+    window: tauri::WebviewWindow,
+    registry: tauri::State<'_, Arc<crate::drivers::lease::ConnectionRegistry>>,
+    capabilities: tauri::State<'_, Arc<dyn CapabilityStore>>,
+    masking: tauri::State<'_, Arc<crate::security::masking::DefaultMaskingPolicy>>,
+    scoped_files: tauri::State<'_, Arc<crate::storage::paths::ScopedFileRegistry>>,
+    export_root: tauri::State<'_, Arc<RuntimeExportRoot>>,
+    request: ExportRequest,
+) -> Result<ExportResult, ApiError> {
+    let scoped_dest = scoped_files.resolve_handle(&request.destination_handle)?;
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    let driver = registry.driver_for_lease(&lease)?;
+    let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
+
+    let sql = format!(
+        "SELECT * FROM \"{}\"",
+        request.table.name.replace('"', "\"\"")
+    );
+    let probed =
+        crate::drivers::sqlite::probe_sqlite_query_v2(&db_path, &sql).map_err(ApiError::from)?;
+
+    let columns: Vec<ColumnMeta> = probed
+        .first()
+        .map(|row| {
+            row.iter()
+                .map(|c| ColumnMeta {
+                    name: c.column_name.clone(),
+                    data_type: c
+                        .declared_type
+                        .clone()
+                        .unwrap_or_else(|| c.storage_class.to_string()),
+                    nullable: true,
+                    is_primary_key: false,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut resolved_req = request;
+    resolved_req.destination_handle = scoped_dest.as_path().to_string_lossy().into_owned();
+
+    let row_iter = probed
+        .into_iter()
+        .map(|r| Ok(r.into_iter().map(|c| c.envelope).collect()));
+
+    execute_atomic_export_stream(
+        window.label(),
+        EngineKind::Sqlite,
+        &export_root.0,
+        capabilities.as_ref(),
+        masking.as_ref(),
+        &columns,
+        row_iter,
+        &resolved_req,
+        &AtomicBool::new(false),
+    )
+}

@@ -600,9 +600,14 @@ html, body, #root {
 }
 .rv-palette-item:hover { background: rgba(99, 102, 241, 0.18); }
 
-/* 900px narrow desktop adaptation: zero page-level horizontal overflow */
+/* Narrow desktop adaptation aligned with PRD 1160px / 186px sidebar and 900px zero overflow */
+@media (max-width: 1160px) {
+  .rv-sidebar { width: 186px; }
+  .rv-conn-breadcrumb { max-width: 240px; }
+  .rv-cmd-trigger { flex-basis: 210px; }
+}
+
 @media (max-width: 960px) {
-  .rv-sidebar { width: 176px; }
   .rv-conn-breadcrumb { max-width: 190px; }
-  .rv-cmd-trigger { flex-basis: 190px; }
+  .rv-cmd-trigger { flex-basis: 180px; }
 }

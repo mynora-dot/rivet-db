@@ -43,7 +43,7 @@ fn default_query_req(conn_id: &str, owner: &str, gen: u64, sql: &str) -> QueryRe
         sql: sql.into(),
         page: PageRequest {
             mode: PageMode::Keyset,
-            limit: 500,
+            limit: SPIKE_DATASET_ROWS as u32,
             cursor: None,
         },
         read_only: true,
@@ -693,4 +693,101 @@ async fn query_v1_routes_through_engine_driver_sqlite_registry_and_honors_genera
 
     let _ = std::fs::remove_file(&fallback_path);
     let _ = std::fs::remove_file(&user_db_path);
+}
+
+#[tokio::test]
+async fn query_v1_enforces_page_limit_masks_pii_and_rejects_unregistered_conn_id() {
+    use rivet_db_lib::drivers::lease::ConnectionRegistry;
+    use rivet_db_lib::drivers::sqlite::SqliteDriver;
+    use rivet_db_lib::drivers::{DriverConnectionConfig, EngineDriver, EngineKind, RivetDriver};
+
+    let db_path = temp_db_path("limit_mask");
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+        conn.execute_batch(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL);
+             INSERT INTO users VALUES (1, 'ops.admin@acme.cn');
+             INSERT INTO users VALUES (2, 'vip.buyer@acme.cn');
+             INSERT INTO users VALUES (3, 'ceo.secret@acme.cn');",
+        )
+        .expect("seed users");
+    }
+
+    let mgr = Arc::new(TaskManager::new(db_path.clone(), AclPolicy::default()));
+    let registry = Arc::new(ConnectionRegistry::new());
+
+    // 1. Unregistered conn_id MUST fail closed with CONNECTION_CLOSED (never fall back to fallback db!)
+    let unreg_err = mgr
+        .start_query_v1_with_registry(
+            &registry,
+            main_caller("tab-unreg", 1),
+            default_query_req("pg-prod-unregistered", "tab-unreg", 1, "SELECT 1"),
+            Arc::new(MpscQueryV1Sink {
+                tx: Mutex::new(mpsc::channel().0),
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(unreg_err.code, ErrorCode::ConnectionClosed);
+
+    // 2. Register real SQLite connection and verify `page.limit = 1` + PII masking on `email`
+    let driver = SqliteDriver::new();
+    let cfg = DriverConnectionConfig {
+        conn_id: "sq-users".into(),
+        engine: EngineKind::Sqlite,
+        host: None,
+        port: None,
+        database: db_path.to_string_lossy().into_owned(),
+        username: None,
+        credential_ref: None,
+        ephemeral_uri: None,
+        read_only: true,
+    };
+    driver.connect(cfg.clone()).await.unwrap();
+    registry
+        .register(cfg, Arc::new(EngineDriver::Sqlite(driver)))
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel::<QueryStreamEventV1>();
+    let mut req = default_query_req(
+        "sq-users",
+        "tab-limit",
+        1,
+        "SELECT id, email FROM users ORDER BY id",
+    );
+    req.page.limit = 1;
+    mgr.start_query_v1_with_registry(
+        &registry,
+        main_caller("tab-limit", 1),
+        req,
+        Arc::new(MpscQueryV1Sink { tx: Mutex::new(tx) }),
+    )
+    .expect("start limited masked query");
+
+    let mut received_rows = Vec::new();
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+        match ev {
+            QueryStreamEventV1::Chunk { rows, .. } => received_rows.extend(rows),
+            QueryStreamEventV1::Terminal {
+                status, total_rows, ..
+            } => {
+                assert_eq!(status, TerminalStatus::Completed);
+                assert_eq!(total_rows, 1, "page.limit=1 MUST return exactly 1 row!");
+                break;
+            }
+        }
+    }
+    assert_eq!(received_rows.len(), 1);
+    match &received_rows[0][1] {
+        ValueEnvelopeV2::Text { text } => {
+            assert!(
+                !text.contains("ops.admin@acme.cn"),
+                "query_v1 stream MUST mask PII email before chunk serialization, got: {text}"
+            );
+            assert!(text.contains("***@acme.cn"));
+        }
+        other => panic!("expected masked Text email, got {other:?}"),
+    }
+
+    assert!(mgr.wait_until_idle(Duration::from_secs(5)));
+    let _ = std::fs::remove_file(&db_path);
 }

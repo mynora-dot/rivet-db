@@ -128,6 +128,17 @@ impl DefaultMaskingPolicy {
             .retain(|_, g| g.owner_id != owner_id);
     }
 
+    pub fn revoke_conn_reveals(&self, conn_id: &str) {
+        self.reveals
+            .lock()
+            .unwrap()
+            .retain(|_, g| g.conn_id != conn_id);
+    }
+
+    pub fn revoke_all_reveals(&self) {
+        self.reveals.lock().unwrap().clear();
+    }
+
     fn verify_reveal_grant(&self, ctx: &MaskingContext, token: &str) -> Result<bool, MaskingError> {
         let mut map = self.reveals.lock().unwrap();
         let Some(grant) = map.get(token).cloned() else {

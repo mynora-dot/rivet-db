@@ -786,3 +786,39 @@ impl GridTxSession for SqliteGridTxSession {
         Ok(())
     }
 }
+
+/// Tauri command wiring staged grid optimistic commits into real database transactions,
+/// `CapabilityStore` verification, and ChaCha20-Poly1305 AEAD `SqliteAuditStore`.
+#[tauri::command]
+pub fn grid_commit_tx(
+    window: tauri::WebviewWindow,
+    registry: tauri::State<'_, std::sync::Arc<crate::drivers::lease::ConnectionRegistry>>,
+    capabilities: tauri::State<'_, std::sync::Arc<dyn CapabilityStore>>,
+    audit_store: tauri::State<'_, std::sync::Arc<crate::storage::audit_store::SqliteAuditStore>>,
+    request: GridCommitRequest,
+) -> Result<CommitResult, ApiError> {
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    let driver = registry.driver_for_lease(&lease)?;
+    match driver.as_ref() {
+        crate::drivers::EngineDriver::Sqlite(_) => {
+            let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
+            let backend = SqliteGridTxBackend::new(db_path);
+            execute_grid_commit(
+                window.label(),
+                capabilities.as_ref(),
+                audit_store.as_ref(),
+                &backend,
+                request,
+            )
+        }
+        crate::drivers::EngineDriver::Postgres(_) | crate::drivers::EngineDriver::Mysql(_) => {
+            Err(ApiError::new(
+                ErrorCode::UnsupportedCapability,
+                "remote PostgreSQL/MySQL grid_commit_tx requires an active live SQL transaction backend",
+            ))
+        }
+    }
+}

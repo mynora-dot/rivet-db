@@ -1,6 +1,7 @@
 pub mod connection;
 pub mod mutation;
 pub mod query;
+pub mod schema;
 pub mod transfer;
 
 use crate::protocol::{

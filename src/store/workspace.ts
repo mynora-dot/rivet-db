@@ -25,7 +25,7 @@ import {
   type TaskView,
 } from './taskRegistry';
 
-export type TabKind = 'grid' | 'sql' | 'spike1';
+export type TabKind = 'grid' | 'sql' | 'schema' | 'spike1';
 
 export interface QueryResultSnapshot {
   columns: string[];
@@ -120,6 +120,7 @@ export interface WorkspaceStore {
   closeTopModal(): void;
   toggleCommandPalette(): void;
   setAiEnabled(enabled: boolean): void;
+  setSecurityNotice(notice: string | null): void;
   applyBackendCapability(resp: WriteCapabilityResponse, nowMs?: number): void;
   revokeConnectionCapability(connId: string, notice?: string): void;
 }
@@ -713,6 +714,12 @@ export function createWorkspaceStore(
     setAiEnabled(enabled) {
       set((state) => ({
         security: { ...state.security, aiEnabled: enabled },
+      }));
+    },
+
+    setSecurityNotice(notice) {
+      set((state) => ({
+        security: { ...state.security, lastSecurityNotice: notice },
       }));
     },
 

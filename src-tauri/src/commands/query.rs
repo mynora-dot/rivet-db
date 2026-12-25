@@ -4,6 +4,7 @@ use crate::api::protocol_v1::{
 };
 use crate::drivers::lease::ConnectionRegistry;
 use crate::protocol::CallerContext;
+use crate::security::masking::{DefaultMaskingPolicy, MaskingPolicy};
 use crate::tasks::TaskManager;
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -39,21 +40,22 @@ fn caller_from_window_v1(
     })
 }
 
+/// Strictly routes `query_v1_start` through registered `ConnectionRegistry` leases and
+/// `DefaultMaskingPolicy` across SQLite / PostgreSQL / MySQL. Never silently falls back
+/// to a local SQLite dataset for unregistered connection IDs.
 #[tauri::command]
 pub fn query_v1_start(
     window: WebviewWindow,
     manager: State<'_, Arc<TaskManager>>,
     registry: State<'_, Arc<ConnectionRegistry>>,
+    masking: State<'_, Arc<DefaultMaskingPolicy>>,
     request: QueryRequest,
     on_event: Channel<QueryStreamEventV1>,
 ) -> Result<QueryV1StartResponse, ApiError> {
     let caller = caller_from_window_v1(&window, request.owner_id.clone(), request.generation)?;
     let sink: Arc<dyn QueryV1Sink> = Arc::new(TauriQueryV1ChannelSink { channel: on_event });
-    if registry.current_generation(&request.conn_id).is_ok() {
-        manager.start_query_v1_with_registry(&registry, caller, request, sink)
-    } else {
-        manager.start_query_v1(caller, request, sink)
-    }
+    let policy: Arc<dyn MaskingPolicy> = masking.inner().clone();
+    manager.start_query_v1_with_registry_and_masking(&registry, policy, caller, request, sink)
 }
 
 #[tauri::command]

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { formatEnvelopeForGrid } from '../grid/masking';
 import { resolveShortcutAction } from '../sql/shortcuts';
+import { DEFAULT_POSTGRES_PROD_CONNECTION } from '../store/connection';
 import { isCapabilityActiveForDisplay } from '../store/security';
 import { selectActiveTabConnection } from '../store/selectors';
 import { createWorkspaceStore } from '../store/workspace';
@@ -8,6 +9,7 @@ import { createWorkspaceStore } from '../store/workspace';
 describe('PostgreSQL Frontend Security, Unlock Display & Masking (T2-09)', () => {
   it('reflects Rust capability expiry and auto-relocks immediately on generation bump', async () => {
     const store = createWorkspaceStore(vi.fn(async () => {}));
+    store.getState().registerConnection(DEFAULT_POSTGRES_PROD_CONNECTION, 1);
 
     // Switch to Production PostgreSQL via selectConnection -> titlebar selector follows active tab
     store.getState().selectConnection('pg-prod-orders');

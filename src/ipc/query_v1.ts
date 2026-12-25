@@ -267,3 +267,134 @@ export interface MigrationPlanDto {
   statements: PlannedStatementDto[];
   warnings: MigrationWarningDto[];
 }
+
+export interface ConnectionSummaryDto {
+  connId: string;
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  host?: string | null;
+  port?: number | null;
+  database: string;
+  username?: string | null;
+  readOnly: boolean;
+  generation: number;
+  state: 'connecting' | 'ready' | 'degraded' | 'closed';
+}
+
+export interface CreateConnectionRequest {
+  name: string;
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  environment: 'DEV' | 'STAGING' | 'PROD';
+  host?: string | null;
+  port?: number | null;
+  database: string;
+  username?: string | null;
+  password?: string | null;
+  readOnly?: boolean;
+  useTls?: boolean;
+}
+
+export interface ConnectionLeaseRequest {
+  connId: string;
+  generation: number;
+}
+
+export interface PingInfoDto {
+  latencyMs: number;
+  serverVersion: string;
+}
+
+export interface SchemaColumnDto {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  isPrimaryKey: boolean;
+}
+
+export interface SchemaTableDto {
+  schema?: string | null;
+  name: string;
+  columns: SchemaColumnDto[];
+}
+
+export interface SchemaSnapshotDto {
+  connId: string;
+  generation: number;
+  schemaHash: string;
+  tables: SchemaTableDto[];
+}
+
+export interface MigrationPlanRequestDto {
+  connId: string;
+  generation: number;
+  draft: SchemaDraftDto;
+  dryRun: boolean;
+}
+
+export interface DdlExecuteRequestDto {
+  planRequest: MigrationPlanRequestDto;
+  ownerId: string;
+  writeCapability?: string | null;
+  confirmedTableName?: string | null;
+}
+
+export interface DdlExecuteResponseDto {
+  auditId: string;
+  planId: string;
+  executedStatements: number;
+}
+
+export async function listConnections(): Promise<ConnectionSummaryDto[]> {
+  return invoke<ConnectionSummaryDto[]>('connection_list');
+}
+
+export async function createConnection(
+  request: CreateConnectionRequest,
+): Promise<ConnectionSummaryDto> {
+  return invoke<ConnectionSummaryDto>('connection_create', { request });
+}
+
+export async function pingConnection(request: ConnectionLeaseRequest): Promise<PingInfoDto> {
+  return invoke<PingInfoDto>('connection_ping', { request });
+}
+
+export async function closeConnection(request: ConnectionLeaseRequest): Promise<number> {
+  return invoke<number>('connection_close', { request });
+}
+
+export async function fetchSchemaSnapshot(
+  request: ConnectionLeaseRequest,
+): Promise<SchemaSnapshotDto> {
+  return invoke<SchemaSnapshotDto>('schema_snapshot', { request });
+}
+
+export async function commitGridTx(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>('grid_commit_tx', { request });
+}
+
+export async function registerScopedTransferFile(relativePath: string): Promise<string> {
+  return invoke<string>('transfer_register_scoped_file', { relativePath });
+}
+
+export async function startImport(
+  request: Record<string, unknown>,
+): Promise<import('../transfer/types').ImportResult> {
+  return invoke<import('../transfer/types').ImportResult>('import_start', { request });
+}
+
+export async function startExport(
+  request: Record<string, unknown>,
+): Promise<import('../transfer/types').ExportResult> {
+  return invoke<import('../transfer/types').ExportResult>('export_start', { request });
+}
+
+export async function planDdlMigration(
+  request: MigrationPlanRequestDto,
+): Promise<MigrationPlanDto> {
+  return invoke<MigrationPlanDto>('ddl_plan', { request });
+}
+
+export async function executeDdlMigration(
+  request: DdlExecuteRequestDto,
+): Promise<DdlExecuteResponseDto> {
+  return invoke<DdlExecuteResponseDto>('ddl_execute', { request });
+}

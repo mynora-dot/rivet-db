@@ -1,15 +1,32 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { DatasetInfo, getSpikeDatasetInfo } from './ipc';
-import { ackQueryV1, QUERY_PROTOCOL_VERSION, startQueryV1 } from './ipc/query_v1';
+import {
+  ackQueryV1,
+  createConnection,
+  executeDdlMigration,
+  listConnections,
+  parseConnectionUri,
+  planDdlMigration,
+  QUERY_PROTOCOL_VERSION,
+  registerScopedTransferFile,
+  startExport,
+  startImport,
+  startQueryV1,
+  type ColumnDraftDto,
+  type MigrationPlanDto,
+} from './ipc/query_v1';
 import { UnlockProdModal } from './connection/UnlockProdModal';
 import { DataGrid } from './grid/DataGrid';
 import {
+  advanceKeysetCursor,
   buildKeysetPageRequest,
   createInitialKeysetState,
+  rewindKeysetCursor,
   type PageSize,
   type SortDirection,
 } from './grid/keyset';
+import { SchemaDesigner } from './schema/SchemaDesigner';
 import { SqlConsole } from './sql/SqlConsole';
 import { resolveShortcutAction } from './sql/shortcuts';
 import { SpikeStreamSession, StreamMetrics } from './stream';
@@ -20,6 +37,8 @@ import {
   selectActiveTabTask,
 } from './store/selectors';
 import { useWorkspaceStore, type TabView } from './store/workspace';
+import { TransferWizard } from './transfer/TransferWizard';
+import type { ImportRowError } from './transfer/types';
 import './styles.css';
 
 const DEFAULT_SPIKE_SQL =
@@ -185,13 +204,24 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
   );
 
   const loadPage = useCallback(
-    async (limit: PageSize, sortCol: string | null, sortDir: SortDirection) => {
+    async (
+      limit: PageSize,
+      sortCol: string | null,
+      sortDir: SortDirection,
+      afterCursor: string | null = null,
+    ) => {
       if (!beginTaskStart(tab.id)) return;
       const table = tab.tableName ?? 'spike_records';
       const orderClause = sortCol
         ? `ORDER BY "${sortCol.replace(/"/g, '""')}" ${sortDir.toUpperCase()}`
         : 'ORDER BY id ASC';
-      const sql = `SELECT id, snowflake_id, amount_val, payload FROM "${table.replace(/"/g, '""')}" ${orderClause} LIMIT ${limit}`;
+      const whereClause =
+        afterCursor && /^\d+$/.test(afterCursor)
+          ? sortDir === 'desc'
+            ? `WHERE id < ${afterCursor}`
+            : `WHERE id > ${afterCursor}`
+          : '';
+      const sql = `SELECT id, snowflake_id, amount_val, payload FROM "${table.replace(/"/g, '""')}" ${whereClause} ${orderClause} LIMIT ${limit}`;
       setTabError(tab.id, null);
 
       try {
@@ -202,7 +232,11 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
             generation,
             ownerId: tab.id,
             sql,
-            page: buildKeysetPageRequest({ ...pageState, limit }),
+            page: buildKeysetPageRequest({
+              ...pageState,
+              limit,
+              cursor: afterCursor,
+            }),
             readOnly: true,
             ackTimeoutMs: 15_000,
             maxRowsPerChunk: Math.min(limit, 500),
@@ -248,14 +282,60 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
     ],
   );
 
+  // Derive keyset nextCursor from last row's primary-key `id` cell when page is full
+  const lastRowId = React.useMemo(() => {
+    const last = tab.result.rows[tab.result.rows.length - 1];
+    const firstCell = last?.[0];
+    if (!firstCell) return null;
+    if (firstCell.kind === 'int64' || firstCell.kind === 'uInt64' || firstCell.kind === 'text') {
+      return firstCell.text;
+    }
+    return null;
+  }, [tab.result.rows]);
+
+  const effectivePageState = React.useMemo(
+    () => ({
+      ...pageState,
+      nextCursor: tab.result.rows.length >= pageState.limit ? lastRowId : null,
+    }),
+    [lastRowId, pageState, tab.result.rows.length],
+  );
+
   const handlePageSize = (size: PageSize) => {
-    setPageState((prev) => ({ ...prev, limit: size }));
-    void loadPage(size, pageState.sortColumn, pageState.sortDirection);
+    setPageState((prev) => ({
+      ...prev,
+      limit: size,
+      cursor: null,
+      prevCursors: [],
+      nextCursor: null,
+    }));
+    void loadPage(size, pageState.sortColumn, pageState.sortDirection, null);
   };
 
   const handleSort = (column: string, direction: SortDirection) => {
-    setPageState((prev) => ({ ...prev, sortColumn: column, sortDirection: direction }));
-    void loadPage(pageState.limit, column, direction);
+    setPageState((prev) => ({
+      ...prev,
+      sortColumn: column,
+      sortDirection: direction,
+      cursor: null,
+      prevCursors: [],
+      nextCursor: null,
+    }));
+    void loadPage(pageState.limit, column, direction, null);
+  };
+
+  const handleNextPage = () => {
+    if (!effectivePageState.nextCursor) return;
+    const next = advanceKeysetCursor(effectivePageState);
+    setPageState(next);
+    void loadPage(next.limit, next.sortColumn, next.sortDirection, next.cursor);
+  };
+
+  const handlePrevPage = () => {
+    if (pageState.prevCursors.length === 0) return;
+    const prev = rewindKeysetCursor(effectivePageState);
+    setPageState(prev);
+    void loadPage(prev.limit, prev.sortColumn, prev.sortDirection, prev.cursor);
   };
 
   return (
@@ -267,12 +347,313 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
         columns={tab.result.columns}
         rows={tab.result.rows}
         totalRows={tab.result.totalRows}
-        pageState={pageState}
+        pageState={effectivePageState}
         isLoading={isLoading}
         onChangePageSize={handlePageSize}
         onSortChange={handleSort}
-        onRefresh={() => void loadPage(pageState.limit, pageState.sortColumn, pageState.sortDirection)}
+        onPrevPage={handlePrevPage}
+        onNextPage={handleNextPage}
+        onRefresh={() =>
+          void loadPage(
+            pageState.limit,
+            pageState.sortColumn,
+            pageState.sortDirection,
+            pageState.cursor,
+          )
+        }
       />
+    </div>
+  );
+}
+
+function SchemaTabPane({
+  tab,
+  engine,
+  isProd,
+  generation,
+  capability,
+  onRequestUnlockProd,
+}: {
+  tab: TabView;
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  isProd: boolean;
+  generation: number;
+  capability?: import('./store/security').CapabilityView;
+  onRequestUnlockProd: () => void;
+}) {
+  const tableName = tab.tableName ?? 'spike_records';
+  const [columns, setColumns] = useState<ColumnDraftDto[]>([
+    {
+      name: 'id',
+      dataType: engine === 'sqlite' ? 'INTEGER' : 'BIGINT',
+      nullable: false,
+      isPrimaryKey: true,
+      autoIncrement: engine === 'sqlite',
+    },
+    {
+      name: 'snowflake_id',
+      dataType: 'BIGINT',
+      nullable: false,
+      isPrimaryKey: false,
+      autoIncrement: false,
+    },
+    {
+      name: 'payload',
+      dataType: 'TEXT',
+      nullable: true,
+      isPrimaryKey: false,
+      autoIncrement: false,
+    },
+  ]);
+  const [plan, setPlan] = useState<MigrationPlanDto | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const buildPlanRequest = (dryRun: boolean) => ({
+    connId: tab.connId,
+    generation,
+    dryRun,
+    draft: {
+      sourceEngine: engine,
+      targetEngine: engine,
+      table: { schema: null, name: tableName },
+      existingColumns: [
+        {
+          name: 'id',
+          dataType: engine === 'sqlite' ? 'INTEGER' : 'BIGINT',
+          nullable: false,
+          isPrimaryKey: true,
+          autoIncrement: engine === 'sqlite',
+        },
+        {
+          name: 'snowflake_id',
+          dataType: 'BIGINT',
+          nullable: false,
+          isPrimaryKey: false,
+          autoIncrement: false,
+        },
+      ],
+      desiredColumns: columns,
+      allowDestructiveDrop: false,
+    },
+  });
+
+  const handleDryRun = async () => {
+    setStatusMsg(null);
+    try {
+      const next = await planDdlMigration(buildPlanRequest(true));
+      setPlan(next);
+    } catch (err) {
+      setStatusMsg(`Dry-Run 失败: ${String(err)}`);
+    }
+  };
+
+  const handleExecute = async () => {
+    setStatusMsg(null);
+    try {
+      const res = await executeDdlMigration({
+        planRequest: buildPlanRequest(false),
+        ownerId: tab.id,
+        writeCapability: capability?.token ?? null,
+        confirmedTableName: tableName,
+      });
+      setStatusMsg(`已执行 ${res.executedStatements} 条 DDL（审计 ${res.auditId.slice(0, 8)}）`);
+    } catch (err) {
+      setStatusMsg(`DDL 执行被拒绝: ${String(err)}`);
+    }
+  };
+
+  return (
+    <div className="rv-grid-tab">
+      {statusMsg && <div className="rv-error-banner mono">{statusMsg}</div>}
+      <SchemaDesigner
+        connId={tab.connId}
+        generation={generation}
+        isProd={isProd}
+        tableName={tableName}
+        columns={columns}
+        plan={plan}
+        capability={capability}
+        onChangeColumns={setColumns}
+        onRunDryRun={() => void handleDryRun()}
+        onExecutePlan={() => void handleExecute()}
+        onRequestUnlockProd={onRequestUnlockProd}
+      />
+    </div>
+  );
+}
+
+function NewConnectionModal({
+  onCreated,
+  onClose,
+}: {
+  onCreated: (conn: import('./store/connection').ConnectionView, generation: number) => void;
+  onClose: () => void;
+}) {
+  const [rawUri, setRawUri] = useState('');
+  const [name, setName] = useState('');
+  const [engine, setEngine] = useState<'sqlite' | 'postgres' | 'mysql'>('sqlite');
+  const [environment, setEnvironment] = useState<'DEV' | 'STAGING' | 'PROD'>('DEV');
+  const [host, setHost] = useState('127.0.0.1');
+  const [port, setPort] = useState('5432');
+  const [database, setDatabase] = useState('');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [useTls, setUseTls] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleParseUri = async () => {
+    if (!rawUri.trim()) return;
+    setError(null);
+    try {
+      const parsed = await parseConnectionUri({ rawUri });
+      setEngine(parsed.engine);
+      if (parsed.host) setHost(parsed.host);
+      if (parsed.port) setPort(String(parsed.port));
+      setDatabase(parsed.database);
+      if (parsed.username) setUsername(parsed.username);
+      setUseTls(parsed.useTls);
+    } catch (err) {
+      setError(`URI 解析失败: ${String(err)}`);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      const summary = await createConnection({
+        name: name.trim() || `${engine}:${database}`,
+        engine,
+        environment,
+        host: engine === 'sqlite' ? null : host.trim() || null,
+        port: engine === 'sqlite' ? null : Number.parseInt(port, 10) || null,
+        database: database.trim(),
+        username: engine === 'sqlite' ? null : username.trim() || null,
+        password: password || null,
+        readOnly: environment === 'PROD',
+        useTls,
+      });
+      onCreated(
+        {
+          id: summary.connId,
+          name: name.trim() || summary.database,
+          engine: summary.engine,
+          environment,
+          database: summary.database,
+          readOnly: summary.readOnly,
+        },
+        summary.generation,
+      );
+      onClose();
+    } catch (err) {
+      setError(`连接创建失败: ${String(err)}`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="rv-modal-backdrop" onClick={onClose}>
+      <div className="rv-command-palette" onClick={(e) => e.stopPropagation()}>
+        <div className="rv-palette-header">
+          <span>新建数据库连接（凭证经 OS Keyring 保管）</span>
+          <button type="button" className="btn" onClick={onClose}>
+            关闭
+          </button>
+        </div>
+        <form className="rv-modal-form" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="rv-grid-toolbar-group">
+            <input
+              className="rv-input"
+              placeholder="可选：粘贴连接 URI 自动解析 (postgres:// / mysql:// / sqlite://)"
+              value={rawUri}
+              onChange={(e) => setRawUri(e.target.value)}
+            />
+            <button type="button" className="btn" onClick={() => void handleParseUri()}>
+              解析 URI
+            </button>
+          </div>
+          <div className="rv-grid-toolbar-group">
+            <select
+              className="rv-select"
+              value={engine}
+              onChange={(e) => {
+                const next = e.target.value as 'sqlite' | 'postgres' | 'mysql';
+                setEngine(next);
+                if (next === 'postgres') setPort('5432');
+                if (next === 'mysql') setPort('3306');
+              }}
+            >
+              <option value="sqlite">SQLite</option>
+              <option value="postgres">PostgreSQL</option>
+              <option value="mysql">MySQL</option>
+            </select>
+            <select
+              className="rv-select"
+              value={environment}
+              onChange={(e) => setEnvironment(e.target.value as 'DEV' | 'STAGING' | 'PROD')}
+            >
+              <option value="DEV">DEV</option>
+              <option value="STAGING">STAGING</option>
+              <option value="PROD">PROD（强制只读锁）</option>
+            </select>
+          </div>
+          <input
+            className="rv-input"
+            placeholder="连接名称"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          {engine !== 'sqlite' && (
+            <div className="rv-grid-toolbar-group">
+              <input
+                className="rv-input"
+                placeholder="Host"
+                value={host}
+                onChange={(e) => setHost(e.target.value)}
+              />
+              <input
+                className="rv-input"
+                placeholder="Port"
+                value={port}
+                onChange={(e) => setPort(e.target.value)}
+              />
+            </div>
+          )}
+          <input
+            className="rv-input"
+            placeholder={engine === 'sqlite' ? 'SQLite 文件路径' : '数据库名'}
+            value={database}
+            onChange={(e) => setDatabase(e.target.value)}
+            required
+          />
+          {engine !== 'sqlite' && (
+            <div className="rv-grid-toolbar-group">
+              <input
+                className="rv-input"
+                placeholder="用户名"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+              />
+              <input
+                className="rv-input"
+                type="password"
+                placeholder="密码（仅写入 OS Keyring）"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </div>
+          )}
+          {error && <div className="rv-error-banner mono">{error}</div>}
+          <div className="rv-grid-toolbar-group">
+            <button type="submit" className="btn btn-primary" disabled={submitting}>
+              {submitting ? '正在连接...' : '连接并保存'}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }
@@ -298,6 +679,12 @@ function App() {
   const capabilityByConnId = useWorkspaceStore((s) => s.security.capabilityByConnId);
   const lastSecurityNotice = useWorkspaceStore((s) => s.security.lastSecurityNotice);
 
+  const [scopedTransferHandle, setScopedTransferHandle] = useState<string | null>(null);
+  const [transferRunning, setTransferRunning] = useState(false);
+  const [transferProgress, setTransferProgress] = useState<string | null>(null);
+  const [transferErrors, setTransferErrors] = useState<ImportRowError[]>([]);
+
+  const registerConnection = useWorkspaceStore((s) => s.registerConnection);
   const openTab = useWorkspaceStore((s) => s.openTab);
   const selectConnection = useWorkspaceStore((s) => s.selectConnection);
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
@@ -306,6 +693,7 @@ function App() {
   const toggleCommandPalette = useWorkspaceStore((s) => s.toggleCommandPalette);
   const closeTopModal = useWorkspaceStore((s) => s.closeTopModal);
   const revokeConnectionCapability = useWorkspaceStore((s) => s.revokeConnectionCapability);
+  const setSecurityNotice = useWorkspaceStore((s) => s.setSecurityNotice);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -320,7 +708,24 @@ function App() {
     getSpikeDatasetInfo()
       .then(setDataset)
       .catch(() => {});
-  }, []);
+    listConnections()
+      .then((list) => {
+        for (const item of list) {
+          registerConnection(
+            {
+              id: item.connId,
+              name: item.connId === 'sqlite-default' ? 'sample_ecommerce.db (Spike 100k)' : item.database,
+              engine: item.engine,
+              environment: item.readOnly ? 'PROD' : 'DEV',
+              database: item.database,
+              readOnly: item.readOnly,
+            },
+            item.generation,
+          );
+        }
+      })
+      .catch(() => {});
+  }, [registerConnection]);
 
   // Global shortcut dispatcher strictly routed through ShortcutScope resolver
   useEffect(() => {
@@ -365,6 +770,12 @@ function App() {
           connId,
           sqlText: 'SELECT id, snowflake_id, amount_val FROM spike_records ORDER BY id ASC LIMIT 100',
         });
+      } else if (action === 'SAVE_OR_COMMIT') {
+        setSecurityNotice(
+          activeTab?.kind === 'schema'
+            ? '请在表结构设计器中先执行 Dry-Run 迁移计划'
+            : '当前工作区无待提交暂存变更',
+        );
       } else if (action === 'CLOSE_ACTIVE_TAB' && activeTab) {
         void closeTab(activeTab.id);
       }
@@ -372,10 +783,22 @@ function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeConn?.id, activeTab, aiEnabled, closeTab, closeTopModal, modalStack, openTab, toggleCommandPalette]);
+  }, [
+    activeConn?.id,
+    activeTab,
+    aiEnabled,
+    closeTab,
+    closeTopModal,
+    modalStack,
+    openTab,
+    setSecurityNotice,
+    toggleCommandPalette,
+  ]);
 
   const showCommandPalette = modalStack[modalStack.length - 1] === 'commandPalette';
   const showUnlockModal = modalStack[modalStack.length - 1] === 'unlockProd';
+  const showConnectionModal = modalStack[modalStack.length - 1] === 'connection';
+  const showTransferModal = modalStack[modalStack.length - 1] === 'export';
   const envClass = activeConn ? `rv-env-${activeConn.environment.toLowerCase()}` : 'rv-env-dev';
   const activeCap = activeConn ? capabilityByConnId[activeConn.id] : undefined;
   const isProdUnlocked = Boolean(
@@ -435,6 +858,26 @@ function App() {
         </button>
 
         <div className="rv-titlebar-right">
+          <button type="button" className="btn" onClick={() => openModal('connection')}>
+            新建连接
+          </button>
+          <button type="button" className="btn" onClick={() => openModal('export')}>
+            导入/导出
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() =>
+              openTab({
+                kind: 'schema',
+                title: '表结构设计器',
+                connId: activeConn?.id ?? 'sqlite-default',
+                tableName: activeTab?.tableName ?? 'spike_records',
+              })
+            }
+          >
+            表结构
+          </button>
           <button
             type="button"
             className="btn"
@@ -533,6 +976,15 @@ function App() {
                 readOnly={effectiveReadOnly}
                 executeSignal={executeSignal}
               />
+            ) : activeTab.kind === 'schema' ? (
+              <SchemaTabPane
+                tab={activeTab}
+                engine={activeConn?.engine ?? 'sqlite'}
+                isProd={activeConn?.environment === 'PROD'}
+                generation={activeGen}
+                capability={activeCap}
+                onRequestUnlockProd={() => openModal('unlockProd')}
+              />
             ) : (
               <Spike1CompatPanel dataset={dataset} />
             )}
@@ -557,6 +1009,89 @@ function App() {
           connName={activeConn.name}
           generation={activeGen}
           ownerId={activeTab?.id ?? 'main'}
+          onClose={closeTopModal}
+        />
+      )}
+
+      {showConnectionModal && (
+        <NewConnectionModal
+          onCreated={(conn, gen) => {
+            registerConnection(conn, gen);
+            selectConnection(conn.id);
+          }}
+          onClose={closeTopModal}
+        />
+      )}
+
+      {showTransferModal && activeConn && (
+        <TransferWizard
+          tableName={activeTab?.tableName ?? 'spike_records'}
+          tableColumns={['id', 'snowflake_id', 'amount_val', 'payload']}
+          scopedFileHandle={scopedTransferHandle}
+          isRunning={transferRunning}
+          progressText={transferProgress}
+          errors={transferErrors}
+          onSelectScopedFile={() => {
+            const fname = `${activeTab?.tableName ?? 'spike_records'}_${Date.now()}.csv`;
+            void registerScopedTransferFile(fname)
+              .then((handle) => {
+                setScopedTransferHandle(handle);
+                setTransferProgress(`已签发受控句柄: ${handle}`);
+              })
+              .catch((err) => setTransferProgress(`句柄申请失败: ${String(err)}`));
+          }}
+          onStartImport={(opts) => {
+            setTransferRunning(true);
+            setTransferErrors([]);
+            void startImport({
+              connId: activeConn.id,
+              generation: activeGen,
+              ownerId: activeTab?.id ?? 'main',
+              table: { schema: null, name: activeTab?.tableName ?? 'spike_records' },
+              format: 'csv',
+              sourceHandle: opts.scopedHandle,
+              conflict: opts.conflict,
+              primaryKeyColumns: ['id'],
+              options: {
+                literalNullAsSqlNull: opts.literalNullAsSqlNull,
+                nullTokens: [],
+                delimiter: 44,
+                batchSize: 500,
+              },
+              writeCapability: activeCap?.token ?? '',
+            })
+              .then((res) => {
+                setTransferErrors(res.errors);
+                setTransferProgress(
+                  `导入完成: 新增 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`,
+                );
+              })
+              .catch((err) => setTransferProgress(`导入被拦截: ${String(err)}`))
+              .finally(() => setTransferRunning(false));
+          }}
+          onStartExport={(opts) => {
+            setTransferRunning(true);
+            void startExport({
+              connId: activeConn.id,
+              generation: activeGen,
+              ownerId: activeTab?.id ?? 'main',
+              table: { schema: null, name: activeTab?.tableName ?? 'spike_records' },
+              destinationHandle: opts.scopedHandle,
+              format: opts.format,
+              maskMode: opts.maskMode,
+              writeCapability: activeCap?.token ?? null,
+              includeUtf8Bom: opts.format === 'csv',
+              csvNullToken: '\\N',
+            })
+              .then((res) =>
+                setTransferProgress(
+                  `原子导出完成: ${res.rowsWritten} 行 / ${res.bytesWritten} B`,
+                ),
+              )
+              .catch((err) => setTransferProgress(`导出失败: ${String(err)}`))
+              .finally(() => setTransferRunning(false));
+          }}
+          onCancelTask={() => setTransferProgress('已请求取消传输任务')}
           onClose={closeTopModal}
         />
       )}

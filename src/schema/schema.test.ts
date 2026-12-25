@@ -150,9 +150,23 @@ describe('SchemaDesigner Execution Gate (T3-07)', () => {
       'allow-task-start',
       'allow-task-ack',
       'allow-task-cancel',
+      'allow-spike-dataset-info',
       'allow-query-v1-start',
       'allow-query-v1-ack',
       'allow-query-v1-cancel',
+      'allow-connection-parse-uri',
+      'allow-connection-list',
+      'allow-connection-create',
+      'allow-connection-ping',
+      'allow-connection-close',
+      'allow-schema-snapshot',
+      'allow-conn-unlock-prod',
+      'allow-grid-commit-tx',
+      'allow-transfer-register-scoped-file',
+      'allow-import-start',
+      'allow-export-start',
+      'allow-ddl-plan',
+      'allow-ddl-execute',
     ]) {
       expect(mainCap.permissions).toContain(perm);
     }

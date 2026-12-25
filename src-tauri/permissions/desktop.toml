@@ -1,0 +1,66 @@
+"$schema" = "schemas/schema.json"
+
+[[permission]]
+identifier = "allow-connection-parse-uri"
+description = "Allow parsing database connection URIs without echoing credentials"
+commands.allow = ["connection_parse_uri"]
+
+[[permission]]
+identifier = "allow-connection-list"
+description = "Allow listing registered live connections and generations"
+commands.allow = ["connection_list"]
+
+[[permission]]
+identifier = "allow-connection-create"
+description = "Allow creating and connecting a database connection using OS Keyring"
+commands.allow = ["connection_create"]
+
+[[permission]]
+identifier = "allow-connection-ping"
+description = "Allow pinging a registered database connection lease"
+commands.allow = ["connection_ping"]
+
+[[permission]]
+identifier = "allow-connection-close"
+description = "Allow closing a registered database connection and revoking active leases"
+commands.allow = ["connection_close"]
+
+[[permission]]
+identifier = "allow-schema-snapshot"
+description = "Allow reading schema metadata snapshot for a registered connection lease"
+commands.allow = ["schema_snapshot"]
+
+[[permission]]
+identifier = "allow-conn-unlock-prod"
+description = "Allow requesting a short-lived WriteCapability for a PROD connection after re-auth"
+commands.allow = ["conn_unlock_prod"]
+
+[[permission]]
+identifier = "allow-grid-commit-tx"
+description = "Allow committing staged optimistic-lock grid row mutations with AEAD audit"
+commands.allow = ["grid_commit_tx"]
+
+[[permission]]
+identifier = "allow-transfer-register-scoped-file"
+description = "Allow issuing an opaque scoped file handle inside the granted export root"
+commands.allow = ["transfer_register_scoped_file"]
+
+[[permission]]
+identifier = "allow-import-start"
+description = "Allow executing a capability-gated streaming RFC-4180 CSV import"
+commands.allow = ["import_start"]
+
+[[permission]]
+identifier = "allow-export-start"
+description = "Allow executing a masking-enforced atomic streaming export"
+commands.allow = ["export_start"]
+
+[[permission]]
+identifier = "allow-ddl-plan"
+description = "Allow planning a dialect-safe DDL migration or cross-engine report-only diff"
+commands.allow = ["ddl_plan"]
+
+[[permission]]
+identifier = "allow-ddl-execute"
+description = "Allow executing a validated, capability-gated DDL migration plan"
+commands.allow = ["ddl_execute"]

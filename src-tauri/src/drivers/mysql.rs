@@ -56,7 +56,7 @@ impl MysqlQuerySession {
         mut on_row: F,
     ) -> Result<Vec<String>, DriverError>
     where
-        F: FnMut(Vec<ValueEnvelopeV2>) -> Result<(), DriverError>,
+        F: FnMut(&[String], Vec<ValueEnvelopeV2>) -> Result<(), DriverError>,
     {
         DefaultSqlGuard
             .analyze(SqlGuardRequest {
@@ -87,7 +87,7 @@ impl MysqlQuerySession {
                 for idx in 0..row.len() {
                     cells.push(mysql_row_value_to_envelope_v2(&row, idx)?);
                 }
-                on_row(cells)?;
+                on_row(&columns, cells)?;
             }
             Ok(())
         }
@@ -150,6 +150,13 @@ impl MysqlDriver {
 
     pub fn has_separate_control_pool(&self, conn_id: &str) -> bool {
         self.pools.lock().unwrap().contains_key(conn_id)
+    }
+
+    /// Synchronizes this driver's pool generation with `ConnectionRegistry` as single source of truth.
+    pub fn sync_generation(&self, conn_id: &str, generation: u64) {
+        if let Some(pair) = self.pools.lock().unwrap().get_mut(conn_id) {
+            pair.generation = generation;
+        }
     }
 
     pub fn validate_lease(&self, lease: &ConnectionLease) -> Result<(), DriverError> {
@@ -233,7 +240,7 @@ impl MysqlDriver {
             .await?;
         let mut rows = Vec::new();
         let columns = session
-            .execute_readonly_stream(sql, |cells| {
+            .execute_readonly_stream(sql, |_cols, cells| {
                 rows.push(cells);
                 Ok(())
             })

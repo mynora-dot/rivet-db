@@ -42,14 +42,15 @@ export const DEFAULT_POSTGRES_PROD_CONNECTION: ConnectionView = {
 };
 
 export function createInitialConnectionSlice(): ConnectionSlice {
+  // Only include the truly backend-registered local SQLite connection on startup;
+  // additional SQLite / PostgreSQL / MySQL connections are hydrated via `connection_list`
+  // or added via `connection_create` so UI never points an unregistered ID at local SQLite.
   return {
     byId: {
       [DEFAULT_SQLITE_CONNECTION.id]: DEFAULT_SQLITE_CONNECTION,
-      [DEFAULT_POSTGRES_PROD_CONNECTION.id]: DEFAULT_POSTGRES_PROD_CONNECTION,
     },
     generationById: {
       [DEFAULT_SQLITE_CONNECTION.id]: 1,
-      [DEFAULT_POSTGRES_PROD_CONNECTION.id]: 1,
     },
   };
 }

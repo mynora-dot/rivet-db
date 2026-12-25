@@ -34,6 +34,20 @@ pub enum ConnectionState {
     Closed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionSummary {
+    pub conn_id: String,
+    pub engine: crate::drivers::EngineKind,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub database: String,
+    pub username: Option<String>,
+    pub read_only: bool,
+    pub generation: u64,
+    pub state: ConnectionState,
+}
+
 pub struct ConnectionEntry {
     pub config: DriverConnectionConfig,
     pub generation: AtomicU64,
@@ -83,6 +97,36 @@ impl ConnectionRegistry {
         Ok(ConnectionLease {
             conn_id,
             generation: ConnectionGeneration(1),
+        })
+    }
+
+    pub fn list_connections(&self) -> Vec<ConnectionSummary> {
+        let map = self.entries.lock().unwrap();
+        let mut out: Vec<ConnectionSummary> = map
+            .values()
+            .map(|e| ConnectionSummary {
+                conn_id: e.config.conn_id.clone(),
+                engine: e.config.engine,
+                host: e.config.host.clone(),
+                port: e.config.port,
+                database: e.config.database.clone(),
+                username: e.config.username.clone(),
+                read_only: e.config.read_only,
+                generation: e.generation.load(Ordering::SeqCst),
+                state: e.state,
+            })
+            .collect();
+        out.sort_by(|a, b| a.conn_id.cmp(&b.conn_id));
+        out
+    }
+
+    pub fn get_config(&self, conn_id: &str) -> Result<DriverConnectionConfig, ApiError> {
+        let map = self.entries.lock().unwrap();
+        map.get(conn_id).map(|e| e.config.clone()).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::ConnectionClosed,
+                format!("connection '{conn_id}' is not registered"),
+            )
         })
     }
 
@@ -202,6 +246,7 @@ impl ConnectionRegistry {
                 ));
             }
             let prev = entry.generation.fetch_add(1, Ordering::SeqCst);
+            entry.driver.sync_generation(conn_id, prev + 1);
             (ConnectionGeneration(prev), ConnectionGeneration(prev + 1))
         };
 

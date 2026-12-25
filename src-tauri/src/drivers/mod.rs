@@ -137,6 +137,14 @@ impl EngineDriver {
         }
     }
 
+    pub fn sync_generation(&self, conn_id: &str, generation: u64) {
+        match self {
+            Self::Sqlite(_) => {}
+            Self::Mysql(d) => d.sync_generation(conn_id, generation),
+            Self::Postgres(d) => d.sync_generation(conn_id, generation),
+        }
+    }
+
     /// Resolves the SQLite file path for a dedicated OS worker thread (never shares a Connection).
     pub fn sqlite_db_path(
         &self,

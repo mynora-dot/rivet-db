@@ -63,7 +63,7 @@ impl PgQuerySession {
         mut on_row: F,
     ) -> Result<Vec<String>, DriverError>
     where
-        F: FnMut(Vec<ValueEnvelopeV2>) -> Result<(), DriverError>,
+        F: FnMut(&[String], Vec<ValueEnvelopeV2>) -> Result<(), DriverError>,
     {
         DefaultSqlGuard
             .analyze(SqlGuardRequest {
@@ -113,7 +113,7 @@ impl PgQuerySession {
                 for idx in 0..pg_row.len() {
                     cells.push(pg_row_value_to_envelope_v2(&pg_row, idx)?);
                 }
-                on_row(cells)?;
+                on_row(&columns, cells)?;
             }
             Ok(())
         }
@@ -178,6 +178,13 @@ impl PostgresDriver {
     /// Returns whether an isolated `control_pool` exists alongside `query_pool`.
     pub fn has_separate_control_pool(&self, conn_id: &str) -> bool {
         self.pools.lock().unwrap().contains_key(conn_id)
+    }
+
+    /// Synchronizes this driver's pool generation with `ConnectionRegistry` as single source of truth.
+    pub fn sync_generation(&self, conn_id: &str, generation: u64) {
+        if let Some(pair) = self.pools.lock().unwrap().get_mut(conn_id) {
+            pair.generation = generation;
+        }
     }
 
     /// Bumps the driver's internal connection generation so stale leases are rejected immediately.
@@ -273,7 +280,7 @@ impl PostgresDriver {
             .await?;
         let mut rows = Vec::new();
         let columns = session
-            .execute_readonly_stream(sql, |cells| {
+            .execute_readonly_stream(sql, |_cols, cells| {
                 rows.push(cells);
                 Ok(())
             })

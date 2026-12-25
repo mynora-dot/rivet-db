@@ -4,12 +4,15 @@ use crate::api::protocol_v1::{
     QUERY_PROTOCOL_VERSION,
 };
 use crate::drivers::lease::ConnectionRegistry;
-use crate::drivers::{ConnectionGeneration, ConnectionLease};
+use crate::drivers::{ColumnMeta, ConnectionGeneration, ConnectionLease, EngineDriver};
 use crate::protocol::{
     CallerContext, CancelAck, CancelState, StreamEvent, StreamSink, TaskAckRequest,
     TaskAckResponse, TaskCancelRequest, TaskError, TaskStartRequest, TaskStartResponse,
     TerminalStatus, ValueEnvelope, DEFAULT_ACK_TIMEOUT_MS, MAX_CHUNK_BYTES, MAX_IN_FLIGHT,
     MAX_ROWS_PER_CHUNK,
+};
+use crate::security::masking::{
+    DefaultMaskingPolicy, MaskAction, MaskingContext, MaskingPolicy, OwnedRow,
 };
 use crate::security::sql_guard::{
     DefaultSqlGuard, SqlDialect, SqlExecutionMode, SqlGuard, SqlGuardRequest,
@@ -149,6 +152,8 @@ enum WorkerProtocol {
     QueryV1 {
         conn_id: String,
         sink: Arc<dyn QueryV1Sink>,
+        masking: Arc<dyn MaskingPolicy>,
+        row_limit: Option<u64>,
     },
 }
 
@@ -214,6 +219,7 @@ struct TaskInner {
     terminal_emitted: bool,
     terminal_status: Option<TerminalStatus>,
     interrupt_handle: Option<InterruptHandle>,
+    cancel_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl TaskInner {
@@ -245,6 +251,7 @@ impl TaskControl {
                 terminal_emitted: false,
                 terminal_status: None,
                 interrupt_handle: None,
+                cancel_hook: None,
             }),
             cond: Condvar::new(),
             rows_read: AtomicU64::new(0),
@@ -288,18 +295,25 @@ impl TaskControl {
     }
 
     fn request_cancel(&self, reason: String) -> CancelState {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.terminal_emitted {
-            return CancelState::AlreadyTerminal;
+        let hook = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.terminal_emitted {
+                return CancelState::AlreadyTerminal;
+            }
+            if !guard.cancel_requested {
+                guard.cancel_requested = true;
+                guard.cancel_reason = Some(reason);
+            }
+            if let Some(ref handle) = guard.interrupt_handle {
+                handle.interrupt();
+            }
+            let h = guard.cancel_hook.clone();
+            self.cond.notify_all();
+            h
+        };
+        if let Some(cb) = hook {
+            cb();
         }
-        if !guard.cancel_requested {
-            guard.cancel_requested = true;
-            guard.cancel_reason = Some(reason);
-        }
-        if let Some(ref handle) = guard.interrupt_handle {
-            handle.interrupt();
-        }
-        self.cond.notify_all();
         CancelState::Signaled
     }
 
@@ -335,7 +349,7 @@ impl TaskControl {
                         reason,
                     });
                 }
-                WorkerProtocol::QueryV1 { conn_id, sink } => {
+                WorkerProtocol::QueryV1 { conn_id, sink, .. } => {
                     let _ = sink.send(QueryStreamEventV1::Terminal {
                         protocol_version: QUERY_PROTOCOL_VERSION,
                         task_id: self.task_id.clone(),
@@ -682,12 +696,14 @@ impl TaskManager {
                 "SQL must not be empty",
             ));
         }
-        if !is_single_readonly_select(&sql) {
-            return Err(ApiError::new(
-                ErrorCode::Forbidden,
-                "query_v1 M0 only permits single read-only SELECT/WITH statements",
-            ));
-        }
+        DefaultSqlGuard
+            .analyze(SqlGuardRequest {
+                dialect: SqlDialect::Sqlite,
+                sql: &sql,
+                mode: SqlExecutionMode::ReadOnly,
+                allow_multi_statement: false,
+            })
+            .map_err(ApiError::from)?;
 
         let max_rows = req
             .max_rows_per_chunk
@@ -697,6 +713,7 @@ impl TaskManager {
             Duration::from_millis(req.ack_timeout_ms.unwrap_or(DEFAULT_ACK_TIMEOUT_MS).max(50));
 
         let conn_id = req.conn_id.clone();
+        let masking: Arc<dyn MaskingPolicy> = Arc::new(DefaultMaskingPolicy::new());
         let task_id = self
             .spawn_sqlite_task(
                 caller,
@@ -708,6 +725,8 @@ impl TaskManager {
                 WorkerProtocol::QueryV1 {
                     conn_id: conn_id.clone(),
                     sink,
+                    masking,
+                    row_limit: Some(u64::from(req.page.limit)),
                 },
             )
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
@@ -723,11 +742,32 @@ impl TaskManager {
         })
     }
 
-    /// Starts a `query_v1` SQLite stream routed through a registered `EngineDriver::Sqlite`
-    /// lease, enforcing `ConnectionRegistry` generation checks and fail-closed `DefaultSqlGuard`.
+    /// Starts a `query_v1` stream routed through any registered `EngineDriver`
+    /// (`Sqlite` / `Postgres` / `Mysql`) with default `DefaultMaskingPolicy`.
     pub fn start_query_v1_with_registry(
         &self,
         registry: &ConnectionRegistry,
+        caller: CallerContext,
+        req: QueryRequest,
+        sink: Arc<dyn QueryV1Sink>,
+    ) -> Result<QueryV1StartResponse, ApiError> {
+        self.start_query_v1_with_registry_and_masking(
+            registry,
+            Arc::new(DefaultMaskingPolicy::new()),
+            caller,
+            req,
+            sink,
+        )
+    }
+
+    /// Starts a `query_v1` stream routed through a registered `EngineDriver` (`Sqlite` /
+    /// `Postgres` / `Mysql`), enforcing `ConnectionRegistry` generation checks, dialect-exact
+    /// fail-closed `DefaultSqlGuard`, `MaskingPolicy` on every emitted row, `page.limit` row cap,
+    /// and engine-appropriate cancellation (`InterruptHandle` / `pg_cancel_backend` / `KILL QUERY`).
+    pub fn start_query_v1_with_registry_and_masking(
+        &self,
+        registry: &ConnectionRegistry,
+        masking: Arc<dyn MaskingPolicy>,
         caller: CallerContext,
         req: QueryRequest,
         sink: Arc<dyn QueryV1Sink>,
@@ -756,7 +796,7 @@ impl TaskManager {
         if !req.read_only {
             return Err(ApiError::new(
                 ErrorCode::Forbidden,
-                "query_v1 Phase 1 SQLite path requires read_only=true",
+                "query_v1 streaming endpoint requires read_only=true (use explicit capability mutation commands for writes)",
             ));
         }
 
@@ -767,12 +807,17 @@ impl TaskManager {
             generation: ConnectionGeneration(req.generation),
         };
         let driver = registry.driver_for_lease(&lease)?;
-        let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
+
+        let dialect = match driver.as_ref() {
+            EngineDriver::Sqlite(_) => SqlDialect::Sqlite,
+            EngineDriver::Postgres(_) => SqlDialect::Postgres,
+            EngineDriver::Mysql(_) => SqlDialect::Mysql,
+        };
 
         let sql = req.sql.trim().to_string();
         DefaultSqlGuard
             .analyze(SqlGuardRequest {
-                dialect: SqlDialect::Sqlite,
+                dialect,
                 sql: &sql,
                 mode: SqlExecutionMode::ReadOnly,
                 allow_multi_statement: false,
@@ -785,22 +830,45 @@ impl TaskManager {
             .clamp(1, MAX_ROWS_PER_CHUNK);
         let ack_timeout =
             Duration::from_millis(req.ack_timeout_ms.unwrap_or(DEFAULT_ACK_TIMEOUT_MS).max(50));
-
+        let row_limit = Some(u64::from(req.page.limit));
         let conn_id = req.conn_id.clone();
-        let task_id = self
-            .spawn_sqlite_task(
-                caller,
-                Some(conn_id.clone()),
-                db_path,
-                sql,
-                max_rows,
-                ack_timeout,
-                WorkerProtocol::QueryV1 {
-                    conn_id: conn_id.clone(),
-                    sink,
-                },
-            )
-            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+
+        let task_id = match driver.as_ref() {
+            EngineDriver::Sqlite(_) => {
+                let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
+                self.spawn_sqlite_task(
+                    caller,
+                    Some(conn_id.clone()),
+                    db_path,
+                    sql,
+                    max_rows,
+                    ack_timeout,
+                    WorkerProtocol::QueryV1 {
+                        conn_id: conn_id.clone(),
+                        sink,
+                        masking,
+                        row_limit,
+                    },
+                )
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+            }
+            EngineDriver::Postgres(_) | EngineDriver::Mysql(_) => self
+                .spawn_remote_query_v1_task(
+                    caller,
+                    lease,
+                    driver,
+                    sql,
+                    max_rows,
+                    ack_timeout,
+                    WorkerProtocol::QueryV1 {
+                        conn_id: conn_id.clone(),
+                        sink,
+                        masking,
+                        row_limit,
+                    },
+                )
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?,
+        };
 
         Ok(QueryV1StartResponse {
             protocol_version: QUERY_PROTOCOL_VERSION,
@@ -811,6 +879,89 @@ impl TaskManager {
             max_rows_per_chunk: max_rows,
             max_chunk_bytes: MAX_CHUNK_BYTES,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_remote_query_v1_task(
+        &self,
+        caller: CallerContext,
+        lease: ConnectionLease,
+        driver: Arc<EngineDriver>,
+        sql: String,
+        max_rows: usize,
+        ack_timeout: Duration,
+        proto: WorkerProtocol,
+    ) -> Result<String, TaskError> {
+        let task_id = Uuid::new_v4().to_string();
+        let control = Arc::new(TaskControl::new(
+            task_id.clone(),
+            caller,
+            Some(lease.conn_id.clone()),
+        ));
+
+        {
+            let mut map = self.tasks.lock().unwrap();
+            map.insert(task_id.clone(), Arc::clone(&control));
+        }
+
+        let tasks_ref = Arc::clone(&self.tasks);
+        let tombstones_ref = Arc::clone(&self.tombstones);
+        let workers_ref = Arc::clone(&self.active_workers);
+        let worker_control = Arc::clone(&control);
+        let worker_task_id = task_id.clone();
+
+        workers_ref.fetch_add(1, Ordering::SeqCst);
+
+        let spawn_res = thread::Builder::new()
+            .name(format!("rivet-remote-{}", &worker_task_id[..8]))
+            .spawn(move || {
+                run_remote_sql_worker(
+                    lease,
+                    driver,
+                    sql,
+                    max_rows,
+                    ack_timeout,
+                    worker_control.clone(),
+                    proto,
+                );
+
+                let final_status = worker_control
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .terminal_status
+                    .unwrap_or(TerminalStatus::Failed);
+
+                {
+                    let mut map = tasks_ref.lock().unwrap();
+                    map.remove(&worker_task_id);
+                }
+                {
+                    let mut tombs = tombstones_ref.lock().unwrap();
+                    if tombs.len() > 256 {
+                        tombs.clear();
+                    }
+                    tombs.insert(
+                        worker_task_id,
+                        TaskTombstone {
+                            owner: worker_control.owner.clone(),
+                            conn_id: worker_control.conn_id.clone(),
+                            _status: final_status,
+                        },
+                    );
+                }
+                workers_ref.fetch_sub(1, Ordering::SeqCst);
+            });
+
+        if let Err(e) = spawn_res {
+            self.tasks.lock().unwrap().remove(&task_id);
+            self.active_workers.fetch_sub(1, Ordering::SeqCst);
+            return Err(TaskError::Internal(format!(
+                "failed to spawn remote query worker thread: {e}"
+            )));
+        }
+
+        Ok(task_id)
     }
 
     /// Cancels all active `query_v1` tasks bound to a specific `(conn_id, generation)` via InterruptHandle.
@@ -1251,7 +1402,9 @@ fn run_sqlite_worker(
                         }
                         RowCells::Legacy(v)
                     }
-                    WorkerProtocol::QueryV1 { .. } => {
+                    WorkerProtocol::QueryV1 {
+                        conn_id, masking, ..
+                    } => {
                         let mut v = Vec::with_capacity(col_count);
                         for (idx, decl) in col_decls.iter().enumerate() {
                             match row.get_ref(idx) {
@@ -1272,10 +1425,55 @@ fn run_sqlite_worker(
                                 }
                             }
                         }
-                        RowCells::QueryV1(v)
+                        let col_metas: Vec<ColumnMeta> = columns
+                            .iter()
+                            .zip(col_decls.iter())
+                            .map(|(name, decl)| ColumnMeta {
+                                name: name.clone(),
+                                data_type: decl.clone().unwrap_or_else(|| "TEXT".into()),
+                                nullable: true,
+                                is_primary_key: false,
+                            })
+                            .collect();
+                        let mask_ctx = MaskingContext {
+                            conn_id: conn_id.clone(),
+                            table_name: None,
+                            row_key: None,
+                            owner_id: control.owner.owner_id.clone(),
+                            action: MaskAction::SqlResult,
+                            reveal_token: None,
+                            export_unmasked_authorized: false,
+                        };
+                        let masked = match masking.apply(
+                            &mask_ctx,
+                            OwnedRow {
+                                columns: col_metas,
+                                cells: v,
+                            },
+                        ) {
+                            Ok(r) => r.cells,
+                            Err(e) => {
+                                drop(rows_iter);
+                                drop(stmt);
+                                drop(conn);
+                                control.emit_terminal_once(
+                                    &proto,
+                                    TerminalStatus::Failed,
+                                    total_rows,
+                                    total_chunks,
+                                    Some(e.to_string()),
+                                );
+                                return;
+                            }
+                        };
+                        RowCells::QueryV1(masked)
                     }
                 };
-                control.rows_read.fetch_add(1, Ordering::SeqCst);
+                let read_so_far = control.rows_read.fetch_add(1, Ordering::SeqCst) + 1;
+                let row_limit = match &proto {
+                    WorkerProtocol::Legacy(_) => None,
+                    WorkerProtocol::QueryV1 { row_limit, .. } => *row_limit,
+                };
 
                 let row_bytes = cells.encoded_len();
 
@@ -1343,6 +1541,45 @@ fn run_sqlite_worker(
                         return;
                     }
                     batch_est_bytes = base_overhead_bytes;
+                }
+
+                // Honor explicit `page.limit` row cap cleanly for `query_v1`
+                if let Some(limit) = row_limit {
+                    if read_so_far >= limit {
+                        if !batch.is_empty() {
+                            if let Err((status, reason)) = flush_chunk(
+                                &control,
+                                &proto,
+                                &columns,
+                                &mut batch,
+                                &mut total_rows,
+                                &mut total_chunks,
+                            ) {
+                                drop(rows_iter);
+                                drop(stmt);
+                                drop(conn);
+                                control.emit_terminal_once(
+                                    &proto,
+                                    status,
+                                    total_rows,
+                                    total_chunks,
+                                    Some(reason),
+                                );
+                                return;
+                            }
+                        }
+                        drop(rows_iter);
+                        drop(stmt);
+                        drop(conn);
+                        control.emit_terminal_once(
+                            &proto,
+                            TerminalStatus::Completed,
+                            total_rows,
+                            total_chunks,
+                            None,
+                        );
+                        return;
+                    }
                 }
             }
             Ok(None) => {
@@ -1491,7 +1728,7 @@ fn flush_chunk(
             }
             (row_len, sink.send(event))
         }
-        (WorkerProtocol::QueryV1 { conn_id, sink }, ChunkBatch::QueryV1(batch_rows)) => {
+        (WorkerProtocol::QueryV1 { conn_id, sink, .. }, ChunkBatch::QueryV1(batch_rows)) => {
             let rows = std::mem::take(batch_rows);
             let row_len = rows.len() as u64;
             let mut event = QueryStreamEventV1::Chunk {
@@ -1567,4 +1804,308 @@ fn classify_sqlite_error(control: &TaskControl, err: rusqlite::Error) -> (Termin
         );
     }
     (TerminalStatus::Failed, format!("sqlite error: {err}"))
+}
+
+fn run_remote_sql_worker(
+    lease: ConnectionLease,
+    driver: Arc<EngineDriver>,
+    sql: String,
+    max_rows_per_chunk: usize,
+    ack_timeout: Duration,
+    control: Arc<TaskControl>,
+    proto: WorkerProtocol,
+) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            control.emit_terminal_once(
+                &proto,
+                TerminalStatus::Failed,
+                0,
+                0,
+                Some(format!("failed to initialize remote query runtime: {e}")),
+            );
+            return;
+        }
+    };
+
+    let (conn_id, masking, row_limit) = match &proto {
+        WorkerProtocol::QueryV1 {
+            conn_id,
+            masking,
+            row_limit,
+            ..
+        } => (conn_id.clone(), Arc::clone(masking), *row_limit),
+        WorkerProtocol::Legacy(_) => unreachable!("remote worker is query_v1 only"),
+    };
+
+    let mut total_rows: u64 = 0;
+    let mut total_chunks: u64 = 0;
+    let mut batch = ChunkBatch::new_for(&proto, max_rows_per_chunk);
+    let mut columns_seen: Vec<String> = Vec::new();
+    let mut batch_est_bytes: usize = 512;
+    let mut base_overhead_bytes: usize = 512;
+    let mut stop_terminal: Option<(TerminalStatus, Option<String>)> = None;
+
+    let rt_handle = rt.handle().clone();
+
+    rt.block_on(async {
+        let mut handle_row = |cols: &[String],
+                              cells: Vec<ValueEnvelopeV2>|
+         -> Result<(), crate::drivers::error::DriverError> {
+            if control.inner.lock().unwrap().cancel_requested {
+                let reason = control.inner.lock().unwrap().cancel_reason.clone();
+                stop_terminal = Some((TerminalStatus::Cancelled, reason));
+                return Err(crate::drivers::error::DriverError::Internal(
+                    "cancelled".into(),
+                ));
+            }
+
+            if columns_seen.is_empty() && !cols.is_empty() {
+                columns_seen = cols.to_vec();
+                base_overhead_bytes = serde_json::to_vec(&QueryStreamEventV1::Chunk {
+                    protocol_version: QUERY_PROTOCOL_VERSION,
+                    task_id: control.task_id.clone(),
+                    conn_id: conn_id.clone(),
+                    conn_generation: control.owner.conn_generation,
+                    seq: u64::MAX,
+                    columns: columns_seen.clone(),
+                    rows: Vec::new(),
+                    byte_size: MAX_CHUNK_BYTES,
+                })
+                .map(|b| b.len())
+                .unwrap_or(512)
+                    + 64;
+                batch_est_bytes = base_overhead_bytes;
+            }
+
+            if batch.is_empty() {
+                if let Err((status, reason)) = wait_for_credit(&control, ack_timeout) {
+                    stop_terminal = Some((status, Some(reason)));
+                    return Err(crate::drivers::error::DriverError::Internal(
+                        "backpressure stop".into(),
+                    ));
+                }
+            }
+
+            let col_metas: Vec<ColumnMeta> = columns_seen
+                .iter()
+                .map(|name| ColumnMeta {
+                    name: name.clone(),
+                    data_type: "TEXT".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                })
+                .collect();
+            let mask_ctx = MaskingContext {
+                conn_id: conn_id.clone(),
+                table_name: None,
+                row_key: None,
+                owner_id: control.owner.owner_id.clone(),
+                action: MaskAction::SqlResult,
+                reveal_token: None,
+                export_unmasked_authorized: false,
+            };
+            let masked = masking
+                .apply(
+                    &mask_ctx,
+                    OwnedRow {
+                        columns: col_metas,
+                        cells,
+                    },
+                )
+                .map_err(|e| crate::drivers::error::DriverError::Internal(e.to_string()))?
+                .cells;
+
+            let row_cells = RowCells::QueryV1(masked);
+            let read_so_far = control.rows_read.fetch_add(1, Ordering::SeqCst) + 1;
+            let row_bytes = row_cells.encoded_len();
+
+            if !batch.is_empty() && (batch_est_bytes + row_bytes > MAX_CHUNK_BYTES) {
+                if let Err((status, reason)) = flush_chunk(
+                    &control,
+                    &proto,
+                    &columns_seen,
+                    &mut batch,
+                    &mut total_rows,
+                    &mut total_chunks,
+                ) {
+                    stop_terminal = Some((status, Some(reason)));
+                    return Err(crate::drivers::error::DriverError::Internal(
+                        "flush stop".into(),
+                    ));
+                }
+                batch_est_bytes = base_overhead_bytes;
+                if let Err((status, reason)) = wait_for_credit(&control, ack_timeout) {
+                    stop_terminal = Some((status, Some(reason)));
+                    return Err(crate::drivers::error::DriverError::Internal(
+                        "backpressure stop".into(),
+                    ));
+                }
+            }
+
+            batch.push(row_cells);
+            batch_est_bytes += row_bytes;
+
+            if batch.len() >= max_rows_per_chunk {
+                if let Err((status, reason)) = flush_chunk(
+                    &control,
+                    &proto,
+                    &columns_seen,
+                    &mut batch,
+                    &mut total_rows,
+                    &mut total_chunks,
+                ) {
+                    stop_terminal = Some((status, Some(reason)));
+                    return Err(crate::drivers::error::DriverError::Internal(
+                        "flush stop".into(),
+                    ));
+                }
+                batch_est_bytes = base_overhead_bytes;
+            }
+
+            if let Some(limit) = row_limit {
+                if read_so_far >= limit {
+                    stop_terminal = Some((TerminalStatus::Completed, None));
+                    return Err(crate::drivers::error::DriverError::Internal(
+                        "row limit reached".into(),
+                    ));
+                }
+            }
+            Ok(())
+        };
+
+        let exec_res = match driver.as_ref() {
+            EngineDriver::Postgres(pg) => {
+                match pg.begin_query_session(&lease, &control.task_id).await {
+                    Ok(session) => {
+                        let target = session.cancel_target().clone();
+                        let drv = Arc::clone(&driver);
+                        let lse = lease.clone();
+                        let h = rt_handle.clone();
+                        {
+                            let mut guard = control.inner.lock().unwrap();
+                            if guard.cancel_requested {
+                                let reason = guard.cancel_reason.clone();
+                                drop(guard);
+                                drop(session);
+                                control.emit_terminal_once(
+                                    &proto,
+                                    TerminalStatus::Cancelled,
+                                    total_rows,
+                                    total_chunks,
+                                    reason,
+                                );
+                                return;
+                            }
+                            guard.cancel_hook = Some(Arc::new(move || {
+                                if let EngineDriver::Postgres(p) = drv.as_ref() {
+                                    let l = lse.clone();
+                                    let t = target.clone();
+                                    let drv_inner = Arc::clone(&drv);
+                                    h.spawn(async move {
+                                        if let EngineDriver::Postgres(p2) = drv_inner.as_ref() {
+                                            let _ = p2.cancel_backend(&l, &t).await;
+                                        }
+                                    });
+                                    let _ = p;
+                                }
+                            }));
+                        }
+                        session.execute_readonly_stream(&sql, &mut handle_row).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            EngineDriver::Mysql(my) => match my.begin_query_session(&lease, &control.task_id).await
+            {
+                Ok(session) => {
+                    let target = session.cancel_target().clone();
+                    let drv = Arc::clone(&driver);
+                    let lse = lease.clone();
+                    let h = rt_handle.clone();
+                    {
+                        let mut guard = control.inner.lock().unwrap();
+                        if guard.cancel_requested {
+                            let reason = guard.cancel_reason.clone();
+                            drop(guard);
+                            drop(session);
+                            control.emit_terminal_once(
+                                &proto,
+                                TerminalStatus::Cancelled,
+                                total_rows,
+                                total_chunks,
+                                reason,
+                            );
+                            return;
+                        }
+                        guard.cancel_hook = Some(Arc::new(move || {
+                            let l = lse.clone();
+                            let t = target.clone();
+                            let drv_inner = Arc::clone(&drv);
+                            h.spawn(async move {
+                                if let EngineDriver::Mysql(m2) = drv_inner.as_ref() {
+                                    let _ = m2.kill_query_backend(&l, &t).await;
+                                }
+                            });
+                        }));
+                    }
+                    session.execute_readonly_stream(&sql, &mut handle_row).await
+                }
+                Err(e) => Err(e),
+            },
+            EngineDriver::Sqlite(_) => unreachable!("SQLite handled by dedicated OS worker"),
+        };
+
+        // Flush any remaining rows when completed normally or stopped by row_limit
+        let completed_ok =
+            exec_res.is_ok() || matches!(stop_terminal, Some((TerminalStatus::Completed, _)));
+        if completed_ok && !batch.is_empty() {
+            if let Err((status, reason)) = flush_chunk(
+                &control,
+                &proto,
+                &columns_seen,
+                &mut batch,
+                &mut total_rows,
+                &mut total_chunks,
+            ) {
+                stop_terminal = Some((status, Some(reason)));
+            }
+        }
+
+        if let Some((status, reason)) = stop_terminal {
+            control.emit_terminal_once(&proto, status, total_rows, total_chunks, reason);
+        } else {
+            match exec_res {
+                Ok(_) => {
+                    control.emit_terminal_once(
+                        &proto,
+                        TerminalStatus::Completed,
+                        total_rows,
+                        total_chunks,
+                        None,
+                    );
+                }
+                Err(e) => {
+                    let guard = control.inner.lock().unwrap();
+                    let (status, reason) = if guard.cancel_requested {
+                        (
+                            TerminalStatus::Cancelled,
+                            guard
+                                .cancel_reason
+                                .clone()
+                                .or_else(|| Some("cancelled".into())),
+                        )
+                    } else {
+                        (TerminalStatus::Failed, Some(e.to_string()))
+                    };
+                    drop(guard);
+                    control.emit_terminal_once(&proto, status, total_rows, total_chunks, reason);
+                }
+            }
+        }
+    });
 }

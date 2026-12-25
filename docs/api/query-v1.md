@@ -78,13 +78,13 @@
 - 新增前端 IPC 镜像：`unlockProdConnection`（`conn_unlock_prod`）与 `parseConnectionUri`（`connection_parse_uri`）。
 - PostgreSQL 侧采用双层只读防线（`DefaultSqlGuard` + `SET TRANSACTION READ ONLY`）、独立 `control_pool` + `pg_cancel_backend` PID/用户/指纹/权限核验、`DefaultMaskingPolicy` 六类出口统一脱敏，以及 `SqliteAuditStore` 密文审计落库。
 
-## 6. 协议与模块接线状态矩阵（2026-12-25 审计校准）
+## 6. 协议与模块接线状态矩阵（2026-12-25 批次 C 接线后）
 
 | 协议 / 模块 | 状态 | 权限 / 安全边界 | 回归测试 |
 | --- | --- | --- | --- |
 | `task_start` / `task_ack` / `task_cancel` / `spike_dataset_info` | **FROZEN (Spike 1, Runtime Wired)** | `main` 窗口 ACL + Credit/ACK + `InterruptHandle` | `acl`、`cancel`、`stream`（8/8 PASS） |
-| `query_v1_start` / `query_v1_ack` / `query_v1_cancel` | **PARTIAL (SQLite Runtime Wired; PG/MySQL 整改中)** | `protocolVersion=1`、`conn_id` + `generation`、`ValueEnvelopeV2` | `protocol_v1`、`query_v1` |
-| `connection_parse_uri` / `conn_unlock_prod` | **LIB-ONLY (待批次 C 接入 Tauri Runtime)** | 逐段 decode 不回显密码、Keyring 健康检查、单调时钟 `WriteCapability` | `connection`、`security_capability` |
-| `grid_commit_tx` / `DefaultMaskingPolicy` / `SqliteAuditStore` | **REMEDIATING (批次 B/C)** | 复合主键 + 乐观锁 + AEAD 密文审计 + 全出口统一脱敏 | `grid_commit`、`masking`、`audit_redaction` |
-| RFC-4180 CSV 导入 / 原子流式导出 / 三引擎 DDL Planner | **REMEDIATING (批次 B/C)** | 真流式读取 + 批尾取消回滚 + Win32 原子替换 + DDL 默认值差异 | `import_csv`、`export_atomic`、`ddl_planner` |
-| PostgreSQL / MySQL 驱动与服务端取消 | **REMEDIATING (批次 B/C；缺在线库实测)** | 物理连接会话绑定取消 + 脏连接丢弃 + 无 `f64` | `postgres_*`、`mysql_*`（无 URL 时显式 `[SKIPPED]`） |
+| `query_v1_start` / `query_v1_ack` / `query_v1_cancel` | **RUNTIME WIRED (SQLite/PG/MySQL)** | `protocolVersion=1`、`conn_id` + `generation`、`DefaultSqlGuard`、`DefaultMaskingPolicy`、`page.limit` | `protocol_v1`、`query_v1` |
+| `connection_*` / `schema_snapshot` / `conn_unlock_prod` | **RUNTIME WIRED (main capability)** | OS Keyring、`ConnectionRegistry` 单一 `generation`、三路联级撤销（任务/写能力/PII 揭示） | `connection`、`security_capability`、`runtime_wiring` |
+| `grid_commit_tx` / `DefaultMaskingPolicy` / `SqliteAuditStore` | **RUNTIME WIRED (SQLite tx + AEAD)** | 复合主键 + 乐观锁 + ChaCha20-Poly1305 AEAD 密文审计 + 全出口统一脱敏 | `grid_commit`、`masking`、`audit_redaction` |
+| `transfer_register_scoped_file` / `import_start` / `export_start` / `ddl_plan` / `ddl_execute` | **RUNTIME WIRED (main capability)** | Opaque 句柄表、真流式 RFC-4180 + 批尾取消回滚、Win32 `ReplaceFileW` 原子替换、三引擎 DDL Planner | `import_csv`、`export_atomic`、`ddl_planner`、`runtime_wiring` |
+| PostgreSQL / MySQL 在线实测与 macOS 打包 | **PENDING LIVE ENV** | 物理会话绑定取消与脏连接关闭已落地；真实 PG/MySQL 实例与 macOS `.dmg/.app` 待对应环境实测 | `postgres_*`、`mysql_*`（无 URL 时显式 `[SKIPPED]`） |

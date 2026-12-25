@@ -266,6 +266,11 @@ impl SqliteDriver {
         Self::default()
     }
 
+    /// Registers a validated local SQLite path synchronously during runtime startup.
+    pub fn register_local_path(&self, conn_id: impl Into<String>, path: PathBuf) {
+        self.paths.lock().unwrap().insert(conn_id.into(), path);
+    }
+
     /// Resolves the SQLite database file path bound to `lease` without sharing any `!Sync` Connection.
     pub fn resolve_db_path(&self, lease: &ConnectionLease) -> Result<PathBuf, DriverError> {
         self.paths
