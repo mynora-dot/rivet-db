@@ -231,7 +231,7 @@ impl ConnectionRegistry {
         conn_id: &str,
         _reason: GenerationReason,
     ) -> Result<ConnectionGeneration, ApiError> {
-        let (old_gen, new_gen) = {
+        let (old_gen, new_gen, driver) = {
             let map = self.entries.lock().unwrap();
             let entry = map.get(conn_id).ok_or_else(|| {
                 ApiError::new(
@@ -246,11 +246,17 @@ impl ConnectionRegistry {
                 ));
             }
             let prev = entry.generation.fetch_add(1, Ordering::SeqCst);
-            entry.driver.sync_generation(conn_id, prev + 1);
-            (ConnectionGeneration(prev), ConnectionGeneration(prev + 1))
+            (
+                ConnectionGeneration(prev),
+                ConnectionGeneration(prev + 1),
+                Arc::clone(&entry.driver),
+            )
         };
 
+        // R2-14: Fire revocation hooks FIRST while the remote driver pool still accepts `old_gen`
+        // for `pg_cancel_backend` / `KILL QUERY`, then advance the driver's pool generation!
         self.notify_revoke(conn_id, old_gen, RevokeReason::StaleGeneration);
+        driver.sync_generation(conn_id, new_gen.0);
         Ok(new_gen)
     }
 

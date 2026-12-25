@@ -702,3 +702,223 @@ fn interleaved_in_memory_transactions_never_lose_updates_and_sqlite_grid_backend
         Some("failed")
     );
 }
+
+#[test]
+fn r2_01_stale_pk_never_modifies_multiple_rows_and_r2_02_two_threads_auto_advance_version() {
+    use rivet_db_lib::commands::mutation::SqliteGridTxBackend;
+    use rivet_db_lib::storage::audit_store::SqliteAuditStore;
+    use rivet_db_lib::storage::meta::{Environment, MetaStore, NewConnectionRecord};
+    use rusqlite::Connection;
+    use std::sync::{Arc, Barrier};
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let data_db = dir.path().join("r2_grid.db");
+    let meta_db = dir.path().join("r2_meta.db");
+
+    {
+        let conn = Connection::open(&data_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pairs (
+                a INTEGER NOT NULL,
+                b INTEGER NOT NULL,
+                val TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                PRIMARY KEY (a, b)
+            );
+            INSERT INTO pairs VALUES (1, 1, 'before', 1);
+            INSERT INTO pairs VALUES (1, 2, 'before', 1);
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY,
+                status TEXT NOT NULL,
+                version INTEGER NOT NULL
+            );
+            INSERT INTO items VALUES (1, 'PENDING', 1);",
+        )
+        .unwrap();
+    }
+
+    let meta = MetaStore::open(&meta_db).unwrap();
+    let saved_id = meta
+        .ensure_connection_with_id(
+            "r2-sqlite",
+            NewConnectionRecord {
+                name: "R2 Grid".into(),
+                engine: rivet_db_lib::drivers::EngineKind::Sqlite,
+                environment: Environment::Prod,
+                group_name: None,
+                host: None,
+                port: None,
+                database_name: data_db.to_string_lossy().into_owned(),
+                username: None,
+                credential_ref: None,
+                tls_config_json: "{}".into(),
+                ssh_config_json: "{}".into(),
+                readonly_default: true,
+            },
+        )
+        .unwrap()
+        .id;
+
+    let cap_store = Arc::new(InMemoryCapabilityStore::new());
+    let token = cap_store
+        .issue(UnlockRequest {
+            conn_id: saved_id.clone(),
+            generation: ConnectionGeneration(1),
+            owner_id: "tab-r2".into(),
+            window_label: "main".into(),
+            scope: CapabilityScope {
+                grid_write: true,
+                ..Default::default()
+            },
+            ttl: Duration::from_secs(60),
+            reason: "r2 concurrency test".into(),
+            ticket: "CHG-2026-R2".into(),
+            reauth_token: ReauthToken::new("ok-reauth"),
+        })
+        .unwrap()
+        .token_id;
+    let audit_store = Arc::new(SqliteAuditStore::open(&meta_db, 30).unwrap());
+    let backend = Arc::new(SqliteGridTxBackend::new(&data_db));
+
+    // R2-01: Stale single-column PK on composite-PK table (a, b) with atomic=false MUST fail and modify 0 rows!
+    let stale_err = execute_grid_commit(
+        "main",
+        cap_store.as_ref(),
+        audit_store.as_ref(),
+        backend.as_ref(),
+        GridCommitRequest {
+            conn_id: saved_id.clone(),
+            generation: 1,
+            owner_id: "tab-r2".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "pairs".into(),
+            },
+            primary_key_columns: vec!["a".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "a".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Int64 {
+                    text: "1".into(),
+                    signed: true,
+                }),
+                expected_values: vec![],
+                edits: vec![ColumnEdit {
+                    column: "val".into(),
+                    value: ValueEnvelopeV2::Text {
+                        text: "after".into(),
+                    },
+                }],
+                delete: false,
+            }],
+            atomic: false,
+            write_capability: token.clone(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::Conflict);
+
+    // Confirm BOTH rows in `pairs` remain untouched ('before')!
+    {
+        let conn = Connection::open(&data_db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT a, b, val FROM pairs ORDER BY a, b")
+            .unwrap();
+        let rows: Vec<(i64, i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(1, 1, "before".into()), (1, 2, "before".into())],
+            "stale PK MUST NOT modify any row!"
+        );
+    }
+
+    // R2-02: Two concurrent threads starting at version=1 WITHOUT explicit version edit!
+    // Exactly 1 thread commits (advancing version 1 -> 2 atomically) and the other gets VersionMismatch!
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for worker_idx in 0..2 {
+        let cap_ref = Arc::clone(&cap_store);
+        let audit_ref = Arc::clone(&audit_store);
+        let backend_ref = Arc::clone(&backend);
+        let barrier_ref = Arc::clone(&barrier);
+        let cid = saved_id.clone();
+        let tok = token.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier_ref.wait();
+            execute_grid_commit(
+                "main",
+                cap_ref.as_ref(),
+                audit_ref.as_ref(),
+                backend_ref.as_ref(),
+                GridCommitRequest {
+                    conn_id: cid,
+                    generation: 1,
+                    owner_id: "tab-r2".into(),
+                    table: QualifiedName {
+                        schema: None,
+                        name: "items".into(),
+                    },
+                    primary_key_columns: vec!["id".into()],
+                    changes: vec![RowChange {
+                        primary_key: vec![KeyValue {
+                            column: "id".into(),
+                            value: ValueEnvelopeV2::Int64 {
+                                text: "1".into(),
+                                signed: true,
+                            },
+                        }],
+                        version_column: Some("version".into()),
+                        expected_version: Some(ValueEnvelopeV2::Int64 {
+                            text: "1".into(),
+                            signed: true,
+                        }),
+                        expected_values: vec![],
+                        edits: vec![ColumnEdit {
+                            column: "status".into(),
+                            value: ValueEnvelopeV2::Text {
+                                text: format!("WRITER_{worker_idx}"),
+                            },
+                        }],
+                        delete: false,
+                    }],
+                    atomic: true,
+                    write_capability: tok,
+                },
+            )
+            .expect("concurrent commit returns structured CommitResult")
+        }));
+    }
+
+    let r1 = handles.remove(0).join().unwrap();
+    let r2 = handles.remove(0).join().unwrap();
+    assert_eq!(
+        r1.committed + r2.committed,
+        1,
+        "exactly 1 concurrent writer may succeed (no lost update!)"
+    );
+    assert_eq!(
+        r1.conflicts.len() + r2.conflicts.len(),
+        1,
+        "second concurrent writer MUST observe VersionMismatch conflict"
+    );
+
+    let conn = Connection::open(&data_db).unwrap();
+    let final_ver: i64 = conn
+        .query_row("SELECT version FROM items WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        final_ver, 2,
+        "backend MUST automatically increment integer version_column to 2"
+    );
+}

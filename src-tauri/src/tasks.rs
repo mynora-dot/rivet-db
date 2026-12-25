@@ -2008,7 +2008,13 @@ fn run_remote_sql_worker(
                                     let drv_inner = Arc::clone(&drv);
                                     h.spawn(async move {
                                         if let EngineDriver::Postgres(p2) = drv_inner.as_ref() {
-                                            let _ = p2.cancel_backend(&l, &t).await;
+                                            if let Err(err) = p2.cancel_backend(&l, &t).await {
+                                                eprintln!(
+                                                    "[rivet] postgres cancel_backend failed for task {}: {}",
+                                                    t.task_id,
+                                                    crate::security::audit::redact_log_message(&err.to_string())
+                                                );
+                                            }
                                         }
                                     });
                                     let _ = p;
@@ -2048,7 +2054,13 @@ fn run_remote_sql_worker(
                             let drv_inner = Arc::clone(&drv);
                             h.spawn(async move {
                                 if let EngineDriver::Mysql(m2) = drv_inner.as_ref() {
-                                    let _ = m2.kill_query_backend(&l, &t).await;
+                                    if let Err(err) = m2.kill_query_backend(&l, &t).await {
+                                        eprintln!(
+                                            "[rivet] mysql kill_query_backend failed for task {}: {}",
+                                            t.task_id,
+                                            crate::security::audit::redact_log_message(&err.to_string())
+                                        );
+                                    }
                                 }
                             });
                         }));

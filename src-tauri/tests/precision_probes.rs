@@ -57,4 +57,16 @@ fn sqlite_declared_types_never_leak_across_different_tables_with_same_column_nam
             binary: false
         }
     );
+
+    // R2-13: Comma-separated join (`FROM a, b`) MUST mark conflicting column `v` ambiguous
+    // so `b.v` is NOT polluted as `ValueEnvelopeV2::Json`!
+    let rows_comma = probe_sqlite_conn_v2(&conn, "SELECT a.v, b.v FROM a, b").unwrap();
+    assert_eq!(rows_comma.len(), 1);
+    assert_eq!(rows_comma[0][1].declared_type, None);
+    assert_eq!(
+        rows_comma[0][1].envelope,
+        ValueEnvelopeV2::Text {
+            text: "plain-text-not-json".into()
+        }
+    );
 }

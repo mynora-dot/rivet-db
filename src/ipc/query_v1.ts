@@ -44,6 +44,26 @@ export interface ApiErrorShape {
   details?: Record<string, unknown>;
 }
 
+/** Formats Tauri structured `ApiErrorShape` or JS Error into a readable message (never `[object Object]`). */
+export function formatIpcError(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object') {
+    const obj = err as { code?: unknown; message?: unknown };
+    if (typeof obj.code === 'string' && typeof obj.message === 'string') {
+      return `[${obj.code}] ${obj.message}`;
+    }
+    if (typeof obj.message === 'string') {
+      return obj.message;
+    }
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
+  return String(err);
+}
+
 export type FloatSpecial = 'NaN' | 'PositiveInfinity' | 'NegativeInfinity';
 
 export type ValueEnvelopeV2 =
@@ -331,8 +351,11 @@ export interface MigrationPlanRequestDto {
 }
 
 export interface DdlExecuteRequestDto {
-  planRequest: MigrationPlanRequestDto;
+  planId: string;
+  connId: string;
+  generation: number;
   ownerId: string;
+  dryRun?: boolean;
   writeCapability?: string | null;
   confirmedTableName?: string | null;
 }
@@ -341,6 +364,10 @@ export interface DdlExecuteResponseDto {
   auditId: string;
   planId: string;
   executedStatements: number;
+}
+
+export async function relockProdConnection(request: ConnectionLeaseRequest): Promise<void> {
+  return invoke<void>('conn_relock_prod', { request });
 }
 
 export async function listConnections(): Promise<ConnectionSummaryDto[]> {
@@ -373,6 +400,14 @@ export async function commitGridTx(request: Record<string, unknown>): Promise<Re
 
 export async function registerScopedTransferFile(relativePath: string): Promise<string> {
   return invoke<string>('transfer_register_scoped_file', { relativePath });
+}
+
+export async function stageImportCsvBytes(fileName: string, content: string): Promise<string> {
+  return invoke<string>('transfer_stage_import_bytes', { fileName, content });
+}
+
+export async function cancelTransferTask(taskId?: string): Promise<boolean> {
+  return invoke<boolean>('transfer_cancel', { taskId: taskId ?? null });
 }
 
 export async function startImport(

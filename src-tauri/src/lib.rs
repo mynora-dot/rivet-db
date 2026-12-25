@@ -8,7 +8,8 @@ pub mod sqlite;
 pub mod storage;
 pub mod tasks;
 
-use crate::commands::transfer::RuntimeExportRoot;
+use crate::commands::schema::DdlPlanStore;
+use crate::commands::transfer::{RuntimeExportRoot, TransferTaskRegistry};
 use crate::drivers::lease::ConnectionRegistry;
 use crate::drivers::sqlite::SqliteDriver;
 use crate::drivers::{DriverConnectionConfig, EngineDriver, EngineKind};
@@ -18,7 +19,7 @@ use crate::security::keyring::{CredentialStore, OsKeyringStore};
 use crate::security::masking::DefaultMaskingPolicy;
 use crate::sqlite::ensure_spike_dataset;
 use crate::storage::audit_store::SqliteAuditStore;
-use crate::storage::meta::MetaStore;
+use crate::storage::meta::{Environment, MetaStore, NewConnectionRecord};
 use crate::storage::paths::ScopedFileRegistry;
 use crate::tasks::{AclPolicy, TaskManager};
 use std::path::PathBuf;
@@ -42,22 +43,50 @@ pub fn run() {
             let meta_db_path = base_dir.join("rivet_meta.db");
             let meta_store =
                 Arc::new(MetaStore::open(&meta_db_path).expect("failed to open rivet_meta.db"));
+            let credentials: Arc<dyn CredentialStore> = Arc::new(OsKeyringStore::default());
+
+            // R2-03: Load persistent versioned audit master key from OS Keyring so historical
+            // ciphertexts remain decryptable across restarts (fail-closed if key missing on non-empty DB).
             let audit_store = Arc::new(
-                SqliteAuditStore::open(&meta_db_path, 30)
-                    .expect("failed to initialize SqliteAuditStore"),
+                SqliteAuditStore::open_with_credential_store(
+                    &meta_db_path,
+                    30,
+                    credentials.as_ref(),
+                )
+                .expect("failed to initialize persistent keyring-backed SqliteAuditStore"),
             );
             let export_root = Arc::new(RuntimeExportRoot(base_dir.join("exports")));
             let _ = std::fs::create_dir_all(&export_root.0);
 
             let manager = Arc::new(TaskManager::new(db_path.clone(), AclPolicy::default()));
             let registry = Arc::new(ConnectionRegistry::new());
-            let credentials: Arc<dyn CredentialStore> = Arc::new(OsKeyringStore::default());
             let capabilities: Arc<dyn CapabilityStore> = Arc::new(InMemoryCapabilityStore::new());
             let masking = Arc::new(DefaultMaskingPolicy::new());
             let scoped_files = Arc::new(ScopedFileRegistry::new());
+            let ddl_plans = Arc::new(DdlPlanStore::new());
+            let transfers = Arc::new(TransferTaskRegistry::new());
+
+            // R2-17: Idempotently persist built-in `sqlite-default` in `rivet_meta.db::connections`
+            // so `audit_records.connection_id` FK constraints never fail on the default database.
+            let _ = meta_store.ensure_connection_with_id(
+                "sqlite-default",
+                NewConnectionRecord {
+                    name: "sample_ecommerce.db (Spike 100k)".into(),
+                    engine: EngineKind::Sqlite,
+                    environment: Environment::Dev,
+                    group_name: None,
+                    host: None,
+                    port: None,
+                    database_name: db_path.to_string_lossy().into_owned(),
+                    username: None,
+                    credential_ref: None,
+                    tls_config_json: "{}".into(),
+                    ssh_config_json: "{}".into(),
+                    readonly_default: true,
+                },
+            );
 
             // Register the real default local SQLite connection (`sqlite-default`) into ConnectionRegistry
-            // so `query_v1_start` NEVER falls back to an unregistered implicit database.
             let default_sqlite_driver = SqliteDriver::new();
             default_sqlite_driver.register_local_path("sqlite-default", db_path.clone());
             registry
@@ -77,11 +106,41 @@ pub fn run() {
                 )
                 .expect("failed to register default sqlite connection");
 
-            // Wire cascading revocation across TaskManager, CapabilityStore, and DefaultMaskingPolicy
+            // R2-06: Restore persisted local SQLite connections from `rivet_meta.db` across restarts
+            if let Ok(saved_conns) = meta_store.list_connections() {
+                for rec in saved_conns {
+                    if rec.id == "sqlite-default" || rec.engine != EngineKind::Sqlite {
+                        continue;
+                    }
+                    let path = PathBuf::from(&rec.database_name);
+                    if path.exists() {
+                        let drv = SqliteDriver::new();
+                        drv.register_local_path(&rec.id, path);
+                        let _ = registry.register(
+                            DriverConnectionConfig {
+                                conn_id: rec.id,
+                                engine: EngineKind::Sqlite,
+                                host: rec.host,
+                                port: rec.port,
+                                database: rec.database_name,
+                                username: rec.username,
+                                credential_ref: rec.credential_ref,
+                                ephemeral_uri: None,
+                                read_only: rec.readonly_default
+                                    || rec.environment == Environment::Prod,
+                            },
+                            Arc::new(EngineDriver::Sqlite(drv)),
+                        );
+                    }
+                }
+            }
+
+            // Wire cascading revocation across TaskManager, CapabilityStore, DefaultMaskingPolicy, and DdlPlanStore
             {
                 let mgr_ref = Arc::clone(&manager);
                 let cap_ref = Arc::clone(&capabilities);
                 let mask_ref = Arc::clone(&masking);
+                let ddl_ref = Arc::clone(&ddl_plans);
                 registry.on_revoke(Arc::new(move |conn_id, gen, reason| {
                     mgr_ref.cancel_connection_tasks(
                         conn_id,
@@ -90,6 +149,7 @@ pub fn run() {
                     );
                     cap_ref.revoke(conn_id, gen);
                     mask_ref.revoke_conn_reveals(conn_id);
+                    ddl_ref.revoke_conn(conn_id);
                 }));
             }
 
@@ -102,6 +162,8 @@ pub fn run() {
             app.manage(audit_store);
             app.manage(scoped_files);
             app.manage(export_root);
+            app.manage(ddl_plans);
+            app.manage(transfers);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -111,6 +173,12 @@ pub fn run() {
                 }
                 if let Some(capabilities) = window.try_state::<Arc<dyn CapabilityStore>>() {
                     capabilities.revoke_window(window.label());
+                }
+                if let Some(masking) = window.try_state::<Arc<DefaultMaskingPolicy>>() {
+                    masking.revoke_all_reveals();
+                }
+                if let Some(transfers) = window.try_state::<Arc<TransferTaskRegistry>>() {
+                    let _ = transfers.cancel_all();
                 }
             }
         })
@@ -124,7 +192,7 @@ pub fn run() {
             commands::query::query_v1_start,
             commands::query::query_v1_ack,
             commands::query::query_v1_cancel,
-            // Connection lifecycle, URI parsing, schema introspection, and PROD unlock
+            // Connection lifecycle, URI parsing, schema introspection, and PROD unlock/relock
             commands::connection::connection_parse_uri,
             commands::connection::connection_list,
             commands::connection::connection_create,
@@ -132,13 +200,16 @@ pub fn run() {
             commands::connection::connection_close,
             commands::connection::schema_snapshot,
             commands::connection::conn_unlock_prod,
+            commands::connection::conn_relock_prod,
             // Optimistic grid commit with AEAD audit
             commands::mutation::grid_commit_tx,
-            // Scoped transfer handles, streaming RFC-4180 CSV import, and atomic export
+            // Scoped transfer handles, file staging, cancellation, streaming CSV import, and atomic export
             commands::transfer::transfer_register_scoped_file,
+            commands::transfer::transfer_stage_import_bytes,
+            commands::transfer::transfer_cancel,
             commands::transfer::import_start,
             commands::transfer::export_start,
-            // Three-engine DDL Migration Planner and gated execution
+            // Three-engine DDL Migration Planner and plan-bound execution
             commands::schema::ddl_plan,
             commands::schema::ddl_execute,
         ])

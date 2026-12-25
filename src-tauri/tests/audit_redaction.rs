@@ -203,3 +203,79 @@ fn audit_aead_uses_random_nonce_and_rejects_ciphertext_or_aad_tampering() {
     bad_aad.key_ref = "keyring://audit/other".into();
     assert!(open_audit_payload(&bad_aad, key).is_err());
 }
+
+#[test]
+fn r2_03_audit_store_persists_master_key_in_keyring_across_restarts_and_fails_closed_if_missing() {
+    let dir = tempdir().unwrap();
+    let meta_path = dir.path().join("rivet_meta.db");
+    let meta = MetaStore::open(&meta_path).unwrap();
+    let conn = meta
+        .ensure_connection_with_id(
+            "sqlite-default",
+            rivet_db_lib::storage::meta::NewConnectionRecord {
+                name: "default".into(),
+                engine: rivet_db_lib::drivers::EngineKind::Sqlite,
+                environment: Environment::Dev,
+                group_name: None,
+                host: None,
+                port: None,
+                database_name: "local.db".into(),
+                username: None,
+                credential_ref: None,
+                tls_config_json: "{}".into(),
+                ssh_config_json: "{}".into(),
+                readonly_default: true,
+            },
+        )
+        .unwrap();
+
+    let kr = InMemoryCredentialStore::new();
+    let audit_id = "audit-reopen-001";
+    let secret_plain = br#"{"status":"REOPEN_DECRYPTABLE"}"#;
+
+    // 1. First boot initializes and persists key in Keyring, seals & stores audit record
+    {
+        let store1 = SqliteAuditStore::open_with_credential_store(&meta_path, 30, &kr)
+            .expect("first boot opens keyring-backed audit store");
+        let sealed = store1.seal_payload(secret_plain).unwrap();
+        store1
+            .append(AuditRecordInput {
+                audit_id: audit_id.into(),
+                conn_id: conn.id.clone(),
+                generation: 1,
+                owner_id_hash: hash_audit_field("tab-1"),
+                action: AuditAction::GridCommit,
+                request_hash: hash_audit_field("req"),
+                target: None,
+                before: Some(sealed),
+                after: None,
+                metadata: serde_json::json!({}),
+                status: AuditStatus::Committed,
+            })
+            .unwrap();
+    }
+
+    // 2. Restart (reopen with same Keyring): MUST load same key & decrypt historical ciphertext!
+    {
+        let store2 = SqliteAuditStore::open_with_credential_store(&meta_path, 30, &kr)
+            .expect("reopen loads persisted key from keyring");
+        let (before_ct, _, key_ref) = store2.read_ciphertexts(audit_id).unwrap().unwrap();
+        let opened = open_audit_payload(
+            &rivet_db_lib::security::audit::EncryptedPayload {
+                key_ref: key_ref.unwrap(),
+                ciphertext: before_ct.unwrap(),
+            },
+            store2.key_material(),
+        )
+        .expect("historical audit record MUST remain decryptable across restarts!");
+        assert_eq!(opened, secret_plain);
+    }
+
+    // 3. Reopen non-empty audit DB with an empty Keyring (key lost) -> MUST fail closed!
+    let empty_kr = InMemoryCredentialStore::new();
+    let err = match SqliteAuditStore::open_with_credential_store(&meta_path, 30, &empty_kr) {
+        Ok(_) => panic!("non-empty audit DB with missing master key MUST fail closed!"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("recovery required"));
+}

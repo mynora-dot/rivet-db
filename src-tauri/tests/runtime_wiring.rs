@@ -1,6 +1,15 @@
 use rivet_db_lib::api::protocol_v1::{ErrorCode, ValueEnvelopeV2};
 use rivet_db_lib::api::schema::{ColumnDraft, MigrationPlanRequest, SchemaDraft};
-use rivet_db_lib::commands::schema::{execute_ddl_with_stores, DdlExecuteRequest};
+use rivet_db_lib::api::transfer::{
+    ConflictMode, CsvImportOptions, ExportFormat, ExportMaskMode, ExportRequest, ImportFormat,
+    ImportRequest,
+};
+use rivet_db_lib::commands::schema::{
+    execute_ddl_with_stores, plan_ddl_with_stores, DdlExecuteRequest, DdlPlanStore,
+};
+use rivet_db_lib::commands::transfer::{
+    execute_csv_import, stream_sqlite_export_to_atomic_file, SqliteImportBackend,
+};
 use rivet_db_lib::drivers::lease::{ConnectionRegistry, GenerationReason};
 use rivet_db_lib::drivers::sqlite::SqliteDriver;
 use rivet_db_lib::drivers::{
@@ -19,6 +28,7 @@ use rivet_db_lib::storage::meta::{Environment, MetaStore, NewConnectionRecord};
 use rivet_db_lib::storage::paths::ScopedFileRegistry;
 use rivet_db_lib::tasks::{AclPolicy, TaskManager};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -68,7 +78,6 @@ fn cascading_revocation_cancels_tasks_revokes_capabilities_and_clears_pii_reveal
         )
         .unwrap();
 
-    // Issue both a WriteCapability AND a single-row PII reveal token on gen=1
     let cap = capabilities
         .issue(UnlockRequest {
             conn_id: "conn-prod".into(),
@@ -95,13 +104,11 @@ fn cascading_revocation_cancels_tasks_revokes_capabilities_and_clears_pii_reveal
         )
         .unwrap();
 
-    // Bump generation (simulating reconnect) -> cascades to CapabilityStore AND DefaultMaskingPolicy!
     let next_gen = registry
         .bump_generation("conn-prod", GenerationReason::Reconnect)
         .unwrap();
     assert_eq!(next_gen.0, 2);
 
-    // 1. Old WriteCapability MUST be rejected immediately
     assert!(capabilities
         .verify_token(
             &cap.token_id,
@@ -118,7 +125,6 @@ fn cascading_revocation_cancels_tasks_revokes_capabilities_and_clears_pii_reveal
         )
         .is_err());
 
-    // 2. Old PII reveal token MUST be rejected immediately
     let mask_err = masking
         .apply(
             &MaskingContext {
@@ -147,13 +153,12 @@ fn cascading_revocation_cancels_tasks_revokes_capabilities_and_clears_pii_reveal
 }
 
 #[test]
-fn ddl_execute_and_scoped_file_registry_enforce_security_boundaries_end_to_end() {
+fn r2_04_r2_05_ddl_plan_binding_dry_run_rejection_drift_and_failed_audit_status() {
     let dir = tempdir().unwrap();
     let data_db = dir.path().join("ddl_target.db");
     let meta_db = dir.path().join("rivet_meta.db");
     let _ = rusqlite::Connection::open(&data_db).unwrap();
 
-    // 1. ScopedFileRegistry issues opaque handles and rejects traversal
     let export_dir = dir.path().join("exports");
     std::fs::create_dir_all(&export_dir).unwrap();
     let scoped = ScopedFileRegistry::new();
@@ -173,7 +178,6 @@ fn ddl_execute_and_scoped_file_registry_enforce_security_boundaries_end_to_end()
         ErrorCode::ExportPathDenied
     );
 
-    // 2. DDL execution enforces capability on read-only connection, executes SQLite CREATE TABLE, and seals AEAD audit
     let meta = MetaStore::open(&meta_db).unwrap();
     let saved = meta
         .insert_connection(NewConnectionRecord {
@@ -212,13 +216,14 @@ fn ddl_execute_and_scoped_file_registry_enforce_security_boundaries_end_to_end()
         )
         .unwrap();
 
+    let plans = DdlPlanStore::new();
     let cap_store = InMemoryCapabilityStore::new();
     let audit_store = SqliteAuditStore::open(&meta_db, 30).unwrap();
 
     let plan_req = MigrationPlanRequest {
         conn_id: saved.id.clone(),
         generation: 1,
-        dry_run: false,
+        dry_run: true,
         draft: SchemaDraft {
             source_engine: EngineKind::Sqlite,
             target_engine: EngineKind::Sqlite,
@@ -251,23 +256,28 @@ fn ddl_execute_and_scoped_file_registry_enforce_security_boundaries_end_to_end()
         },
     };
 
-    // Missing capability on PROD/read-only connection MUST fail closed with FORBIDDEN
-    let no_cap_err = execute_ddl_with_stores(
+    let planned = plan_ddl_with_stores(&registry, &plans, plan_req.clone()).unwrap();
+
+    // R2-04: ddl_execute MUST reject dry_run=true!
+    let dry_err = execute_ddl_with_stores(
         "main",
         &registry,
+        &plans,
         &cap_store,
         &audit_store,
         DdlExecuteRequest {
-            plan_request: plan_req.clone(),
+            plan_id: planned.plan_id.clone(),
+            conn_id: saved.id.clone(),
+            generation: 1,
             owner_id: "tab-schema".into(),
+            dry_run: true,
             write_capability: None,
             confirmed_table_name: None,
         },
     )
     .unwrap_err();
-    assert_eq!(no_cap_err.code, ErrorCode::Forbidden);
+    assert_eq!(dry_err.code, ErrorCode::InvalidRequest);
 
-    // With valid `ddl` WriteCapability -> executes CREATE TABLE and writes committed AEAD audit record
     let ddl_cap = cap_store
         .issue(UnlockRequest {
             conn_id: saved.id.clone(),
@@ -285,20 +295,26 @@ fn ddl_execute_and_scoped_file_registry_enforce_security_boundaries_end_to_end()
         })
         .unwrap();
 
+    // Execute exact reviewed plan_id
     let exec_ok = execute_ddl_with_stores(
         "main",
         &registry,
+        &plans,
         &cap_store,
         &audit_store,
         DdlExecuteRequest {
-            plan_request: plan_req,
+            plan_id: planned.plan_id.clone(),
+            conn_id: saved.id.clone(),
+            generation: 1,
             owner_id: "tab-schema".into(),
-            write_capability: Some(ddl_cap.token_id),
+            dry_run: false,
+            write_capability: Some(ddl_cap.token_id.clone()),
             confirmed_table_name: None,
         },
     )
-    .expect("DDL execution with valid capability should succeed");
+    .expect("DDL execution with exact reviewed planId should succeed");
     assert_eq!(exec_ok.executed_statements, 1);
+    assert_eq!(exec_ok.plan_id, planned.plan_id);
     assert_eq!(
         audit_store
             .record_status(&exec_ok.audit_id)
@@ -307,14 +323,174 @@ fn ddl_execute_and_scoped_file_registry_enforce_security_boundaries_end_to_end()
         Some("committed")
     );
 
-    // Confirm table genuinely exists in SQLite
-    let conn = rusqlite::Connection::open(&data_db).unwrap();
-    let count: i64 = conn
+    // R2-04: Reusing already-consumed plan_id MUST fail with MIGRATION_INVALID
+    let replay_err = execute_ddl_with_stores(
+        "main",
+        &registry,
+        &plans,
+        &cap_store,
+        &audit_store,
+        DdlExecuteRequest {
+            plan_id: planned.plan_id,
+            conn_id: saved.id.clone(),
+            generation: 1,
+            owner_id: "tab-schema".into(),
+            dry_run: false,
+            write_capability: Some(ddl_cap.token_id.clone()),
+            confirmed_table_name: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(replay_err.code, ErrorCode::MigrationInvalid);
+
+    // R2-05: Duplicate CREATE TABLE fails SQLite execution -> audit record MUST transition to 'failed' (NEVER left 'pending'!)
+    let dup_plan = plan_ddl_with_stores(&registry, &plans, plan_req).unwrap();
+    let before_count = audit_store.count_records().unwrap();
+    let dup_err = execute_ddl_with_stores(
+        "main",
+        &registry,
+        &plans,
+        &cap_store,
+        &audit_store,
+        DdlExecuteRequest {
+            plan_id: dup_plan.plan_id,
+            conn_id: saved.id,
+            generation: 1,
+            owner_id: "tab-schema".into(),
+            dry_run: false,
+            write_capability: Some(ddl_cap.token_id),
+            confirmed_table_name: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(dup_err.code, ErrorCode::MigrationInvalid);
+    assert_eq!(audit_store.count_records().unwrap(), before_count + 1);
+    // Verify ZERO records in `audit_records` are stuck in `pending`!
+    let meta_conn = rusqlite::Connection::open(&meta_db).unwrap();
+    let pending_cnt: i64 = meta_conn
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='invoices'",
+            "SELECT COUNT(*) FROM audit_records WHERE status = 'pending'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(
+        pending_cnt, 0,
+        "failed DDL execution MUST transition audit record from pending -> failed"
+    );
+}
+
+#[test]
+fn r2_10_empty_table_streaming_export_preserves_csv_header_and_r2_11_sqlite_upsert_counts_inserts_accurately(
+) {
+    let dir = tempdir().unwrap();
+    let data_db = dir.path().join("transfer_r2.db");
+    let export_dir = dir.path().join("exports");
+    std::fs::create_dir_all(&export_dir).unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(&data_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE empty_users (id INTEGER PRIMARY KEY, email TEXT);
+             CREATE TABLE upsert_demo (id INTEGER PRIMARY KEY, note TEXT);
+             INSERT INTO upsert_demo VALUES (1, 'old');",
+        )
+        .unwrap();
+    }
+
+    let cap_store = InMemoryCapabilityStore::new();
+    let masking = DefaultMaskingPolicy::new();
+
+    // R2-10: Streaming export on 0-row table MUST still write full CSV header!
+    let exp_res = stream_sqlite_export_to_atomic_file(
+        "main",
+        &data_db,
+        &export_dir,
+        &cap_store,
+        &masking,
+        &ExportRequest {
+            conn_id: "sq-1".into(),
+            generation: 1,
+            owner_id: "tab-1".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "empty_users".into(),
+            },
+            destination_handle: "empty.csv".into(),
+            format: ExportFormat::Csv,
+            mask_mode: ExportMaskMode::Masked,
+            write_capability: None,
+            include_utf8_bom: false,
+            csv_null_token: "\\N".into(),
+        },
+        &AtomicBool::new(false),
+    )
+    .expect("empty table streaming CSV export should succeed");
+    assert_eq!(exp_res.rows_written, 0);
+    assert_eq!(
+        std::fs::read_to_string(export_dir.join("empty.csv")).unwrap(),
+        "id,email\r\n"
+    );
+
+    // R2-11: SQLite UPSERT with 1 existing row (id=1) + 1 new row (id=2) + \N SQL NULL!
+    let import_cap = cap_store
+        .issue(UnlockRequest {
+            conn_id: "sq-1".into(),
+            generation: ConnectionGeneration(1),
+            owner_id: "tab-1".into(),
+            window_label: "main".into(),
+            scope: CapabilityScope {
+                import: true,
+                ..Default::default()
+            },
+            ttl: Duration::from_secs(60),
+            reason: "r2 upsert count test".into(),
+            ticket: "CHG-2026-R211".into(),
+            reauth_token: ReauthToken::new("ok-reauth"),
+        })
+        .unwrap();
+
+    let backend = SqliteImportBackend::new(&data_db);
+    let csv = b"id,note\n1,updated\n2,\\N\n";
+    let imp_res = execute_csv_import(
+        "main",
+        EngineKind::Sqlite,
+        &["id".into(), "note".into()],
+        &cap_store,
+        &backend,
+        &csv[..],
+        &ImportRequest {
+            conn_id: "sq-1".into(),
+            generation: 1,
+            owner_id: "tab-1".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "upsert_demo".into(),
+            },
+            format: ImportFormat::Csv,
+            source_handle: "scoped://demo.csv".into(),
+            conflict: ConflictMode::Upsert,
+            primary_key_columns: vec!["id".into()],
+            options: CsvImportOptions {
+                literal_null_as_sql_null: false,
+                null_tokens: vec!["\\N".into()],
+                delimiter: b',',
+                batch_size: 500,
+            },
+            write_capability: import_cap.token_id,
+        },
+        &AtomicBool::new(false),
+    )
+    .expect("sqlite upsert import should succeed");
+    assert_eq!(imp_res.imported, 1, "new row must count as imported=1");
+    assert_eq!(imp_res.updated, 1, "existing row must count as updated=1");
+
+    // Verify row 2 stored genuine SQL NULL (not literal string "\\N")
+    let conn = rusqlite::Connection::open(&data_db).unwrap();
+    let note2: Option<String> = conn
+        .query_row("SELECT note FROM upsert_demo WHERE id = 2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(note2, None, "\\N must round-trip back to SQL NULL");
 }

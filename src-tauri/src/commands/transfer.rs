@@ -1153,7 +1153,51 @@ fn envelope_to_sql_literal(engine: EngineKind, val: &ValueEnvelopeV2) -> String 
 #[derive(Debug, Clone)]
 pub struct RuntimeExportRoot(pub std::path::PathBuf);
 
-/// Real SQLite transactional import backend executing parameterized 4-state `INSERT`/`UPSERT`/`IGNORE`.
+/// Backend registry of active transfer cancellation flags (`task_id -> Arc<AtomicBool>`)
+/// so `transfer_cancel` genuinely interrupts running `import_start` / `export_start` tasks (R2-09).
+#[derive(Default)]
+pub struct TransferTaskRegistry {
+    flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl TransferTaskRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, task_id: impl Into<String>) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.flags
+            .lock()
+            .unwrap()
+            .insert(task_id.into(), Arc::clone(&flag));
+        flag
+    }
+
+    pub fn cancel(&self, task_id: &str) -> bool {
+        if let Some(flag) = self.flags.lock().unwrap().get(task_id) {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_all(&self) -> usize {
+        let map = self.flags.lock().unwrap();
+        for flag in map.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        map.len()
+    }
+
+    pub fn finish(&self, task_id: &str) {
+        self.flags.lock().unwrap().remove(task_id);
+    }
+}
+
+/// Real SQLite transactional import backend executing parameterized 4-state `INSERT`/`UPSERT`/`IGNORE`
+/// with exact `Inserted` vs `Updated` outcome detection (R2-11).
 pub struct SqliteImportBackend {
     db_path: std::path::PathBuf,
 }
@@ -1204,6 +1248,54 @@ impl ImportBatchTx for SqliteImportTx {
         pk_columns: &[String],
         row: &BTreeMap<String, ImportCell>,
     ) -> Result<ImportRowOutcome, ImportRowError> {
+        // R2-11: Check whether PK already exists before UPSERT so new rows count as Inserted, not Updated!
+        let existed_before = if conflict == ConflictMode::Upsert && !pk_columns.is_empty() {
+            let mut pk_preds = Vec::with_capacity(pk_columns.len());
+            let mut pk_vals = Vec::with_capacity(pk_columns.len());
+            let mut all_pks_present = true;
+            for pk_col in pk_columns {
+                match row.get(pk_col) {
+                    Some(ImportCell::Value(v)) | Some(ImportCell::EmptyString(v)) => {
+                        let q =
+                            quote_ident_for_engine(EngineKind::Sqlite, pk_col).map_err(|e| {
+                                ImportRowError {
+                                    row_number: 0,
+                                    column: Some(pk_col.clone()),
+                                    error_code: e.code,
+                                    message: e.message,
+                                    retryable: false,
+                                }
+                            })?;
+                        pk_preds.push(format!("{q} = ?"));
+                        pk_vals.push(rusqlite::types::Value::Text(v.clone()));
+                    }
+                    _ => {
+                        all_pks_present = false;
+                        break;
+                    }
+                }
+            }
+            if all_pks_present {
+                let table_ref = quote_ident_for_engine(EngineKind::Sqlite, &table.name)
+                    .unwrap_or_else(|_| format!("\"{}\"", table.name));
+                let check_sql = format!(
+                    "SELECT 1 FROM {table_ref} WHERE {} LIMIT 1",
+                    pk_preds.join(" AND ")
+                );
+                self.conn
+                    .query_row(
+                        &check_sql,
+                        rusqlite::params_from_iter(pk_vals.iter()),
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let (sql, raw_params) =
             build_import_row_sql(EngineKind::Sqlite, table, conflict, pk_columns, row).map_err(
                 |e| ImportRowError {
@@ -1233,7 +1325,7 @@ impl ImportBatchTx for SqliteImportTx {
             })?;
         if affected == 0 && conflict == ConflictMode::Ignore {
             Ok(ImportRowOutcome::Skipped)
-        } else if conflict == ConflictMode::Upsert {
+        } else if conflict == ConflictMode::Upsert && existed_before {
             Ok(ImportRowOutcome::Updated)
         } else {
             Ok(ImportRowOutcome::Inserted)
@@ -1270,12 +1362,56 @@ pub fn transfer_register_scoped_file(
     scoped_files.register_under(&export_root.0, Path::new(&relative_path))
 }
 
+/// Stages user-selected CSV content from the frontend file picker into an isolated file under
+/// `RuntimeExportRoot/staged-imports/` and returns its opaque `scoped-file-...` handle (R2-08).
+#[tauri::command]
+pub fn transfer_stage_import_bytes(
+    export_root: tauri::State<'_, Arc<RuntimeExportRoot>>,
+    scoped_files: tauri::State<'_, Arc<crate::storage::paths::ScopedFileRegistry>>,
+    file_name: String,
+    content: String,
+) -> Result<String, ApiError> {
+    let safe_name: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(64)
+        .collect();
+    let final_name = if safe_name.is_empty() {
+        "import.csv".to_string()
+    } else {
+        safe_name
+    };
+    let stage_dir = export_root.0.join("staged-imports");
+    std::fs::create_dir_all(&stage_dir)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let rel = format!("staged-imports/{}-{final_name}", uuid::Uuid::new_v4());
+    let scoped = ScopedExportPath::resolve_under(&export_root.0, Path::new(&rel))?;
+    let mut tmp = AtomicTempFile::create(&scoped)?;
+    tmp.write_all_bytes(content.as_bytes())?;
+    let _ = tmp.commit()?;
+    scoped_files.register_under(&export_root.0, Path::new(&rel))
+}
+
+/// Flips the backend `AtomicBool` cancel flag for an active transfer task (or all active transfers) (R2-09).
+#[tauri::command]
+pub fn transfer_cancel(
+    transfers: tauri::State<'_, Arc<TransferTaskRegistry>>,
+    task_id: Option<String>,
+) -> Result<bool, ApiError> {
+    if let Some(id) = task_id {
+        Ok(transfers.cancel(&id))
+    } else {
+        Ok(transfers.cancel_all() > 0)
+    }
+}
+
 #[tauri::command]
 pub fn import_start(
     window: tauri::WebviewWindow,
     registry: tauri::State<'_, Arc<crate::drivers::lease::ConnectionRegistry>>,
     capabilities: tauri::State<'_, Arc<dyn CapabilityStore>>,
     scoped_files: tauri::State<'_, Arc<crate::storage::paths::ScopedFileRegistry>>,
+    transfers: tauri::State<'_, Arc<TransferTaskRegistry>>,
     request: ImportRequest,
 ) -> Result<ImportResult, ApiError> {
     let scoped_src = scoped_files.resolve_handle(&request.source_handle)?;
@@ -1317,7 +1453,9 @@ pub fn import_start(
         )
     })?;
     let backend = SqliteImportBackend::new(db_path);
-    execute_csv_import(
+    let task_id = format!("import-{}", uuid::Uuid::new_v4());
+    let cancel_flag = transfers.register(task_id.clone());
+    let res = execute_csv_import(
         window.label(),
         EngineKind::Sqlite,
         &table_cols,
@@ -1325,11 +1463,123 @@ pub fn import_start(
         &backend,
         file,
         &request,
-        &AtomicBool::new(false),
+        &cancel_flag,
+    );
+    transfers.finish(&task_id);
+    res
+}
+
+/// Executes a true row-by-row streaming SQLite export (R2-10 & P0-05):
+/// - Validates generated SELECT via `DefaultSqlGuard`
+/// - Streams rows directly from `rusqlite::Rows` without materializing a 2D `Vec`
+/// - Preserves full column headers even for 0-row empty tables
+/// - Supports real cancellation via `TransferTaskRegistry`
+pub fn stream_sqlite_export_to_atomic_file(
+    window_label: &str,
+    db_path: &Path,
+    export_root: &Path,
+    capabilities: &dyn CapabilityStore,
+    masking: &dyn MaskingPolicy,
+    request: &ExportRequest,
+    cancel_flag: &AtomicBool,
+) -> Result<ExportResult, ApiError> {
+    use crate::security::sql_guard::{
+        DefaultSqlGuard, SqlDialect, SqlExecutionMode, SqlGuard, SqlGuardRequest,
+    };
+
+    let sql = format!(
+        "SELECT * FROM {}",
+        quote_ident_for_engine(EngineKind::Sqlite, &request.table.name)?
+    );
+    DefaultSqlGuard
+        .analyze(SqlGuardRequest {
+            dialect: SqlDialect::Sqlite,
+            sql: &sql,
+            mode: SqlExecutionMode::ReadOnly,
+            allow_multi_statement: false,
+        })
+        .map_err(ApiError::from)?;
+
+    let conn = crate::sqlite::open_readonly_worker_conn(db_path)
+        .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+    let decl_by_col = crate::drivers::sqlite::collect_sqlite_declared_types_for_sql(&conn, &sql);
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| ApiError::new(ErrorCode::InvalidRequest, e.to_string()))?;
+    let col_count = stmt.column_count();
+    let columns: Vec<ColumnMeta> = (0..col_count)
+        .map(|idx| {
+            let name = stmt.column_name(idx).unwrap_or("col").to_string();
+            let decl = decl_by_col.get(&name).cloned();
+            ColumnMeta {
+                name,
+                data_type: decl.unwrap_or_else(|| "TEXT".into()),
+                nullable: true,
+                is_primary_key: false,
+            }
+        })
+        .collect();
+    let col_decls: Vec<Option<String>> = columns
+        .iter()
+        .map(|c| decl_by_col.get(&c.name).cloned())
+        .collect();
+
+    let rows = stmt
+        .query([])
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+
+    struct SqliteStreamingRowIter<'stmt, 'decls> {
+        rows: rusqlite::Rows<'stmt>,
+        col_decls: &'decls [Option<String>],
+    }
+
+    impl Iterator for SqliteStreamingRowIter<'_, '_> {
+        type Item = Result<Vec<ValueEnvelopeV2>, ApiError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            match self.rows.next() {
+                Ok(Some(row)) => {
+                    let mut cells = Vec::with_capacity(self.col_decls.len());
+                    for (idx, decl) in self.col_decls.iter().enumerate() {
+                        match row.get_ref(idx) {
+                            Ok(vr) => cells
+                                .push(crate::sqlite::value_ref_to_envelope_v2(vr, decl.as_deref())),
+                            Err(e) => {
+                                return Some(Err(ApiError::new(
+                                    ErrorCode::Internal,
+                                    e.to_string(),
+                                )));
+                            }
+                        }
+                    }
+                    Some(Ok(cells))
+                }
+                Ok(None) => None,
+                Err(e) => Some(Err(ApiError::new(ErrorCode::Internal, e.to_string()))),
+            }
+        }
+    }
+
+    let iter = SqliteStreamingRowIter {
+        rows,
+        col_decls: &col_decls,
+    };
+
+    execute_atomic_export_stream(
+        window_label,
+        EngineKind::Sqlite,
+        export_root,
+        capabilities,
+        masking,
+        &columns,
+        iter,
+        request,
+        cancel_flag,
     )
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn export_start(
     window: tauri::WebviewWindow,
     registry: tauri::State<'_, Arc<crate::drivers::lease::ConnectionRegistry>>,
@@ -1337,6 +1587,7 @@ pub fn export_start(
     masking: tauri::State<'_, Arc<crate::security::masking::DefaultMaskingPolicy>>,
     scoped_files: tauri::State<'_, Arc<crate::storage::paths::ScopedFileRegistry>>,
     export_root: tauri::State<'_, Arc<RuntimeExportRoot>>,
+    transfers: tauri::State<'_, Arc<TransferTaskRegistry>>,
     request: ExportRequest,
 ) -> Result<ExportResult, ApiError> {
     let scoped_dest = scoped_files.resolve_handle(&request.destination_handle)?;
@@ -1347,46 +1598,20 @@ pub fn export_start(
     let driver = registry.driver_for_lease(&lease)?;
     let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
 
-    let sql = format!(
-        "SELECT * FROM \"{}\"",
-        request.table.name.replace('"', "\"\"")
-    );
-    let probed =
-        crate::drivers::sqlite::probe_sqlite_query_v2(&db_path, &sql).map_err(ApiError::from)?;
-
-    let columns: Vec<ColumnMeta> = probed
-        .first()
-        .map(|row| {
-            row.iter()
-                .map(|c| ColumnMeta {
-                    name: c.column_name.clone(),
-                    data_type: c
-                        .declared_type
-                        .clone()
-                        .unwrap_or_else(|| c.storage_class.to_string()),
-                    nullable: true,
-                    is_primary_key: false,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
     let mut resolved_req = request;
     resolved_req.destination_handle = scoped_dest.as_path().to_string_lossy().into_owned();
 
-    let row_iter = probed
-        .into_iter()
-        .map(|r| Ok(r.into_iter().map(|c| c.envelope).collect()));
-
-    execute_atomic_export_stream(
+    let task_id = format!("export-{}", uuid::Uuid::new_v4());
+    let cancel_flag = transfers.register(task_id.clone());
+    let res = stream_sqlite_export_to_atomic_file(
         window.label(),
-        EngineKind::Sqlite,
+        &db_path,
         &export_root.0,
         capabilities.as_ref(),
         masking.as_ref(),
-        &columns,
-        row_iter,
         &resolved_req,
-        &AtomicBool::new(false),
-    )
+        &cancel_flag,
+    );
+    transfers.finish(&task_id);
+    res
 }

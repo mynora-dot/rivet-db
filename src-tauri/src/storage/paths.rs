@@ -311,7 +311,24 @@ impl Drop for AtomicTempFile {
         if !self.committed {
             // Close file handle first (required on Windows before unlinking)
             let _ = self.writer.take();
-            let _ = fs::remove_file(&self.temp_path);
+            if fs::remove_file(&self.temp_path).is_err() {
+                // R2-18: If another Windows process holds a non-delete handle on the temp file,
+                // schedule best-effort OS cleanup so orphaned `.tmp` files do not accumulate forever.
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT,
+                    };
+                    let temp_wide = to_wide_null(&self.temp_path);
+                    unsafe {
+                        let _ = MoveFileExW(
+                            temp_wide.as_ptr(),
+                            std::ptr::null(),
+                            MOVEFILE_DELAY_UNTIL_REBOOT,
+                        );
+                    }
+                }
+            }
         }
     }
 }

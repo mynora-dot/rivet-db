@@ -47,6 +47,7 @@ pub enum CredentialKind {
     SshPrivateKey,
     SshPassphrase,
     AiApiKey,
+    AuditMasterKey,
 }
 
 impl CredentialKind {
@@ -56,6 +57,7 @@ impl CredentialKind {
             Self::SshPrivateKey => "ssh-private-key",
             Self::SshPassphrase => "ssh-passphrase",
             Self::AiApiKey => "ai-api-key",
+            Self::AuditMasterKey => "audit-key",
         }
     }
 }

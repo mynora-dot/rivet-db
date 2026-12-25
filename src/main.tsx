@@ -3,18 +3,28 @@ import ReactDOM from 'react-dom/client';
 import { DatasetInfo, getSpikeDatasetInfo } from './ipc';
 import {
   ackQueryV1,
+  cancelTransferTask,
+  closeConnection,
+  commitGridTx,
   createConnection,
   executeDdlMigration,
+  fetchSchemaSnapshot,
+  formatIpcError,
   listConnections,
   parseConnectionUri,
+  pingConnection,
   planDdlMigration,
   QUERY_PROTOCOL_VERSION,
   registerScopedTransferFile,
+  relockProdConnection,
+  stageImportCsvBytes,
   startExport,
   startImport,
   startQueryV1,
   type ColumnDraftDto,
   type MigrationPlanDto,
+  type SchemaSnapshotDto,
+  type SchemaTableDto,
 } from './ipc/query_v1';
 import { UnlockProdModal } from './connection/UnlockProdModal';
 import { DataGrid } from './grid/DataGrid';
@@ -175,8 +185,26 @@ function Spike1CompatPanel({ dataset }: { dataset: DatasetInfo | null }) {
   );
 }
 
-function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) {
+function GridTabPane({
+  tab,
+  generation,
+  tableMeta,
+  capability,
+  commitSignal,
+}: {
+  tab: TabView;
+  generation: number;
+  tableMeta?: SchemaTableDto;
+  capability?: import('./store/security').CapabilityView;
+  commitSignal: number;
+}) {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
+  const [pageIndex, setPageIndex] = useState(0);
+  const [editPkValue, setEditPkValue] = useState('');
+  const [editColName, setEditColName] = useState('');
+  const [editNewValue, setEditNewValue] = useState('');
+  const [editExpectedValue, setEditExpectedValue] = useState('');
+  const [commitMsg, setCommitMsg] = useState<string | null>(null);
   const beginTaskStart = useWorkspaceStore((s) => s.beginTaskStart);
   const endTaskStart = useWorkspaceStore((s) => s.endTaskStart);
   const registerTask = useWorkspaceStore((s) => s.registerTask);
@@ -186,6 +214,16 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
     tab.activeTaskId ? s.tasks.byId[tab.activeTaskId] ?? null : null,
   );
   const isLoading = activeTask?.status === 'Running' || activeTask?.status === 'Cancelling';
+
+  const pkCols = React.useMemo(() => {
+    const pks = tableMeta?.columns.filter((c) => c.isPrimaryKey).map((c) => c.name) ?? [];
+    return pks.length > 0 ? pks : ['id'];
+  }, [tableMeta]);
+
+  const selectColumnsSql = React.useMemo(() => {
+    if (!tableMeta || tableMeta.columns.length === 0) return '*';
+    return tableMeta.columns.map((c) => `"${c.name.replace(/"/g, '""')}"`).join(', ');
+  }, [tableMeta]);
 
   const ackChunkEvent = useCallback(
     (ev: import('./ipc/query_v1').QueryStreamEventV1) => {
@@ -209,19 +247,32 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
       sortCol: string | null,
       sortDir: SortDirection,
       afterCursor: string | null = null,
+      offsetIndex = 0,
     ) => {
       if (!beginTaskStart(tab.id)) return;
       const table = tab.tableName ?? 'spike_records';
-      const orderClause = sortCol
-        ? `ORDER BY "${sortCol.replace(/"/g, '""')}" ${sortDir.toUpperCase()}`
-        : 'ORDER BY id ASC';
-      const whereClause =
-        afterCursor && /^\d+$/.test(afterCursor)
-          ? sortDir === 'desc'
-            ? `WHERE id < ${afterCursor}`
-            : `WHERE id > ${afterCursor}`
-          : '';
-      const sql = `SELECT id, snowflake_id, amount_val, payload FROM "${table.replace(/"/g, '""')}" ${whereClause} ${orderClause} LIMIT ${limit}`;
+      const pkCol = pkCols[0] ?? 'id';
+      const quotedPk = `"${pkCol.replace(/"/g, '""')}"`;
+      const isPkSort = !sortCol || sortCol === pkCol;
+
+      // R2-12: Use exact PK keyset cursor when sorted by PK; use deterministic tie-breaker
+      // ORDER BY "sortCol" DIR, "pk" ASC LIMIT N OFFSET (pageIndex * limit) when sorted by non-PK
+      // so page 2 NEVER duplicates page 1 or drops equal-sort-key rows!
+      let sql: string;
+      if (isPkSort) {
+        const dir = sortCol ? sortDir.toUpperCase() : 'ASC';
+        const whereClause =
+          afterCursor && /^-?\d+$/.test(afterCursor)
+            ? dir === 'DESC'
+              ? `WHERE ${quotedPk} < ${afterCursor}`
+              : `WHERE ${quotedPk} > ${afterCursor}`
+            : '';
+        sql = `SELECT ${selectColumnsSql} FROM "${table.replace(/"/g, '""')}" ${whereClause} ORDER BY ${quotedPk} ${dir} LIMIT ${limit}`;
+      } else {
+        const quotedSort = `"${sortCol.replace(/"/g, '""')}"`;
+        const offset = Math.max(0, offsetIndex) * limit;
+        sql = `SELECT ${selectColumnsSql} FROM "${table.replace(/"/g, '""')}" ORDER BY ${quotedSort} ${sortDir.toUpperCase()}, ${quotedPk} ASC LIMIT ${limit} OFFSET ${offset}`;
+      }
       setTabError(tab.id, null);
 
       try {
@@ -235,7 +286,7 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
             page: buildKeysetPageRequest({
               ...pageState,
               limit,
-              cursor: afterCursor,
+              cursor: isPkSort ? afterCursor : String(offsetIndex),
             }),
             readOnly: true,
             ackTimeoutMs: 15_000,
@@ -262,7 +313,7 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
           }
         }
       } catch (err) {
-        setTabError(tab.id, String(err));
+        setTabError(tab.id, formatIpcError(err));
       } finally {
         endTaskStart(tab.id);
       }
@@ -274,7 +325,9 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
       generation,
       handleStreamEvent,
       pageState,
+      pkCols,
       registerTask,
+      selectColumnsSql,
       setTabError,
       tab.connId,
       tab.id,
@@ -282,26 +335,38 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
     ],
   );
 
-  // Derive keyset nextCursor from last row's primary-key `id` cell when page is full
+  // Derive keyset nextCursor from last row's PK cell when page is full
+  const pkColIndex = React.useMemo(() => {
+    const pkCol = pkCols[0] ?? 'id';
+    const idx = tab.result.columns.findIndex((c) => c === pkCol);
+    return idx >= 0 ? idx : 0;
+  }, [pkCols, tab.result.columns]);
+
   const lastRowId = React.useMemo(() => {
     const last = tab.result.rows[tab.result.rows.length - 1];
-    const firstCell = last?.[0];
-    if (!firstCell) return null;
-    if (firstCell.kind === 'int64' || firstCell.kind === 'uInt64' || firstCell.kind === 'text') {
-      return firstCell.text;
+    const pkCell = last?.[pkColIndex];
+    if (!pkCell) return null;
+    if (pkCell.kind === 'int64' || pkCell.kind === 'uInt64' || pkCell.kind === 'text') {
+      return pkCell.text;
     }
     return null;
-  }, [tab.result.rows]);
+  }, [pkColIndex, tab.result.rows]);
 
-  const effectivePageState = React.useMemo(
-    () => ({
+  const effectivePageState = React.useMemo(() => {
+    const pkCol = pkCols[0] ?? 'id';
+    const isPkSort = !pageState.sortColumn || pageState.sortColumn === pkCol;
+    const hasMore = tab.result.rows.length >= pageState.limit;
+    return {
       ...pageState,
-      nextCursor: tab.result.rows.length >= pageState.limit ? lastRowId : null,
-    }),
-    [lastRowId, pageState, tab.result.rows.length],
-  );
+      prevCursors: isPkSort
+        ? pageState.prevCursors
+        : Array.from({ length: pageIndex }, (_, i) => String(i)),
+      nextCursor: hasMore ? (isPkSort ? lastRowId : String(pageIndex + 1)) : null,
+    };
+  }, [lastRowId, pageIndex, pageState, pkCols, tab.result.rows.length]);
 
   const handlePageSize = (size: PageSize) => {
+    setPageIndex(0);
     setPageState((prev) => ({
       ...prev,
       limit: size,
@@ -309,10 +374,11 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
       prevCursors: [],
       nextCursor: null,
     }));
-    void loadPage(size, pageState.sortColumn, pageState.sortDirection, null);
+    void loadPage(size, pageState.sortColumn, pageState.sortDirection, null, 0);
   };
 
   const handleSort = (column: string, direction: SortDirection) => {
+    setPageIndex(0);
     setPageState((prev) => ({
       ...prev,
       sortColumn: column,
@@ -321,28 +387,118 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
       prevCursors: [],
       nextCursor: null,
     }));
-    void loadPage(pageState.limit, column, direction, null);
+    void loadPage(pageState.limit, column, direction, null, 0);
   };
 
   const handleNextPage = () => {
     if (!effectivePageState.nextCursor) return;
+    const nextIdx = pageIndex + 1;
+    setPageIndex(nextIdx);
     const next = advanceKeysetCursor(effectivePageState);
     setPageState(next);
-    void loadPage(next.limit, next.sortColumn, next.sortDirection, next.cursor);
+    void loadPage(next.limit, next.sortColumn, next.sortDirection, next.cursor, nextIdx);
   };
 
   const handlePrevPage = () => {
-    if (pageState.prevCursors.length === 0) return;
+    if (pageIndex === 0 && pageState.prevCursors.length === 0) return;
+    const prevIdx = Math.max(0, pageIndex - 1);
+    setPageIndex(prevIdx);
     const prev = rewindKeysetCursor(effectivePageState);
     setPageState(prev);
-    void loadPage(prev.limit, prev.sortColumn, prev.sortDirection, prev.cursor);
+    void loadPage(prev.limit, prev.sortColumn, prev.sortDirection, prev.cursor, prevIdx);
   };
+
+  const handleGridCommit = useCallback(async () => {
+    const table = tab.tableName ?? 'spike_records';
+    const pkCol = pkCols[0] ?? 'id';
+    const targetCol = editColName.trim() || tab.result.columns.find((c) => c !== pkCol) || '';
+    if (!editPkValue.trim() || !targetCol) {
+      setCommitMsg('请先填写主键值与待修改列名后再提交变更');
+      return;
+    }
+    setCommitMsg(null);
+    try {
+      const pkVal = /^-?\d+$/.test(editPkValue.trim())
+        ? { kind: 'int64', text: editPkValue.trim(), signed: true }
+        : { kind: 'text', text: editPkValue.trim() };
+      const res = await commitGridTx({
+        connId: tab.connId,
+        generation,
+        ownerId: tab.id,
+        table: { schema: null, name: table },
+        primaryKeyColumns: pkCols,
+        changes: [
+          {
+            primaryKey: [{ column: pkCol, value: pkVal }],
+            expectedValues: [
+              {
+                column: targetCol,
+                value: { kind: 'text', text: editExpectedValue },
+              },
+            ],
+            edits: [
+              {
+                column: targetCol,
+                value: { kind: 'text', text: editNewValue },
+              },
+            ],
+            delete: false,
+          },
+        ],
+        atomic: true,
+        writeCapability: capability?.token ?? '',
+      });
+      const committed = Number(res.committed ?? 0);
+      const conflicts = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
+      setCommitMsg(`grid_commit_tx 完成：committed=${committed}, conflicts=${conflicts}`);
+      if (committed > 0) {
+        void loadPage(
+          pageState.limit,
+          pageState.sortColumn,
+          pageState.sortDirection,
+          pageState.cursor,
+          pageIndex,
+        );
+      }
+    } catch (err) {
+      setCommitMsg(`提交失败: ${formatIpcError(err)}`);
+    }
+  }, [
+    capability?.token,
+    editColName,
+    editExpectedValue,
+    editNewValue,
+    editPkValue,
+    generation,
+    loadPage,
+    pageIndex,
+    pageState.cursor,
+    pageState.limit,
+    pageState.sortColumn,
+    pageState.sortDirection,
+    pkCols,
+    tab.connId,
+    tab.id,
+    tab.result.columns,
+    tab.tableName,
+  ]);
+
+  const lastCommitSignalRef = useRef(commitSignal);
+  useEffect(() => {
+    if (commitSignal > lastCommitSignalRef.current) {
+      lastCommitSignalRef.current = commitSignal;
+      void handleGridCommit();
+    } else {
+      lastCommitSignalRef.current = commitSignal;
+    }
+  }, [commitSignal, handleGridCommit]);
 
   return (
     <div className="rv-grid-tab">
       {tab.result.lastError && (
         <div className="rv-error-banner mono">Error: {tab.result.lastError}</div>
       )}
+      {commitMsg && <div className="rv-muted mono" style={{ padding: '4px 12px' }}>{commitMsg}</div>}
       <DataGrid
         columns={tab.result.columns}
         rows={tab.result.rows}
@@ -359,9 +515,46 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
             pageState.sortColumn,
             pageState.sortDirection,
             pageState.cursor,
+            pageIndex,
           )
         }
       />
+      <div className="rv-grid-toolbar" style={{ borderTop: '1px solid var(--border-subtle)' }}>
+        <div className="rv-grid-toolbar-group">
+          <span className="rv-muted">乐观锁行提交 ({pkCols[0]})</span>
+          <input
+            className="rv-input mono"
+            style={{ width: 92 }}
+            placeholder="主键值"
+            value={editPkValue}
+            onChange={(e) => setEditPkValue(e.target.value)}
+          />
+          <input
+            className="rv-input mono"
+            style={{ width: 96 }}
+            placeholder="列名"
+            value={editColName}
+            onChange={(e) => setEditColName(e.target.value)}
+          />
+          <input
+            className="rv-input mono"
+            style={{ width: 110 }}
+            placeholder="期望原值"
+            value={editExpectedValue}
+            onChange={(e) => setEditExpectedValue(e.target.value)}
+          />
+          <input
+            className="rv-input mono"
+            style={{ width: 110 }}
+            placeholder="新值"
+            value={editNewValue}
+            onChange={(e) => setEditNewValue(e.target.value)}
+          />
+          <button type="button" className="btn btn-primary" onClick={() => void handleGridCommit()}>
+            提交变更 (Ctrl+S)
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -371,94 +564,88 @@ function SchemaTabPane({
   engine,
   isProd,
   generation,
+  tableMeta,
   capability,
   onRequestUnlockProd,
+  onSchemaChanged,
 }: {
   tab: TabView;
   engine: 'sqlite' | 'mysql' | 'postgres';
   isProd: boolean;
   generation: number;
+  tableMeta?: SchemaTableDto;
   capability?: import('./store/security').CapabilityView;
   onRequestUnlockProd: () => void;
+  onSchemaChanged: () => void;
 }) {
-  const tableName = tab.tableName ?? 'spike_records';
-  const [columns, setColumns] = useState<ColumnDraftDto[]>([
-    {
-      name: 'id',
-      dataType: engine === 'sqlite' ? 'INTEGER' : 'BIGINT',
-      nullable: false,
-      isPrimaryKey: true,
-      autoIncrement: engine === 'sqlite',
-    },
-    {
-      name: 'snowflake_id',
-      dataType: 'BIGINT',
-      nullable: false,
-      isPrimaryKey: false,
-      autoIncrement: false,
-    },
-    {
-      name: 'payload',
-      dataType: 'TEXT',
-      nullable: true,
-      isPrimaryKey: false,
-      autoIncrement: false,
-    },
-  ]);
+  const tableName = tab.tableName ?? tableMeta?.name ?? 'spike_records';
+  const baselineColumns = React.useMemo<ColumnDraftDto[]>(() => {
+    if (tableMeta && tableMeta.columns.length > 0) {
+      return tableMeta.columns.map((c) => ({
+        name: c.name,
+        dataType: c.dataType || 'TEXT',
+        nullable: c.nullable,
+        isPrimaryKey: c.isPrimaryKey,
+        autoIncrement: false,
+      }));
+    }
+    return [];
+  }, [tableMeta]);
+
+  const [columns, setColumns] = useState<ColumnDraftDto[]>(baselineColumns);
   const [plan, setPlan] = useState<MigrationPlanDto | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  const buildPlanRequest = (dryRun: boolean) => ({
-    connId: tab.connId,
-    generation,
-    dryRun,
-    draft: {
-      sourceEngine: engine,
-      targetEngine: engine,
-      table: { schema: null, name: tableName },
-      existingColumns: [
-        {
-          name: 'id',
-          dataType: engine === 'sqlite' ? 'INTEGER' : 'BIGINT',
-          nullable: false,
-          isPrimaryKey: true,
-          autoIncrement: engine === 'sqlite',
-        },
-        {
-          name: 'snowflake_id',
-          dataType: 'BIGINT',
-          nullable: false,
-          isPrimaryKey: false,
-          autoIncrement: false,
-        },
-      ],
-      desiredColumns: columns,
-      allowDestructiveDrop: false,
-    },
-  });
+  useEffect(() => {
+    setColumns(baselineColumns);
+    setPlan(null);
+  }, [baselineColumns]);
+
+  // R2-04: ANY draft column mutation IMMEDIATELY invalidates any previous preview plan!
+  const handleChangeColumns = (nextCols: ColumnDraftDto[]) => {
+    setColumns(nextCols);
+    setPlan(null);
+  };
 
   const handleDryRun = async () => {
     setStatusMsg(null);
     try {
-      const next = await planDdlMigration(buildPlanRequest(true));
+      const next = await planDdlMigration({
+        connId: tab.connId,
+        generation,
+        dryRun: true,
+        draft: {
+          sourceEngine: engine,
+          targetEngine: engine,
+          table: { schema: tableMeta?.schema ?? null, name: tableName },
+          existingColumns: baselineColumns,
+          desiredColumns: columns,
+          allowDestructiveDrop: false,
+        },
+      });
       setPlan(next);
     } catch (err) {
-      setStatusMsg(`Dry-Run 失败: ${String(err)}`);
+      setStatusMsg(`Dry-Run 失败: ${formatIpcError(err)}`);
     }
   };
 
-  const handleExecute = async () => {
+  const handleExecute = async (planId: string) => {
     setStatusMsg(null);
     try {
       const res = await executeDdlMigration({
-        planRequest: buildPlanRequest(false),
+        planId,
+        connId: tab.connId,
+        generation,
         ownerId: tab.id,
+        dryRun: false,
         writeCapability: capability?.token ?? null,
         confirmedTableName: tableName,
       });
+      setPlan(null);
       setStatusMsg(`已执行 ${res.executedStatements} 条 DDL（审计 ${res.auditId.slice(0, 8)}）`);
+      onSchemaChanged();
     } catch (err) {
-      setStatusMsg(`DDL 执行被拒绝: ${String(err)}`);
+      setStatusMsg(`DDL 执行被拒绝: ${formatIpcError(err)}`);
     }
   };
 
@@ -473,9 +660,9 @@ function SchemaTabPane({
         columns={columns}
         plan={plan}
         capability={capability}
-        onChangeColumns={setColumns}
+        onChangeColumns={handleChangeColumns}
         onRunDryRun={() => void handleDryRun()}
-        onExecutePlan={() => void handleExecute()}
+        onExecutePlan={(planId) => void handleExecute(planId)}
         onRequestUnlockProd={onRequestUnlockProd}
       />
     </div>
@@ -514,7 +701,7 @@ function NewConnectionModal({
       if (parsed.username) setUsername(parsed.username);
       setUseTls(parsed.useTls);
     } catch (err) {
-      setError(`URI 解析失败: ${String(err)}`);
+      setError(`URI 解析失败: ${formatIpcError(err)}`);
     }
   };
 
@@ -548,7 +735,7 @@ function NewConnectionModal({
       );
       onClose();
     } catch (err) {
-      setError(`连接创建失败: ${String(err)}`);
+      setError(`连接创建失败: ${formatIpcError(err)}`);
     } finally {
       setSubmitting(false);
     }
@@ -661,6 +848,8 @@ function NewConnectionModal({
 function App() {
   const [dataset, setDataset] = useState<DatasetInfo | null>(null);
   const [executeSignal, setExecuteSignal] = useState(0);
+  const [commitSignal, setCommitSignal] = useState(0);
+  const [schemasByConnId, setSchemasByConnId] = useState<Record<string, SchemaSnapshotDto>>({});
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       return window.localStorage.getItem('rivet.theme') === 'light' ? 'light' : 'dark';
@@ -704,6 +893,18 @@ function App() {
     }
   }, [theme]);
 
+  const refreshSchemaForConn = useCallback(
+    async (connId: string, gen: number) => {
+      try {
+        const snap = await fetchSchemaSnapshot({ connId, generation: gen });
+        setSchemasByConnId((prev) => ({ ...prev, [connId]: snap }));
+      } catch (err) {
+        setSecurityNotice(`读取表结构失败: ${formatIpcError(err)}`);
+      }
+    },
+    [setSecurityNotice],
+  );
+
   useEffect(() => {
     getSpikeDatasetInfo()
       .then(setDataset)
@@ -722,10 +923,11 @@ function App() {
             },
             item.generation,
           );
+          void refreshSchemaForConn(item.connId, item.generation);
         }
       })
       .catch(() => {});
-  }, [registerConnection]);
+  }, [refreshSchemaForConn, registerConnection]);
 
   // Global shortcut dispatcher strictly routed through ShortcutScope resolver
   useEffect(() => {
@@ -771,11 +973,15 @@ function App() {
           sqlText: 'SELECT id, snowflake_id, amount_val FROM spike_records ORDER BY id ASC LIMIT 100',
         });
       } else if (action === 'SAVE_OR_COMMIT') {
-        setSecurityNotice(
-          activeTab?.kind === 'schema'
-            ? '请在表结构设计器中先执行 Dry-Run 迁移计划'
-            : '当前工作区无待提交暂存变更',
-        );
+        if (activeTab?.kind === 'grid') {
+          setCommitSignal((n) => n + 1);
+        } else {
+          setSecurityNotice(
+            activeTab?.kind === 'schema'
+              ? '请在表结构设计器中先执行 Dry-Run 迁移计划'
+              : '当前工作区无待提交暂存变更',
+          );
+        }
       } else if (action === 'CLOSE_ACTIVE_TAB' && activeTab) {
         void closeTab(activeTab.id);
       }
@@ -835,7 +1041,11 @@ function App() {
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => revokeConnectionCapability(activeConn.id)}
+                    onClick={() => {
+                      void relockProdConnection({ connId: activeConn.id, generation: activeGen })
+                        .then(() => revokeConnectionCapability(activeConn.id, '已在 Rust 后端复锁生产连接'))
+                        .catch((err) => setSecurityNotice(`复锁失败: ${formatIpcError(err)}`));
+                    }}
                   >
                     立即复锁
                   </button>
@@ -906,35 +1116,88 @@ function App() {
         <aside className="rv-sidebar">
           <div className="rv-sidebar-section">
             <div className="rv-sidebar-heading">对象资源管理器</div>
-            {Object.values(connectionsById).map((conn) => (
-              <div key={conn.id} className="rv-tree-group">
-                <button
-                  type="button"
-                  className={`rv-tree-item ${activeConn?.id === conn.id ? 'is-active' : ''}`}
-                  onClick={() => selectConnection(conn.id)}
-                >
-                  <span className={`rv-env-dot rv-env-${conn.environment.toLowerCase()}`} />
-                  <span className="rv-truncate">{conn.name}</span>
-                </button>
-                <button
-                  type="button"
-                  className="rv-tree-child mono"
-                  onClick={() =>
-                    openTab({
-                      kind: 'grid',
-                      title: 'spike_records',
-                      connId: conn.id,
-                      tableName: 'spike_records',
-                    })
-                  }
-                >
-                  <span>spike_records</span>
-                  <span className="rv-muted">
-                    {dataset ? dataset.rowCount.toLocaleString() : '100,000'}
-                  </span>
-                </button>
-              </div>
-            ))}
+            {Object.values(connectionsById).map((conn) => {
+              const connGen = useWorkspaceStore.getState().connections.generationById[conn.id] ?? 1;
+              const snap = schemasByConnId[conn.id];
+              const connTables = snap?.tables ?? [];
+              return (
+                <div key={conn.id} className="rv-tree-group">
+                  <button
+                    type="button"
+                    className={`rv-tree-item ${activeConn?.id === conn.id ? 'is-active' : ''}`}
+                    onClick={() => {
+                      selectConnection(conn.id);
+                      if (!snap) void refreshSchemaForConn(conn.id, connGen);
+                    }}
+                  >
+                    <span className={`rv-env-dot rv-env-${conn.environment.toLowerCase()}`} />
+                    <span className="rv-truncate">{conn.name}</span>
+                  </button>
+                  <div className="rv-grid-toolbar-group" style={{ padding: '2px 8px' }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+                      onClick={() => {
+                        void pingConnection({ connId: conn.id, generation: connGen })
+                          .then((p) => setSecurityNotice(`Ping ${conn.name}: ${p.serverVersion} (${p.latencyMs}ms)`))
+                          .catch((err) => setSecurityNotice(`Ping 失败: ${formatIpcError(err)}`));
+                      }}
+                    >
+                      Ping
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+                      onClick={() => void refreshSchemaForConn(conn.id, connGen)}
+                    >
+                      刷新
+                    </button>
+                    {conn.id !== 'sqlite-default' && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+                        onClick={() => {
+                          void closeConnection({ connId: conn.id, generation: connGen })
+                            .then(() => {
+                              setSecurityNotice(`已断开连接 ${conn.name} 并吊销租约`);
+                            })
+                            .catch((err) => setSecurityNotice(`断开失败: ${formatIpcError(err)}`));
+                        }}
+                      >
+                        断开
+                      </button>
+                    )}
+                  </div>
+                  {connTables.length > 0 ? (
+                    connTables.map((tbl) => (
+                      <button
+                        key={`${conn.id}:${tbl.schema ?? ''}:${tbl.name}`}
+                        type="button"
+                        className="rv-tree-child mono"
+                        onClick={() =>
+                          openTab({
+                            kind: 'grid',
+                            title: tbl.name,
+                            connId: conn.id,
+                            tableName: tbl.name,
+                          })
+                        }
+                      >
+                        <span className="rv-truncate">{tbl.name}</span>
+                        <span className="rv-muted">{tbl.columns.length} cols</span>
+                      </button>
+                    ))
+                  ) : (
+                    <div className="rv-muted mono" style={{ padding: '4px 12px', fontSize: 11 }}>
+                      点击「刷新」加载真实表列表
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </aside>
 
@@ -968,7 +1231,15 @@ function App() {
             {!activeTab ? (
               <div className="rv-grid-empty">按 Ctrl+T 新建 SQL 查询或从左侧打开数据表</div>
             ) : activeTab.kind === 'grid' ? (
-              <GridTabPane tab={activeTab} generation={activeGen} />
+              <GridTabPane
+                tab={activeTab}
+                generation={activeGen}
+                tableMeta={schemasByConnId[activeTab.connId]?.tables.find(
+                  (t) => t.name === (activeTab.tableName ?? 'spike_records'),
+                )}
+                capability={activeCap}
+                commitSignal={commitSignal}
+              />
             ) : activeTab.kind === 'sql' ? (
               <SqlConsole
                 tab={activeTab}
@@ -982,8 +1253,14 @@ function App() {
                 engine={activeConn?.engine ?? 'sqlite'}
                 isProd={activeConn?.environment === 'PROD'}
                 generation={activeGen}
+                tableMeta={schemasByConnId[activeTab.connId]?.tables.find(
+                  (t) => t.name === (activeTab.tableName ?? 'spike_records'),
+                )}
                 capability={activeCap}
                 onRequestUnlockProd={() => openModal('unlockProd')}
+                onSchemaChanged={() => {
+                  if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen);
+                }}
               />
             ) : (
               <Spike1CompatPanel dataset={dataset} />
@@ -1018,83 +1295,118 @@ function App() {
           onCreated={(conn, gen) => {
             registerConnection(conn, gen);
             selectConnection(conn.id);
+            void refreshSchemaForConn(conn.id, gen);
           }}
           onClose={closeTopModal}
         />
       )}
 
-      {showTransferModal && activeConn && (
-        <TransferWizard
-          tableName={activeTab?.tableName ?? 'spike_records'}
-          tableColumns={['id', 'snowflake_id', 'amount_val', 'payload']}
-          scopedFileHandle={scopedTransferHandle}
-          isRunning={transferRunning}
-          progressText={transferProgress}
-          errors={transferErrors}
-          onSelectScopedFile={() => {
-            const fname = `${activeTab?.tableName ?? 'spike_records'}_${Date.now()}.csv`;
-            void registerScopedTransferFile(fname)
-              .then((handle) => {
-                setScopedTransferHandle(handle);
-                setTransferProgress(`已签发受控句柄: ${handle}`);
+      {showTransferModal && activeConn && (() => {
+        const targetTableName =
+          activeTab?.tableName ??
+          schemasByConnId[activeConn.id]?.tables[0]?.name ??
+          'spike_records';
+        const targetTableMeta = schemasByConnId[activeConn.id]?.tables.find(
+          (t) => t.name === targetTableName,
+        );
+        const targetCols =
+          targetTableMeta && targetTableMeta.columns.length > 0
+            ? targetTableMeta.columns.map((c) => c.name)
+            : ['id', 'snowflake_id', 'amount_val', 'payload'];
+        const targetPks =
+          targetTableMeta?.columns.filter((c) => c.isPrimaryKey).map((c) => c.name) ?? [];
+        const pkList = targetPks.length > 0 ? targetPks : ['id'];
+
+        return (
+          <TransferWizard
+            tableName={targetTableName}
+            tableColumns={targetCols}
+            scopedFileHandle={scopedTransferHandle}
+            isRunning={transferRunning}
+            progressText={transferProgress}
+            errors={transferErrors}
+            onSelectScopedFile={(fmt) => {
+              const ext = fmt === 'json' ? 'json' : fmt === 'sql' ? 'sql' : 'csv';
+              const fname = `${targetTableName}_${Date.now()}.${ext}`;
+              void registerScopedTransferFile(fname)
+                .then((handle) => {
+                  setScopedTransferHandle(handle);
+                  setTransferProgress(`已签发导出受控句柄: ${handle}`);
+                })
+                .catch((err) => setTransferProgress(`句柄申请失败: ${formatIpcError(err)}`));
+            }}
+            onStageImportFile={(fileName, content) => {
+              void stageImportCsvBytes(fileName, content)
+                .then((handle) => {
+                  setScopedTransferHandle(handle);
+                  setTransferProgress(`已将 ${fileName} 暂存为受控句柄: ${handle}`);
+                })
+                .catch((err) => setTransferProgress(`文件暂存失败: ${formatIpcError(err)}`));
+            }}
+            onStartImport={(opts) => {
+              setTransferRunning(true);
+              setTransferErrors([]);
+              void startImport({
+                connId: activeConn.id,
+                generation: activeGen,
+                ownerId: activeTab?.id ?? 'main',
+                table: { schema: null, name: targetTableName },
+                format: 'csv',
+                sourceHandle: opts.scopedHandle,
+                conflict: opts.conflict,
+                primaryKeyColumns: pkList,
+                options: {
+                  literalNullAsSqlNull: opts.literalNullAsSqlNull,
+                  nullTokens: opts.nullTokens,
+                  delimiter: 44,
+                  batchSize: 500,
+                },
+                writeCapability: activeCap?.token ?? '',
               })
-              .catch((err) => setTransferProgress(`句柄申请失败: ${String(err)}`));
-          }}
-          onStartImport={(opts) => {
-            setTransferRunning(true);
-            setTransferErrors([]);
-            void startImport({
-              connId: activeConn.id,
-              generation: activeGen,
-              ownerId: activeTab?.id ?? 'main',
-              table: { schema: null, name: activeTab?.tableName ?? 'spike_records' },
-              format: 'csv',
-              sourceHandle: opts.scopedHandle,
-              conflict: opts.conflict,
-              primaryKeyColumns: ['id'],
-              options: {
-                literalNullAsSqlNull: opts.literalNullAsSqlNull,
-                nullTokens: [],
-                delimiter: 44,
-                batchSize: 500,
-              },
-              writeCapability: activeCap?.token ?? '',
-            })
-              .then((res) => {
-                setTransferErrors(res.errors);
-                setTransferProgress(
-                  `导入完成: 新增 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`,
-                );
+                .then((res) => {
+                  setTransferErrors(res.errors);
+                  setTransferProgress(
+                    `导入完成: 新增 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`,
+                  );
+                })
+                .catch((err) => setTransferProgress(`导入被拦截: ${formatIpcError(err)}`))
+                .finally(() => setTransferRunning(false));
+            }}
+            onStartExport={(opts) => {
+              setTransferRunning(true);
+              void startExport({
+                connId: activeConn.id,
+                generation: activeGen,
+                ownerId: activeTab?.id ?? 'main',
+                table: { schema: null, name: targetTableName },
+                destinationHandle: opts.scopedHandle,
+                format: opts.format,
+                maskMode: opts.maskMode,
+                writeCapability: activeCap?.token ?? null,
+                includeUtf8Bom: opts.format === 'csv',
+                csvNullToken: '\\N',
               })
-              .catch((err) => setTransferProgress(`导入被拦截: ${String(err)}`))
-              .finally(() => setTransferRunning(false));
-          }}
-          onStartExport={(opts) => {
-            setTransferRunning(true);
-            void startExport({
-              connId: activeConn.id,
-              generation: activeGen,
-              ownerId: activeTab?.id ?? 'main',
-              table: { schema: null, name: activeTab?.tableName ?? 'spike_records' },
-              destinationHandle: opts.scopedHandle,
-              format: opts.format,
-              maskMode: opts.maskMode,
-              writeCapability: activeCap?.token ?? null,
-              includeUtf8Bom: opts.format === 'csv',
-              csvNullToken: '\\N',
-            })
-              .then((res) =>
-                setTransferProgress(
-                  `原子导出完成: ${res.rowsWritten} 行 / ${res.bytesWritten} B`,
-                ),
-              )
-              .catch((err) => setTransferProgress(`导出失败: ${String(err)}`))
-              .finally(() => setTransferRunning(false));
-          }}
-          onCancelTask={() => setTransferProgress('已请求取消传输任务')}
-          onClose={closeTopModal}
-        />
-      )}
+                .then((res) =>
+                  setTransferProgress(
+                    `原子导出完成: ${res.rowsWritten} 行 / ${res.bytesWritten} B`,
+                  ),
+                )
+                .catch((err) => setTransferProgress(`导出失败: ${formatIpcError(err)}`))
+                .finally(() => setTransferRunning(false));
+            }}
+            onCancelTask={() => {
+              void cancelTransferTask()
+                .then((cancelled) =>
+                  setTransferProgress(
+                    cancelled ? '已向 Rust 后端发送传输取消信号' : '当前无运行中的传输任务',
+                  ),
+                )
+                .catch((err) => setTransferProgress(`取消失败: ${formatIpcError(err)}`));
+            }}
+            onClose={closeTopModal}
+          />
+        );
+      })()}
 
       {showCommandPalette && (
         <div className="rv-modal-backdrop" onClick={closeTopModal}>

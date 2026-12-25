@@ -2,12 +2,18 @@ use crate::security::audit::{
     generate_audit_key, seal_audit_payload, AuditAction, AuditError, AuditRecordInput, AuditSink,
     AuditStatus, EncryptedPayload,
 };
+use crate::security::keyring::{
+    CredentialError, CredentialKind, CredentialRef, CredentialStore, SecretBytes,
+};
 use crate::storage::migrations::migrate_meta_db;
 use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use uuid::Uuid;
+
+pub const AUDIT_MASTER_KEY_REF: &str = "keyring://audit-key/v1";
 
 fn audit_action_str(action: AuditAction) -> &'static str {
     match action {
@@ -35,14 +41,83 @@ pub struct SqliteAuditStore {
 }
 
 impl SqliteAuditStore {
+    /// Opens an ephemeral-key audit store for isolated unit tests.
+    /// Production desktop startup MUST use `open_with_credential_store` so the master key
+    /// is persisted in OS Keyring and historical ciphertexts remain decryptable across restarts.
     pub fn open(db_path: impl AsRef<Path>, retention_days: i64) -> Result<Self, AuditError> {
         let key = generate_audit_key()?;
         Self::open_with_key(
             db_path,
             retention_days,
-            "keyring://audit/master".to_string(),
+            format!("keyring://audit-key/ephemeral-{}", Uuid::new_v4()),
             key.to_vec(),
         )
+    }
+
+    /// Production constructor: loads the persistent versioned master key (`keyring://audit-key/v1`)
+    /// from OS Keyring (`CredentialStore`).
+    /// - If missing AND the audit table has 0 encrypted records: generates a fresh 256-bit key
+    ///   and persists it into `CredentialStore` before opening.
+    /// - If missing AND historical encrypted records already exist: FAILS CLOSED rather than
+    ///   silently generating an incompatible key that orphans historical audit records.
+    pub fn open_with_credential_store(
+        db_path: impl AsRef<Path>,
+        retention_days: i64,
+        credentials: &dyn CredentialStore,
+    ) -> Result<Self, AuditError> {
+        let path = db_path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+            }
+        }
+        let mut conn =
+            Connection::open(&path).map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        migrate_meta_db(&mut conn).map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+
+        let key_ref = CredentialRef(AUDIT_MASTER_KEY_REF.to_string());
+        let key_material = match credentials.get(CredentialKind::AuditMasterKey, &key_ref) {
+            Ok(secret) => secret.as_bytes().to_vec(),
+            Err(CredentialError::NotFound(_)) => {
+                let encrypted_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM audit_records WHERE before_ciphertext IS NOT NULL OR after_ciphertext IS NOT NULL",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+                if encrypted_count > 0 {
+                    return Err(AuditError::WriteFailed(format!(
+                        "audit master key '{}' is missing from OS Keyring while {} encrypted audit records exist; key recovery required",
+                        AUDIT_MASTER_KEY_REF, encrypted_count
+                    )));
+                }
+                let fresh_key = generate_audit_key()?;
+                credentials
+                    .put(
+                        CredentialKind::AuditMasterKey,
+                        &key_ref,
+                        SecretBytes::new(fresh_key.to_vec()),
+                    )
+                    .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+                fresh_key.to_vec()
+            }
+            Err(err) => return Err(AuditError::WriteFailed(err.to_string())),
+        };
+
+        Ok(Self {
+            db_path: path,
+            conn: Mutex::new(conn),
+            retention_days: retention_days.max(1),
+            key_ref: AUDIT_MASTER_KEY_REF.to_string(),
+            key_material,
+            fail_closed_simulation: AtomicBool::new(false),
+        })
+    }
+
+    pub fn key_ref(&self) -> &str {
+        &self.key_ref
     }
 
     pub fn open_with_key(

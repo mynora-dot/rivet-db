@@ -82,27 +82,8 @@ pub async fn connection_create(
         request.read_only
     };
 
-    let mut credential_ref: Option<String> = None;
+    let conn_id = Uuid::new_v4().to_string();
     let mut ephemeral_uri: Option<String> = None;
-
-    if let Some(ref pwd) = request.password {
-        if !pwd.is_empty() {
-            credentials.health_check().map_err(ApiError::from)?;
-            let cref = CredentialRef::new(
-                CredentialKind::DatabasePassword,
-                format!("conn-{}", Uuid::new_v4()),
-            )
-            .map_err(ApiError::from)?;
-            credentials
-                .put(
-                    CredentialKind::DatabasePassword,
-                    &cref,
-                    SecretBytes::from_utf8(pwd.clone()),
-                )
-                .map_err(ApiError::from)?;
-            credential_ref = Some(cref.0);
-        }
-    }
 
     if matches!(request.engine, EngineKind::Postgres | EngineKind::Mysql) {
         let host = request
@@ -136,14 +117,97 @@ pub async fn connection_create(
         } else {
             String::new()
         };
+        // R2-15: Propagate `use_tls` explicitly to PostgreSQL / MySQL driver URI parameters
+        let tls_query = if request.use_tls {
+            match request.engine {
+                EngineKind::Postgres => "?sslmode=require",
+                EngineKind::Mysql => "?ssl-mode=REQUIRED",
+                EngineKind::Sqlite => "",
+            }
+        } else {
+            ""
+        };
         ephemeral_uri = Some(format!(
-            "{scheme}://{auth}{host}:{port}/{}",
+            "{scheme}://{auth}{host}:{port}/{}{tls_query}",
             request.database
         ));
     }
 
-    let saved = meta
-        .insert_connection(NewConnectionRecord {
+    // Pre-check OS Keyring availability before connecting when a password must be persisted
+    let has_password = request.password.as_deref().is_some_and(|p| !p.is_empty());
+    if has_password {
+        credentials.health_check().map_err(ApiError::from)?;
+    }
+
+    // R2-06: Connect & validate live driver FIRST so failed connection attempts leave ZERO
+    // orphan metadata rows in `rivet_meta.db` and ZERO orphan secrets in OS Keyring!
+    let connect_cfg = DriverConnectionConfig {
+        conn_id: conn_id.clone(),
+        engine: request.engine,
+        host: request.host.clone(),
+        port: request.port,
+        database: request.database.clone(),
+        username: request.username.clone(),
+        credential_ref: None,
+        ephemeral_uri,
+        read_only: effective_read_only,
+    };
+
+    let driver: Arc<EngineDriver> = match request.engine {
+        EngineKind::Sqlite => {
+            let d = SqliteDriver::new();
+            d.connect(connect_cfg.clone())
+                .await
+                .map_err(ApiError::from)?;
+            Arc::new(EngineDriver::Sqlite(d))
+        }
+        EngineKind::Postgres => {
+            let d = PostgresDriver::new();
+            d.connect(connect_cfg.clone())
+                .await
+                .map_err(ApiError::from)?;
+            Arc::new(EngineDriver::Postgres(d))
+        }
+        EngineKind::Mysql => {
+            let d = MysqlDriver::new();
+            d.connect(connect_cfg.clone())
+                .await
+                .map_err(ApiError::from)?;
+            Arc::new(EngineDriver::Mysql(d))
+        }
+    };
+
+    // Only AFTER connectivity succeeded: persist password in OS Keyring (if provided)
+    let mut credential_ref: Option<String> = None;
+    let mut stored_cref: Option<CredentialRef> = None;
+    if let Some(ref pwd) = request.password {
+        if !pwd.is_empty() {
+            let cref =
+                CredentialRef::new(CredentialKind::DatabasePassword, format!("conn-{conn_id}"))
+                    .map_err(ApiError::from)?;
+            if let Err(err) = credentials.put(
+                CredentialKind::DatabasePassword,
+                &cref,
+                SecretBytes::from_utf8(pwd.clone()),
+            ) {
+                let _ = driver
+                    .as_driver()
+                    .disconnect(ConnectionLease {
+                        conn_id: conn_id.clone(),
+                        generation: ConnectionGeneration(1),
+                    })
+                    .await;
+                return Err(ApiError::from(err));
+            }
+            credential_ref = Some(cref.0.clone());
+            stored_cref = Some(cref);
+        }
+    }
+
+    // Persist metadata with the exact `conn_id` used by the live driver; roll back keyring/driver on error
+    let saved = match meta.ensure_connection_with_id(
+        &conn_id,
+        NewConnectionRecord {
             name: request.name.trim().to_string(),
             engine: request.engine,
             environment: request.environment,
@@ -156,42 +220,36 @@ pub async fn connection_create(
             tls_config_json: serde_json::json!({ "enabled": request.use_tls }).to_string(),
             ssh_config_json: "{}".into(),
             readonly_default: effective_read_only,
-        })
-        .map_err(ApiError::from)?;
+        },
+    ) {
+        Ok(rec) => rec,
+        Err(err) => {
+            if let Some(ref cref) = stored_cref {
+                let _ = credentials.delete(CredentialKind::DatabasePassword, cref);
+            }
+            let _ = driver
+                .as_driver()
+                .disconnect(ConnectionLease {
+                    conn_id: conn_id.clone(),
+                    generation: ConnectionGeneration(1),
+                })
+                .await;
+            return Err(ApiError::from(err));
+        }
+    };
 
-    let cfg = DriverConnectionConfig {
-        conn_id: saved.id.clone(),
+    // Strip ephemeral URI before storing config in registry memory
+    let safe_cfg = DriverConnectionConfig {
+        conn_id: saved.id,
         engine: request.engine,
         host: request.host,
         port: request.port,
         database: request.database,
         username: request.username,
         credential_ref,
-        ephemeral_uri,
+        ephemeral_uri: None,
         read_only: effective_read_only,
     };
-
-    let driver: Arc<EngineDriver> = match request.engine {
-        EngineKind::Sqlite => {
-            let d = SqliteDriver::new();
-            d.connect(cfg.clone()).await.map_err(ApiError::from)?;
-            Arc::new(EngineDriver::Sqlite(d))
-        }
-        EngineKind::Postgres => {
-            let d = PostgresDriver::new();
-            d.connect(cfg.clone()).await.map_err(ApiError::from)?;
-            Arc::new(EngineDriver::Postgres(d))
-        }
-        EngineKind::Mysql => {
-            let d = MysqlDriver::new();
-            d.connect(cfg.clone()).await.map_err(ApiError::from)?;
-            Arc::new(EngineDriver::Mysql(d))
-        }
-    };
-
-    // Strip ephemeral URI before storing config in registry memory
-    let mut safe_cfg = cfg;
-    safe_cfg.ephemeral_uri = None;
     let lease = registry.register(safe_cfg.clone(), driver)?;
 
     Ok(ConnectionSummary {
@@ -328,4 +386,21 @@ pub fn conn_unlock_prod(
         capabilities.as_ref(),
         request,
     )
+}
+
+/// Immediately revokes all active backend `WriteCapability` grants for `(conn_id, generation)`
+/// so "立即复锁" enforces backend revocation rather than only updating frontend UI state (R2-16).
+#[tauri::command]
+pub fn conn_relock_prod(
+    registry: State<'_, Arc<ConnectionRegistry>>,
+    capabilities: State<'_, Arc<dyn CapabilityStore>>,
+    request: ConnectionLeaseRequest,
+) -> Result<(), ApiError> {
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    registry.validate_lease(&lease)?;
+    capabilities.revoke(&request.conn_id, lease.generation);
+    Ok(())
 }

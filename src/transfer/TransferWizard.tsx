@@ -14,10 +14,12 @@ export interface TransferWizardProps {
   isRunning: boolean;
   progressText: string | null;
   errors: ImportRowError[];
-  onSelectScopedFile: () => void;
+  onSelectScopedFile: (format: ExportFormat) => void;
+  onStageImportFile: (fileName: string, content: string) => void;
   onStartImport: (opts: {
     conflict: ConflictMode;
     literalNullAsSqlNull: boolean;
+    nullTokens: string[];
     scopedHandle: string;
   }) => void;
   onStartExport: (opts: {
@@ -37,6 +39,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
   progressText,
   errors,
   onSelectScopedFile,
+  onStageImportFile,
   onStartImport,
   onStartExport,
   onCancelTask,
@@ -48,12 +51,13 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
   const [exportFormat, setExportFormat] = useState<ExportFormat>('csv');
   const [maskMode, setMaskMode] = useState<ExportMaskMode>('masked');
   const [sampleCsv, setSampleCsv] = useState('');
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const preview = useMemo(
     () =>
       previewCsvFourState(sampleCsv, tableColumns, {
         literalNullAsSqlNull,
-        nullTokens: [],
+        nullTokens: ['\\N'],
       }),
     [literalNullAsSqlNull, sampleCsv, tableColumns],
   );
@@ -83,14 +87,58 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
 
         <div className="rv-modal-body">
           <div className="rv-field">
-            <span>已授权 Scoped 文件句柄（由系统文件对话框授予，禁止手填任意路径）</span>
+            <span>
+              {mode === 'import'
+                ? '已暂存导入 CSV 受控句柄（从本地文件选择或直接暂存下方 CSV 内容）'
+                : '已授权 Scoped 导出目标句柄（由后端受控目录签发，禁止手填任意路径）'}
+            </span>
             <div className="rv-grid-toolbar-group">
               <span className="rv-muted mono rv-truncate">
                 {scopedFileHandle ?? '尚未选择授权文件'}
               </span>
-              <button type="button" className="btn" onClick={onSelectScopedFile} disabled={isRunning}>
-                选择文件
-              </button>
+              {mode === 'import' ? (
+                <>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".csv,text/csv"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      void file.text().then((text) => {
+                        setSampleCsv(text);
+                        onStageImportFile(file.name, text);
+                      });
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={isRunning}
+                  >
+                    选择本地 CSV
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => onStageImportFile(`${tableName}.csv`, sampleCsv)}
+                    disabled={isRunning || !sampleCsv.trim() || Boolean(preview.parseError)}
+                  >
+                    暂存下方 CSV
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onSelectScopedFile(exportFormat)}
+                  disabled={isRunning}
+                >
+                  分配导出目标句柄
+                </button>
+              )}
             </div>
           </div>
 
@@ -197,6 +245,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                   onStartImport({
                     conflict,
                     literalNullAsSqlNull,
+                    nullTokens: ['\\N'],
                     scopedHandle: scopedFileHandle,
                   })
                 }

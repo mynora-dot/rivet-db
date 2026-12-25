@@ -190,6 +190,28 @@ impl MetaStore {
         &self,
         input: NewConnectionRecord,
     ) -> Result<ConnectionRecord, StorageError> {
+        let id = Uuid::new_v4().to_string();
+        self.insert_connection_with_id(&id, input)
+    }
+
+    /// Idempotently ensures a connection with a fixed ID (e.g. `sqlite-default`) exists
+    /// in `rivet_meta.db::connections` so audit FK constraints never fail on built-in databases.
+    pub fn ensure_connection_with_id(
+        &self,
+        id: &str,
+        input: NewConnectionRecord,
+    ) -> Result<ConnectionRecord, StorageError> {
+        if let Ok(existing) = self.get_connection(id) {
+            return Ok(existing);
+        }
+        self.insert_connection_with_id(id, input)
+    }
+
+    fn insert_connection_with_id(
+        &self,
+        id: &str,
+        input: NewConnectionRecord,
+    ) -> Result<ConnectionRecord, StorageError> {
         if let Some(ref cref) = input.credential_ref {
             if !cref.starts_with("keyring://") {
                 return Err(StorageError::SecretRejected(
@@ -211,7 +233,7 @@ impl MetaStore {
             input.readonly_default
         };
 
-        let id = Uuid::new_v4().to_string();
+        let id = id.to_string();
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(

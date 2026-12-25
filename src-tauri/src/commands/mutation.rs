@@ -105,6 +105,16 @@ pub enum RowApplyOutcome {
 /// Engine-agnostic transaction executor for staged grid mutations.
 /// Implementations execute inside a real DB transaction (`BEGIN` / `SAVEPOINT` / `COMMIT` / `ROLLBACK`).
 pub trait GridTxSession {
+    /// Verifies client-supplied `primary_key_columns` against the live table's authoritative PK schema
+    /// inside the open transaction before executing any row mutation.
+    fn verify_primary_key(
+        &mut self,
+        _table: &QualifiedName,
+        _pk_columns: &[String],
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
     fn apply_row(
         &mut self,
         table: &QualifiedName,
@@ -182,13 +192,49 @@ pub fn build_optimistic_row_sql_for_engine(
                 "row update requires at least one column edit",
             ));
         }
-        let mut sets = Vec::with_capacity(change.edits.len());
+        let mut sets = Vec::with_capacity(change.edits.len() + 1);
         for edit in &change.edits {
             ensure_writable_envelope_v2(&edit.value).map_err(ApiError::from)?;
             let col = quote_ident_for_engine(engine, &edit.column)?;
             let ph = next_placeholder(edit.value.clone());
             sets.push(format!("{col} = {ph}"));
         }
+
+        // R2-02 invariant: when a version_column is used for optimistic concurrency,
+        // the SAME UPDATE statement MUST advance the version column atomically so two
+        // concurrent writers starting from the same version can NEVER both succeed.
+        if let (Some(vcol), Some(vval)) = (&change.version_column, &change.expected_version) {
+            if let Some(explicit_ver_edit) = change
+                .edits
+                .iter()
+                .find(|e| e.column.eq_ignore_ascii_case(vcol))
+            {
+                if &explicit_ver_edit.value == vval {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "optimistic version edit on '{vcol}' must advance beyond expected_version"
+                        ),
+                    ));
+                }
+            } else {
+                match vval {
+                    ValueEnvelopeV2::Int64 { .. } | ValueEnvelopeV2::UInt64 { .. } => {
+                        let q_vcol = quote_ident_for_engine(engine, vcol)?;
+                        sets.push(format!("{q_vcol} = {q_vcol} + 1"));
+                    }
+                    _ => {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "non-integer version column '{vcol}' requires an explicit updated version value in edits"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
         format!("UPDATE {table_ref} SET {} WHERE ", sets.join(", "))
     };
 
@@ -326,7 +372,7 @@ pub fn execute_grid_commit(
         .map_err(ApiError::from)?;
     audit_sink.flush().map_err(ApiError::from)?;
 
-    // 4. Execute inside transaction with optimistic per-row conflict tracking
+    // 4. Execute inside transaction with authoritative live PK verification & per-row conflict tracking
     let mut tx = match backend.begin_tx(&lease) {
         Ok(tx) => tx,
         Err(err) => {
@@ -334,6 +380,11 @@ pub fn execute_grid_commit(
             return Err(err);
         }
     };
+    if let Err(err) = tx.verify_primary_key(&request.table, &request.primary_key_columns) {
+        let _ = tx.rollback();
+        let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
+        return Err(err);
+    }
     let mut committed = 0usize;
     let mut conflicts = Vec::new();
 
@@ -522,6 +573,40 @@ fn apply_change_to_tables(
         for edit in &change.edits {
             updated.insert(edit.column.clone(), edit.value.clone());
         }
+        // Mirror backend auto-increment of integer version_column if not explicitly edited
+        if let (Some(vcol), Some(expected_ver)) = (&change.version_column, &change.expected_version)
+        {
+            let explicitly_edited = change
+                .edits
+                .iter()
+                .any(|e| e.column.eq_ignore_ascii_case(vcol));
+            if !explicitly_edited {
+                match expected_ver {
+                    ValueEnvelopeV2::Int64 { text, signed } => {
+                        if let Ok(n) = text.parse::<i64>() {
+                            updated.insert(
+                                vcol.clone(),
+                                ValueEnvelopeV2::Int64 {
+                                    text: n.saturating_add(1).to_string(),
+                                    signed: *signed,
+                                },
+                            );
+                        }
+                    }
+                    ValueEnvelopeV2::UInt64 { text } => {
+                        if let Ok(n) = text.parse::<u64>() {
+                            updated.insert(
+                                vcol.clone(),
+                                ValueEnvelopeV2::UInt64 {
+                                    text: n.saturating_add(1).to_string(),
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         tbl.insert(pk_key, updated);
     }
 
@@ -693,6 +778,60 @@ impl GridTxBackend for SqliteGridTxBackend {
 }
 
 impl GridTxSession for SqliteGridTxSession {
+    fn verify_primary_key(
+        &mut self,
+        table: &QualifiedName,
+        pk_columns: &[String],
+    ) -> Result<(), ApiError> {
+        let pragma = match &table.schema {
+            Some(s) => format!(
+                "PRAGMA {}.table_info({})",
+                quote_ident_for_engine(EngineKind::Sqlite, s)?,
+                quote_ident_for_engine(EngineKind::Sqlite, &table.name)?
+            ),
+            None => format!(
+                "PRAGMA table_info({})",
+                quote_ident_for_engine(EngineKind::Sqlite, &table.name)?
+            ),
+        };
+        let mut stmt = self.conn.prepare(&pragma).map_err(|e| {
+            ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("failed to inspect SQLite table primary key: {e}"),
+            )
+        })?;
+        let actual_pks: HashSet<String> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+            .filter_map(Result::ok)
+            .filter(|(_, pk_ord)| *pk_ord > 0)
+            .map(|(col_name, _)| col_name.to_ascii_lowercase())
+            .collect();
+
+        if actual_pks.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "table '{}' does not exist or has no primary key; grid edits disabled",
+                    table.name
+                ),
+            ));
+        }
+
+        let requested_pks: HashSet<String> =
+            pk_columns.iter().map(|c| c.to_ascii_lowercase()).collect();
+        if actual_pks != requested_pks {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "stale or incomplete primary_key_columns for table '{}' (live schema PK mismatch)",
+                    table.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn apply_row(
         &mut self,
         table: &QualifiedName,
@@ -704,19 +843,56 @@ impl GridTxSession for SqliteGridTxSession {
             envelopes.iter().map(envelope_to_sqlite_param).collect();
         let params = params?;
 
-        let affected = self
-            .conn
-            .execute(&sql, rusqlite::params_from_iter(params.iter()))
+        // Isolate EVERY row mutation in a SAVEPOINT so `affected > 1` is ALWAYS rolled back
+        // immediately and can NEVER be committed (even when `atomic = false`)!
+        self.conn
+            .execute_batch("SAVEPOINT rivet_grid_row")
             .map_err(|e| {
                 ApiError::new(
                     ErrorCode::Internal,
-                    format!("SQLite grid mutation failed: {e}"),
+                    format!("failed to create row savepoint: {e}"),
                 )
             })?;
 
+        let affected = match self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))
+        {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT rivet_grid_row; RELEASE SAVEPOINT rivet_grid_row",
+                );
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    format!("SQLite grid mutation failed: {e}"),
+                ));
+            }
+        };
+
         if affected == 1 {
+            self.conn
+                .execute_batch("RELEASE SAVEPOINT rivet_grid_row")
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
             return Ok(RowApplyOutcome::Applied);
         }
+
+        if affected > 1 {
+            let _ = self.conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT rivet_grid_row; RELEASE SAVEPOINT rivet_grid_row",
+            );
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "optimistic grid mutation matched {affected} rows (expected 1); rolled back savepoint to prevent multi-row corruption"
+                ),
+            ));
+        }
+
+        // affected == 0: release clean savepoint and classify conflict
+        self.conn
+            .execute_batch("RELEASE SAVEPOINT rivet_grid_row")
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
 
         // 0 rows affected: inspect whether the row was deleted or modified concurrently
         let table_ref = match &table.schema {

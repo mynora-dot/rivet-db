@@ -135,24 +135,77 @@ fn extract_referenced_sqlite_tables(sql: &str) -> Vec<String> {
     }
 
     let mut tables = Vec::new();
+    let push_table = |tables: &mut Vec<String>, candidate: &str| {
+        if !matches!(candidate, "(" | ")" | "," | ";" | "''")
+            && !tables
+                .iter()
+                .any(|t: &String| t.eq_ignore_ascii_case(candidate))
+        {
+            tables.push(candidate.to_string());
+        }
+    };
+    let is_clause_stopper = |tok: &str| {
+        matches!(
+            tok.to_ascii_uppercase().as_str(),
+            "WHERE"
+                | "GROUP"
+                | "ORDER"
+                | "LIMIT"
+                | "OFFSET"
+                | "HAVING"
+                | "UNION"
+                | "INTERSECT"
+                | "EXCEPT"
+                | "WINDOW"
+                | "JOIN"
+                | "INNER"
+                | "LEFT"
+                | "RIGHT"
+                | "FULL"
+                | "CROSS"
+                | "NATURAL"
+                | "ON"
+                | "USING"
+                | ")"
+                | ";"
+        )
+    };
+
     let mut idx = 0;
     while idx < tokens.len() {
         let upper = tokens[idx].to_ascii_uppercase();
-        if upper == "FROM" || upper == "JOIN" {
+        if upper == "FROM" {
             let mut next = idx + 1;
-            // Handle schema.table (e.g., main.orders)
+            // Parse all comma-separated table references in FROM clause (`FROM a, b`, `FROM a AS x, b y`)
+            while next < tokens.len() && !is_clause_stopper(&tokens[next]) {
+                if tokens[next] == "(" {
+                    break;
+                }
+                if next + 2 < tokens.len() && tokens[next + 1] == "." {
+                    next += 2;
+                }
+                push_table(&mut tables, &tokens[next]);
+                next += 1;
+                // Skip optional alias (`AS alias` or bare `alias`) until `,` or clause stopper
+                while next < tokens.len()
+                    && tokens[next] != ","
+                    && !is_clause_stopper(&tokens[next])
+                {
+                    next += 1;
+                }
+                if next < tokens.len() && tokens[next] == "," {
+                    next += 1;
+                    continue;
+                }
+                break;
+            }
+        } else if upper == "JOIN" {
+            let mut next = idx + 1;
             if next < tokens.len() && tokens[next] != "(" {
                 if next + 2 < tokens.len() && tokens[next + 1] == "." {
                     next += 2;
                 }
-                let candidate = &tokens[next];
-                if !matches!(candidate.as_str(), "(" | ")" | "," | ";" | "''")
-                    && !tables
-                        .iter()
-                        .any(|t: &String| t.eq_ignore_ascii_case(candidate))
-                {
-                    tables.push(candidate.clone());
-                }
+                push_table(&mut tables, &tokens[next]);
             }
         }
         idx += 1;

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { unlockProdConnection } from '../ipc/query_v1';
+import { formatIpcError, unlockProdConnection } from '../ipc/query_v1';
 import { useWorkspaceStore } from '../store/workspace';
 
 export interface UnlockProdModalProps {
@@ -12,7 +12,8 @@ export interface UnlockProdModalProps {
 
 /**
  * UI surface for requesting a backend-issued `WriteCapability`.
- * Never grants write permissions locally; submits ticket + reason + reauth to Rust `conn_unlock_prod`.
+ * Never grants write permissions locally; submits ticket + reason + reauth + explicit scopes
+ * to Rust `conn_unlock_prod`.
  */
 export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
   connId,
@@ -24,12 +25,19 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
   const [ticket, setTicket] = useState('');
   const [reason, setReason] = useState('');
   const [reauthToken, setReauthToken] = useState('');
+  const [gridWrite, setGridWrite] = useState(true);
+  const [sqlWrite, setSqlWrite] = useState(true);
+  const [ddl, setDdl] = useState(false);
+  const [allowImport, setAllowImport] = useState(false);
+  const [exportUnmasked, setExportUnmasked] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const applyBackendCapability = useWorkspaceStore((s) => s.applyBackendCapability);
+  const hasScope = gridWrite || sqlWrite || ddl || allowImport || exportUnmasked;
   const canSubmit =
     !submitting &&
+    hasScope &&
     ticket.trim().length >= 3 &&
     reason.trim().length >= 3 &&
     reauthToken.trim().length > 0;
@@ -47,17 +55,20 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
         ticket: ticket.trim(),
         reason: reason.trim(),
         reauthToken: reauthToken.trim(),
+        scopes: {
+          gridWrite,
+          sqlWrite,
+          ddl,
+          import: allowImport,
+          exportUnmasked,
+        },
         ttlSeconds: 900,
       });
       applyBackendCapability(resp);
       setReauthToken('');
       onClose();
     } catch (err) {
-      const msg =
-        typeof err === 'object' && err && 'message' in err
-          ? String((err as { message: unknown }).message)
-          : String(err);
-      setError(msg);
+      setError(formatIpcError(err));
     } finally {
       setSubmitting(false);
     }
@@ -106,6 +117,35 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
               placeholder="输入系统二次认证凭证"
             />
           </label>
+          <div className="rv-field">
+            <span>最小权限范围（Scopes）</span>
+            <div className="rv-grid-toolbar-group" style={{ flexWrap: 'wrap' }}>
+              <label className="rv-inline-label">
+                <input type="checkbox" checked={gridWrite} onChange={(e) => setGridWrite(e.target.checked)} />
+                <span>网格写回</span>
+              </label>
+              <label className="rv-inline-label">
+                <input type="checkbox" checked={sqlWrite} onChange={(e) => setSqlWrite(e.target.checked)} />
+                <span>SQL 写入</span>
+              </label>
+              <label className="rv-inline-label">
+                <input type="checkbox" checked={ddl} onChange={(e) => setDdl(e.target.checked)} />
+                <span>DDL 变更</span>
+              </label>
+              <label className="rv-inline-label">
+                <input type="checkbox" checked={allowImport} onChange={(e) => setAllowImport(e.target.checked)} />
+                <span>CSV 导入</span>
+              </label>
+              <label className="rv-inline-label">
+                <input
+                  type="checkbox"
+                  checked={exportUnmasked}
+                  onChange={(e) => setExportUnmasked(e.target.checked)}
+                />
+                <span>明文导出</span>
+              </label>
+            </div>
+          </div>
           {error && <div className="rv-error-banner mono">{error}</div>}
           <div className="rv-modal-actions">
             <button type="button" className="btn" onClick={onClose}>
