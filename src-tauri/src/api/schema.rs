@@ -1,4 +1,4 @@
-use crate::drivers::{EngineKind, TableMeta};
+use crate::drivers::{EngineKind, ForeignKeyMeta, TableMeta};
 use crate::security::sql_guard::QualifiedName;
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,10 @@ pub struct SchemaDraft {
     #[serde(default)]
     pub existing_columns: Vec<ColumnDraft>,
     pub desired_columns: Vec<ColumnDraft>,
+    #[serde(default)]
+    pub existing_foreign_keys: Vec<ForeignKeyMeta>,
+    #[serde(default)]
+    pub desired_foreign_keys: Vec<ForeignKeyMeta>,
     #[serde(default)]
     pub allow_destructive_drop: bool,
 }
@@ -117,6 +121,7 @@ pub fn compute_stable_schema_hash(engine: EngineKind, tables: &[TableMeta]) -> S
         EngineKind::Mysql => "mysql",
         EngineKind::Postgres => "postgres",
     };
+    feed(b"schema-v2");
     feed(prefix.as_bytes());
 
     for t in &sorted {
@@ -126,6 +131,18 @@ pub fn compute_stable_schema_hash(engine: EngineKind, tables: &[TableMeta]) -> S
             feed(c.name.as_bytes());
             feed(c.data_type.as_bytes());
             feed(&[u8::from(c.nullable), u8::from(c.is_primary_key)]);
+        }
+        let mut sorted_fks: Vec<&ForeignKeyMeta> = t.foreign_keys.iter().collect();
+        sorted_fks.sort_by(|a, b| {
+            a.from_column
+                .cmp(&b.from_column)
+                .then_with(|| a.to_table.cmp(&b.to_table))
+                .then_with(|| a.to_column.cmp(&b.to_column))
+        });
+        for fk in sorted_fks {
+            feed(fk.from_column.as_bytes());
+            feed(fk.to_table.as_bytes());
+            feed(fk.to_column.as_bytes());
         }
     }
 

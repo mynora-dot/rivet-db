@@ -3,6 +3,7 @@ use crate::api::protocol_v1::{ApiError, ErrorCode};
 use crate::drivers::lease::{ConnectionRegistry, ConnectionSummary};
 use crate::drivers::mysql::MysqlDriver;
 use crate::drivers::postgres::PostgresDriver;
+use crate::drivers::redis::RedisWorkbenchRegistry;
 use crate::drivers::sqlite::SqliteDriver;
 use crate::drivers::{
     ConnectionGeneration, ConnectionLease, DriverConnectionConfig, EngineDriver, EngineKind,
@@ -16,6 +17,7 @@ use crate::security::capability::{
     WriteCapabilityResponse, MAX_CAPABILITY_TTL,
 };
 use crate::security::keyring::{CredentialKind, CredentialRef, CredentialStore, SecretBytes};
+use crate::security::sql_guard::QualifiedName;
 use crate::storage::audit_store::SqliteAuditStore;
 use crate::storage::meta::{Environment, MetaStore, NewConnectionRecord};
 use serde::{Deserialize, Serialize};
@@ -316,8 +318,28 @@ pub async fn schema_snapshot(
         .map_err(ApiError::from)
 }
 
-/// Core testable PROD unlock flow enforcing Keyring availability, `ConnectionRegistry` generation,
-/// ticket/reason/reauth validation, and monotonic `Instant` capability issuance (default 15m TTL).
+fn validate_relational_or_redis_lease(
+    registry: &ConnectionRegistry,
+    redis_reg: Option<&RedisWorkbenchRegistry>,
+    lease: &ConnectionLease,
+) -> Result<bool, ApiError> {
+    match registry.validate_lease(lease) {
+        Ok(()) => Ok(false),
+        Err(rel_err) if rel_err.code == ErrorCode::ConnectionClosed => {
+            if let Some(rr) = redis_reg {
+                rr.validate_lease(&lease.conn_id, lease.generation.0)?;
+                Ok(true)
+            } else {
+                Err(rel_err)
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Core testable PROD unlock flow enforcing Keyring availability, `ConnectionRegistry` or
+/// `RedisWorkbenchRegistry` generation, ticket/reason/reauth validation, and monotonic `Instant`
+/// capability issuance (default 15m TTL).
 pub fn unlock_prod_with_stores(
     window_label: &str,
     registry: &ConnectionRegistry,
@@ -325,15 +347,33 @@ pub fn unlock_prod_with_stores(
     capabilities: &dyn CapabilityStore,
     request: UnlockProdRequest,
 ) -> Result<WriteCapabilityResponse, ApiError> {
+    unlock_prod_with_stores_and_redis(
+        window_label,
+        registry,
+        None,
+        credentials,
+        capabilities,
+        request,
+    )
+}
+
+pub fn unlock_prod_with_stores_and_redis(
+    window_label: &str,
+    registry: &ConnectionRegistry,
+    redis_reg: Option<&RedisWorkbenchRegistry>,
+    credentials: &dyn CredentialStore,
+    capabilities: &dyn CapabilityStore,
+    request: UnlockProdRequest,
+) -> Result<WriteCapabilityResponse, ApiError> {
     // 1. Keyring MUST be available; fail closed with CREDENTIAL_STORE_UNAVAILABLE (no fallback)
     credentials.health_check().map_err(ApiError::from)?;
 
-    // 2. Validate active connection & exact generation (stale generation -> STALE_GENERATION)
+    // 2. Validate active connection (relational OR Redis) & exact generation
     let lease = ConnectionLease {
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),
     };
-    registry.validate_lease(&lease)?;
+    validate_relational_or_redis_lease(registry, redis_reg, &lease)?;
 
     // 3. Scope defaults to least-privilege grid_write + sql_write when omitted
     let scope = request
@@ -387,13 +427,41 @@ pub fn unlock_prod_with_audit(
     audit_sink: &dyn AuditSink,
     request: UnlockProdRequest,
 ) -> Result<WriteCapabilityResponse, ApiError> {
+    unlock_prod_with_audit_and_redis(
+        window_label,
+        registry,
+        None,
+        credentials,
+        capabilities,
+        audit_sink,
+        request,
+    )
+}
+
+pub fn unlock_prod_with_audit_and_redis(
+    window_label: &str,
+    registry: &ConnectionRegistry,
+    redis_reg: Option<&RedisWorkbenchRegistry>,
+    credentials: &dyn CredentialStore,
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    request: UnlockProdRequest,
+) -> Result<WriteCapabilityResponse, ApiError> {
     let ticket_clean = redact_log_message(&request.ticket);
     let reason_clean = redact_log_message(&request.reason);
     let owner_id = request.owner_id.clone();
 
-    let resp = unlock_prod_with_stores(window_label, registry, credentials, capabilities, request)?;
+    let resp = unlock_prod_with_stores_and_redis(
+        window_label,
+        registry,
+        redis_reg,
+        credentials,
+        capabilities,
+        request,
+    )?;
 
     let detail_bytes = serde_json::to_vec(&serde_json::json!({
+        "connId": resp.conn_id,
         "ticket": ticket_clean,
         "reason": reason_clean,
         "scopes": resp.scopes,
@@ -416,10 +484,14 @@ pub fn unlock_prod_with_audit(
                     "unlock:{}:{}:{}",
                     resp.conn_id, resp.generation, ticket_clean
                 )),
-                target: None,
+                target: Some(QualifiedName {
+                    schema: None,
+                    name: resp.conn_id.clone(),
+                }),
                 before: None,
                 after: Some(sealed),
                 metadata: serde_json::json!({
+                    "connId": resp.conn_id,
                     "ticket": ticket_clean,
                     "expiresInSeconds": resp.expires_in_seconds,
                     "scopes": resp.scopes,
@@ -444,14 +516,16 @@ pub fn unlock_prod_with_audit(
 pub fn conn_unlock_prod(
     window: WebviewWindow,
     registry: State<'_, Arc<ConnectionRegistry>>,
+    redis_reg: State<'_, Arc<RedisWorkbenchRegistry>>,
     credentials: State<'_, Arc<dyn CredentialStore>>,
     capabilities: State<'_, Arc<dyn CapabilityStore>>,
     audit_store: State<'_, Arc<SqliteAuditStore>>,
     request: UnlockProdRequest,
 ) -> Result<WriteCapabilityResponse, ApiError> {
-    unlock_prod_with_audit(
+    unlock_prod_with_audit_and_redis(
         window.label(),
         registry.as_ref(),
+        Some(redis_reg.as_ref()),
         credentials.as_ref(),
         capabilities.as_ref(),
         audit_store.as_ref(),
@@ -460,10 +534,11 @@ pub fn conn_unlock_prod(
 }
 
 /// Immediately revokes all active backend `WriteCapability` grants for `(conn_id, generation)`
-/// so "立即复锁" enforces backend revocation rather than only updating frontend UI state (R2-16).
+/// across both relational connections and Redis workbench sessions (R2-16, R5-06).
 #[tauri::command]
 pub fn conn_relock_prod(
     registry: State<'_, Arc<ConnectionRegistry>>,
+    redis_reg: State<'_, Arc<RedisWorkbenchRegistry>>,
     capabilities: State<'_, Arc<dyn CapabilityStore>>,
     request: ConnectionLeaseRequest,
 ) -> Result<(), ApiError> {
@@ -471,7 +546,7 @@ pub fn conn_relock_prod(
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),
     };
-    registry.validate_lease(&lease)?;
+    validate_relational_or_redis_lease(registry.as_ref(), Some(redis_reg.as_ref()), &lease)?;
     capabilities.revoke(&request.conn_id, lease.generation);
     Ok(())
 }

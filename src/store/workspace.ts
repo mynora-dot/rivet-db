@@ -1,5 +1,10 @@
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import {
+  createInitialKeysetState,
+  type KeysetPageState,
+} from '../grid/keyset';
+import type { StagedRowSnapshot } from '../grid/staging';
+import {
   cancelQueryV1,
   type QueryStreamEventV1,
   type ValueEnvelopeV2,
@@ -36,6 +41,32 @@ export interface QueryResultSnapshot {
   elapsedMs: number;
 }
 
+export type GridFilterOp = '=' | '!=' | '>' | '<' | 'LIKE' | 'IS NULL' | 'IS NOT NULL';
+
+export interface GridTabState {
+  pageState: KeysetPageState;
+  pageIndex: number;
+  appliedWhereSql: string | null;
+  filterCol: string;
+  filterOp: GridFilterOp;
+  filterVal: string;
+  hasInitialized: boolean;
+  stagedRows: Record<string, StagedRowSnapshot>;
+}
+
+export function createInitialGridTabState(): GridTabState {
+  return {
+    pageState: createInitialKeysetState(500),
+    pageIndex: 0,
+    appliedWhereSql: null,
+    filterCol: '',
+    filterOp: '=',
+    filterVal: '',
+    hasInitialized: false,
+    stagedRows: {},
+  };
+}
+
 export interface TabView {
   id: string;
   kind: TabKind;
@@ -43,6 +74,8 @@ export interface TabView {
   connId: string;
   tableName?: string;
   sqlText: string;
+  savedQueryId?: string;
+  gridState?: GridTabState;
   activeTaskId: string | null;
   result: QueryResultSnapshot;
 }
@@ -95,10 +128,13 @@ export interface WorkspaceStore {
     connId: string;
     tableName?: string;
     sqlText?: string;
+    savedQueryId?: string;
   }): string;
   selectConnection(connId: string): string | null;
   setActiveTab(tabId: string): void;
   updateTabSql(tabId: string, sqlText: string): void;
+  setTabSavedQuery(tabId: string, savedQueryId: string | undefined, title?: string): void;
+  updateTabGridState(tabId: string, updater: (prev: GridTabState) => GridTabState): void;
   closeTab(tabId: string): Promise<void>;
 
   beginTaskStart(ownerId: string): boolean;
@@ -152,6 +188,7 @@ export function createWorkspaceStore(
     connId: DEFAULT_SQLITE_CONNECTION.id,
     tableName: 'spike_records',
     sqlText: 'SELECT id, snowflake_id, amount_val, payload FROM spike_records ORDER BY id ASC LIMIT 500',
+    gridState: createInitialGridTabState(),
     activeTaskId: null,
     result: emptyResult(),
   };
@@ -273,6 +310,8 @@ export function createWorkspaceStore(
         connId: input.connId,
         tableName: input.tableName,
         sqlText: input.sqlText ?? 'SELECT 1;',
+        savedQueryId: input.savedQueryId,
+        gridState: input.kind === 'grid' ? createInitialGridTabState() : undefined,
         activeTaskId: null,
         result: emptyResult(),
       };
@@ -314,6 +353,32 @@ export function createWorkspaceStore(
         tabs: {
           ...state.tabs,
           tabs: state.tabs.tabs.map((t) => (t.id === tabId ? { ...t, sqlText } : t)),
+        },
+      }));
+    },
+
+    setTabSavedQuery(tabId, savedQueryId, title) {
+      set((state) => ({
+        tabs: {
+          ...state.tabs,
+          tabs: state.tabs.tabs.map((t) =>
+            t.id === tabId
+              ? { ...t, savedQueryId, title: title !== undefined ? title : t.title }
+              : t,
+          ),
+        },
+      }));
+    },
+
+    updateTabGridState(tabId, updater) {
+      set((state) => ({
+        tabs: {
+          ...state.tabs,
+          tabs: state.tabs.tabs.map((t) => {
+            if (t.id !== tabId) return t;
+            const prev = t.gridState ?? createInitialGridTabState();
+            return { ...t, gridState: updater(prev) };
+          }),
         },
       }));
     },

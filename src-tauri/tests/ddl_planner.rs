@@ -35,6 +35,8 @@ fn ddl_planner_generates_valid_engine_specific_sql_and_comments_drop_by_default(
                 col("id", "INTEGER", false, true, true),
                 col("order_no", "TEXT", false, false, false),
             ],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -66,6 +68,8 @@ fn ddl_planner_generates_valid_engine_specific_sql_and_comments_drop_by_default(
                 col("status", "TEXT", false, false, false),
                 col("coupon_code", "TEXT", true, false, false),
             ],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -100,6 +104,8 @@ fn ddl_planner_generates_valid_engine_specific_sql_and_comments_drop_by_default(
             },
             existing_columns: vec![col("status", "VARCHAR(16)", false, false, false)],
             desired_columns: vec![col("status", "VARCHAR(64)", false, false, false)],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -129,6 +135,8 @@ fn ddl_planner_forbids_cross_engine_execution_sqlite_bigint_autoinc_and_invalid_
                 col("id", "BIGINT", false, true, false),
                 col("total", "DECIMAL(38,18)", false, false, false),
             ],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -154,6 +162,8 @@ fn ddl_planner_forbids_cross_engine_execution_sqlite_bigint_autoinc_and_invalid_
             },
             existing_columns: vec![],
             desired_columns: vec![col("id", "BIGINT", false, true, true)],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -174,6 +184,8 @@ fn ddl_planner_forbids_cross_engine_execution_sqlite_bigint_autoinc_and_invalid_
             },
             existing_columns: vec![col("amount", "TEXT", false, false, false)],
             desired_columns: vec![col("amount", "INTEGER", false, false, false)],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -203,6 +215,8 @@ fn ddl_planner_forbids_cross_engine_execution_sqlite_bigint_autoinc_and_invalid_
                 col("id", "BIGINT", false, true, false),
                 col("ID", "TEXT", true, false, false),
             ],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -222,6 +236,8 @@ fn ddl_planner_forbids_cross_engine_execution_sqlite_bigint_autoinc_and_invalid_
             },
             existing_columns: vec![],
             desired_columns: vec![col("id", "BIGINT", true, true, false)],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -243,6 +259,8 @@ fn ddl_planner_forbids_cross_engine_execution_sqlite_bigint_autoinc_and_invalid_
             },
             existing_columns: vec![],
             desired_columns: vec![bad_def],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -271,6 +289,8 @@ fn ddl_planner_detects_default_changes_and_marks_sqlite_rebuild_non_executable()
             },
             existing_columns: vec![pg_old.clone()],
             desired_columns: vec![pg_new.clone()],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -293,6 +313,8 @@ fn ddl_planner_detects_default_changes_and_marks_sqlite_rebuild_non_executable()
             },
             existing_columns: vec![pg_new],
             desired_columns: vec![pg_old],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })
@@ -322,6 +344,8 @@ fn ddl_planner_detects_default_changes_and_marks_sqlite_rebuild_non_executable()
             },
             existing_columns: vec![sq_old],
             desired_columns: vec![sq_new],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     })

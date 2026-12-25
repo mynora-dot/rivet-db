@@ -141,6 +141,46 @@ pub fn diff_schema_snapshots(
         .cloned()
         .collect();
 
+    // Order newly added tables topologically so referenced parent tables are created before
+    // child tables carrying FOREIGN KEY constraints, followed by modified/removed/unchanged tables.
+    let added_keys: BTreeSet<String> = all_table_keys
+        .iter()
+        .filter(|k| source_map.contains_key(*k) && !target_map.contains_key(*k))
+        .cloned()
+        .collect();
+    let mut ordered_keys: Vec<String> = Vec::with_capacity(all_table_keys.len());
+    let mut pending_added: BTreeSet<String> = added_keys.clone();
+    while !pending_added.is_empty() {
+        let ready: Vec<String> = pending_added
+            .iter()
+            .filter(|k| {
+                let tbl = source_map[*k];
+                tbl.foreign_keys.iter().all(|fk| {
+                    let dep = fk.to_table.to_ascii_lowercase();
+                    dep == **k || !pending_added.contains(&dep)
+                })
+            })
+            .cloned()
+            .collect();
+        if ready.is_empty() {
+            // Break cycles deterministically in alphabetical order
+            if let Some(first) = pending_added.iter().next().cloned() {
+                pending_added.remove(&first);
+                ordered_keys.push(first);
+            }
+        } else {
+            for k in ready {
+                pending_added.remove(&k);
+                ordered_keys.push(k);
+            }
+        }
+    }
+    for k in all_table_keys {
+        if !added_keys.contains(&k) {
+            ordered_keys.push(k);
+        }
+    }
+
     let mut table_diffs = Vec::new();
     let mut statements = Vec::new();
     let mut warnings = Vec::new();
@@ -160,7 +200,7 @@ pub fn diff_schema_snapshots(
         });
     }
 
-    for key in all_table_keys {
+    for key in ordered_keys {
         match (source_map.get(&key), target_map.get(&key)) {
             (Some(src_tbl), None) => {
                 added_tables += 1;
@@ -205,6 +245,8 @@ pub fn diff_schema_snapshots(
                             },
                             existing_columns: vec![],
                             desired_columns: src_tbl.columns.iter().map(col_to_draft).collect(),
+                            existing_foreign_keys: vec![],
+                            desired_foreign_keys: src_tbl.foreign_keys.clone(),
                             allow_destructive_drop: false,
                         },
                     })?;
@@ -390,6 +432,8 @@ pub fn diff_schema_snapshots(
                                     .map(col_to_draft)
                                     .collect(),
                                 desired_columns: src_tbl.columns.iter().map(col_to_draft).collect(),
+                                existing_foreign_keys: tgt_tbl.foreign_keys.clone(),
+                                desired_foreign_keys: src_tbl.foreign_keys.clone(),
                                 allow_destructive_drop: false,
                             },
                         })?;

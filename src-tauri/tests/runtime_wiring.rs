@@ -252,6 +252,8 @@ fn r2_04_r2_05_ddl_plan_binding_dry_run_rejection_drift_and_failed_audit_status(
                     comment: None,
                 },
             ],
+            existing_foreign_keys: vec![],
+            desired_foreign_keys: vec![],
             allow_destructive_drop: false,
         },
     };
@@ -616,6 +618,8 @@ fn p0_b_ddl_detects_concurrent_schema_drift_under_external_write_lock() {
                 },
                 existing_columns: existing_cols,
                 desired_columns: desired_cols,
+                existing_foreign_keys: vec![],
+                desired_foreign_keys: vec![],
                 allow_destructive_drop: false,
             },
         },
@@ -1288,4 +1292,319 @@ async fn t4_01_sqlite_foreign_keys_saved_queries_and_schema_hash_keyed_er_layout
         .list_saved_queries(Some(&saved_conn.id))
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn r5_regressions_fk_diff_saved_query_update_schema_hash_implicit_fk_desc_pk_and_redis_unlock(
+) {
+    use rivet_db_lib::commands::connection::unlock_prod_with_audit_and_redis;
+    use rivet_db_lib::commands::redis::{
+        connect_redis_with_stores, exec_redis_with_stores, RedisConnectRequest, RedisExecRequest,
+    };
+    use rivet_db_lib::drivers::redis::RedisWorkbenchRegistry;
+    use rivet_db_lib::drivers::{ForeignKeyMeta, RivetDriver};
+    use rivet_db_lib::schema::diff::diff_schema_snapshots;
+    use rivet_db_lib::security::capability::{CapabilityScopeDto, UnlockProdRequest};
+    use rivet_db_lib::security::keyring::InMemoryCredentialStore;
+
+    let tmp = tempdir().unwrap();
+    let src_db = tmp.path().join("r5_src.db");
+    let dst_db = tmp.path().join("r5_dst.db");
+    let meta_db = tmp.path().join("r5_meta.db");
+
+    // 1. R5-05 (implicit FK target), R5-08 (INTEGER PRIMARY KEY DESC nullable), R5-02 (FK diff convergence)
+    {
+        let conn = rusqlite::Connection::open(&src_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE Fparent (code TEXT PRIMARY KEY, label TEXT);
+             CREATE TABLE Himplicit (id INTEGER PRIMARY KEY, ref TEXT REFERENCES Fparent);
+             CREATE TABLE Kdesc (id INTEGER PRIMARY KEY DESC, name TEXT);
+             INSERT INTO Kdesc VALUES (NULL, 'desc-null');
+             CREATE TABLE Wrowid (id INTEGER PRIMARY KEY, name TEXT) WITHOUT ROWID;
+             CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);
+             CREATE TABLE child (id INTEGER PRIMARY KEY, t_id INTEGER REFERENCES t(id));",
+        )
+        .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&dst_db).unwrap();
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);")
+            .unwrap();
+    }
+
+    let drv = SqliteDriver::new();
+    drv.register_local_path("r5-src", src_db.clone());
+    drv.register_local_path("r5-dst", dst_db.clone());
+
+    let src_snap = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r5-src".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+
+    // R5-05: Implicit FK `REFERENCES Fparent` resolves to `Fparent.code`, NOT `Fparent.id`!
+    let himp = src_snap
+        .tables
+        .iter()
+        .find(|t| t.name == "Himplicit")
+        .unwrap();
+    assert_eq!(
+        himp.foreign_keys,
+        vec![ForeignKeyMeta {
+            from_column: "ref".into(),
+            to_table: "Fparent".into(),
+            to_column: "code".into(),
+        }]
+    );
+
+    // R5-08: `INTEGER PRIMARY KEY DESC` is nullable=true, regular `INTEGER PRIMARY KEY` & `WITHOUT ROWID` are nullable=false
+    let kdesc = src_snap.tables.iter().find(|t| t.name == "Kdesc").unwrap();
+    let kdesc_id = kdesc.columns.iter().find(|c| c.name == "id").unwrap();
+    assert!(kdesc_id.is_primary_key);
+    assert!(
+        kdesc_id.nullable,
+        "INTEGER PRIMARY KEY DESC in SQLite allows NULL and MUST report nullable=true"
+    );
+
+    let wrowid = src_snap.tables.iter().find(|t| t.name == "Wrowid").unwrap();
+    let wrowid_id = wrowid.columns.iter().find(|c| c.name == "id").unwrap();
+    assert!(
+        !wrowid_id.nullable,
+        "WITHOUT ROWID PK MUST report nullable=false"
+    );
+
+    let t_tbl = src_snap.tables.iter().find(|t| t.name == "t").unwrap();
+    assert!(
+        !t_tbl.columns[0].nullable,
+        "standard INTEGER PRIMARY KEY MUST report nullable=false"
+    );
+
+    // R5-02: Schema Diff for new table `child` emits FOREIGN KEY constraint and converges to 0 diffs!
+    let src_pair_db = tmp.path().join("r5_pair_src.db");
+    {
+        let conn = rusqlite::Connection::open(&src_pair_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);
+             CREATE TABLE child (id INTEGER PRIMARY KEY, t_id INTEGER REFERENCES t(id));",
+        )
+        .unwrap();
+    }
+    drv.register_local_path("r5-pair-src", src_pair_db.clone());
+    let pair_src_snap = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r5-pair-src".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+    let dst_snap = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r5-dst".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+
+    let diff_report = diff_schema_snapshots(
+        EngineKind::Sqlite,
+        EngineKind::Sqlite,
+        &pair_src_snap,
+        &dst_snap,
+    )
+    .unwrap();
+    assert!(diff_report.executable);
+    assert!(diff_report.statements.iter().any(|s| s
+        .sql
+        .contains("FOREIGN KEY (\"t_id\") REFERENCES \"t\" (\"id\")")));
+
+    // Execute generated SQL in target DB and confirm FK exists AND re-diff converges to 0 changes!
+    {
+        let conn = rusqlite::Connection::open(&dst_db).unwrap();
+        for stmt in &diff_report.statements {
+            if !stmt.commented_out {
+                conn.execute_batch(&stmt.sql).unwrap();
+            }
+        }
+    }
+    let dst_after = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r5-dst".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+    let child_after = dst_after.tables.iter().find(|t| t.name == "child").unwrap();
+    assert_eq!(child_after.foreign_keys.len(), 1);
+    let rediff = diff_schema_snapshots(
+        EngineKind::Sqlite,
+        EngineKind::Sqlite,
+        &pair_src_snap,
+        &dst_after,
+    )
+    .unwrap();
+    assert_eq!(rediff.summary.added_tables, 0);
+    assert_eq!(rediff.summary.modified_tables, 0);
+
+    // 2. R5-04: Rebuilding `x(k TEXT, v TEXT)` -> `x(k TEXT NOT NULL PRIMARY KEY, v TEXT)` MUST change schema_hash!
+    let hash_db = tmp.path().join("r5_hash.db");
+    {
+        let conn = rusqlite::Connection::open(&hash_db).unwrap();
+        conn.execute_batch("CREATE TABLE x (k TEXT, v TEXT);")
+            .unwrap();
+    }
+    drv.register_local_path("r5-hash", hash_db.clone());
+    let h1 = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r5-hash".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap()
+        .schema_hash;
+    {
+        let conn = rusqlite::Connection::open(&hash_db).unwrap();
+        conn.execute_batch("DROP TABLE x; CREATE TABLE x (k TEXT NOT NULL PRIMARY KEY, v TEXT);")
+            .unwrap();
+    }
+    let h2 = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r5-hash".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap()
+        .schema_hash;
+    assert_ne!(
+        h1, h2,
+        "PK/NOT NULL constraint change MUST produce a distinct schema_hash"
+    );
+
+    // 3. R5-03: Updating a saved query by existing ID updates in-place instead of creating a duplicate!
+    let meta = MetaStore::open(&meta_db).unwrap();
+    let c = meta
+        .insert_connection(NewConnectionRecord {
+            name: "R5 Meta Conn".into(),
+            engine: EngineKind::Sqlite,
+            environment: Environment::Dev,
+            group_name: None,
+            host: None,
+            port: None,
+            database_name: src_db.to_string_lossy().into_owned(),
+            username: None,
+            credential_ref: None,
+            tls_config_json: "{}".into(),
+            ssh_config_json: "{}".into(),
+            readonly_default: false,
+        })
+        .unwrap();
+    let q1 = meta
+        .insert_saved_query(Some(&c.id), "r5-saved", "SELECT 1;", None, false)
+        .unwrap();
+    let q1_updated = meta
+        .update_saved_query(&q1.id, Some(&c.id), "r5-saved", "SELECT 2;", None, true)
+        .unwrap();
+    assert_eq!(q1_updated.id, q1.id);
+    assert_eq!(q1_updated.sql_text, "SELECT 2;");
+    let all_q = meta.list_saved_queries(Some(&c.id)).unwrap();
+    assert_eq!(
+        all_q.len(),
+        1,
+        "updating by ID must NOT insert a duplicate row"
+    );
+
+    // 4. R5-06: Redis PROD unlock end-to-end through `unlock_prod_with_audit_and_redis` -> `exec_redis_with_stores`
+    let registry = ConnectionRegistry::new();
+    let redis_reg = RedisWorkbenchRegistry::new();
+    let creds = InMemoryCredentialStore::new();
+    let caps = InMemoryCapabilityStore::new();
+    let audit = SqliteAuditStore::open(&meta_db, 30).unwrap();
+
+    let prod_redis = connect_redis_with_stores(
+        &redis_reg,
+        &creds,
+        RedisConnectRequest {
+            name: "Prod Redis".into(),
+            host: "127.0.0.1".into(),
+            port: 6379,
+            db: 0,
+            environment: Environment::Prod,
+            password: None,
+            read_only: false,
+            sandbox: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(prod_redis.read_only);
+
+    // Without capability -> FORBIDDEN
+    let blocked = exec_redis_with_stores(
+        "main",
+        &redis_reg,
+        &creds,
+        &caps,
+        RedisExecRequest {
+            session_id: prod_redis.session_id.clone(),
+            owner_id: "tab-redis-r5".into(),
+            command_line: "SET r5:key ok".into(),
+            write_capability: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(blocked.code, ErrorCode::Forbidden);
+
+    // Unlock via standard PROD unlock path (supports Redis registry + persists AEAD audit!)
+    let unlock_resp = unlock_prod_with_audit_and_redis(
+        "main",
+        &registry,
+        Some(&redis_reg),
+        &creds,
+        &caps,
+        &audit,
+        UnlockProdRequest {
+            conn_id: prod_redis.session_id.clone(),
+            generation: prod_redis.generation,
+            owner_id: "tab-redis-r5".into(),
+            reason: "R5 Redis PROD unlock check".into(),
+            ticket: "CHG-R5-REDIS".into(),
+            reauth_token: "reauth-ok".into(),
+            ttl_seconds: Some(300),
+            scopes: Some(CapabilityScopeDto {
+                grid_write: false,
+                sql_write: true,
+                ddl: false,
+                import: false,
+                export_unmasked: false,
+            }),
+        },
+    )
+    .expect("Redis PROD session must unlock via conn_unlock_prod flow");
+
+    assert_eq!(
+        audit
+            .record_status(&unlock_resp.audit_id)
+            .unwrap()
+            .as_deref(),
+        Some("committed")
+    );
+
+    // Write succeeds with issued capability!
+    let ok_write = exec_redis_with_stores(
+        "main",
+        &redis_reg,
+        &creds,
+        &caps,
+        RedisExecRequest {
+            session_id: prod_redis.session_id.clone(),
+            owner_id: "tab-redis-r5".into(),
+            command_line: "SET r5:key ok".into(),
+            write_capability: Some(unlock_resp.token),
+        },
+    )
+    .await
+    .expect("SET with valid PROD capability must succeed");
+    assert_eq!(ok_write.output, "OK");
 }

@@ -2,11 +2,21 @@ use crate::api::protocol_v1::ApiError;
 use crate::api::schema::{
     ColumnDraft, MigrationWarning, PlannedStatement, SchemaDraft, WarningSeverity,
 };
+use crate::drivers::ForeignKeyMeta;
 use crate::schema::planner::make_drop_statement;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn q(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn fk_norm_key(fk: &ForeignKeyMeta) -> String {
+    format!(
+        "{}->{}({})",
+        fk.from_column.to_ascii_lowercase(),
+        fk.to_table.to_ascii_lowercase(),
+        fk.to_column.to_ascii_lowercase()
+    )
 }
 
 fn format_sqlite_column_def(col: &ColumnDraft, single_pk_autoinc: bool) -> String {
@@ -54,6 +64,27 @@ pub fn plan_sqlite_ddl(
             defs.push(format!("PRIMARY KEY ({pk_list})"));
         }
 
+        for fk in &draft.desired_foreign_keys {
+            if fk.to_column == "(unknown)" {
+                executable = false;
+                warnings.push(MigrationWarning {
+                    severity: WarningSeverity::Warning,
+                    code: "SQLITE_FK_TARGET_UNKNOWN".into(),
+                    message: format!(
+                        "Foreign key on '{}' -> '{}' has unresolved target column and cannot be emitted automatically",
+                        fk.from_column, fk.to_table
+                    ),
+                });
+            } else {
+                defs.push(format!(
+                    "FOREIGN KEY ({}) REFERENCES {} ({})",
+                    q(&fk.from_column),
+                    q(&fk.to_table),
+                    q(&fk.to_column)
+                ));
+            }
+        }
+
         stmts.push(PlannedStatement {
             sql: format!("CREATE TABLE {tbl} (\n  {}\n);", defs.join(",\n  ")),
             destructive: false,
@@ -61,7 +92,7 @@ pub fn plan_sqlite_ddl(
             commented_out: false,
             lock_impact: "SQLite exclusive write lock during schema update".into(),
         });
-        return Ok((stmts, warnings, true));
+        return Ok((stmts, warnings, executable));
     }
 
     let existing_map: HashMap<String, &ColumnDraft> = draft
@@ -138,6 +169,44 @@ pub fn plan_sqlite_ddl(
                 draft.allow_destructive_drop,
                 "SQLite exclusive write lock (destructive drop)",
             ));
+        }
+    }
+
+    let existing_fks: BTreeMap<String, &ForeignKeyMeta> = draft
+        .existing_foreign_keys
+        .iter()
+        .map(|f| (fk_norm_key(f), f))
+        .collect();
+    let desired_fks: BTreeMap<String, &ForeignKeyMeta> = draft
+        .desired_foreign_keys
+        .iter()
+        .map(|f| (fk_norm_key(f), f))
+        .collect();
+
+    for (k, fk) in &desired_fks {
+        if !existing_fks.contains_key(k) {
+            executable = false;
+            warnings.push(MigrationWarning {
+                severity: WarningSeverity::Warning,
+                code: "SQLITE_FK_REBUILD_REQUIRED".into(),
+                message: format!(
+                    "SQLite does not support adding foreign key ({} -> {}({})) via ALTER TABLE; explicit table rebuild migration is required",
+                    fk.from_column, fk.to_table, fk.to_column
+                ),
+            });
+        }
+    }
+    for (k, fk) in &existing_fks {
+        if !desired_fks.contains_key(k) {
+            executable = false;
+            warnings.push(MigrationWarning {
+                severity: WarningSeverity::Warning,
+                code: "SQLITE_FK_REBUILD_REQUIRED".into(),
+                message: format!(
+                    "SQLite does not support dropping foreign key ({} -> {}({})) via ALTER TABLE; explicit table rebuild migration is required",
+                    fk.from_column, fk.to_table, fk.to_column
+                ),
+            });
         }
     }
 

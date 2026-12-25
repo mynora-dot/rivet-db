@@ -35,6 +35,8 @@ impl From<SavedQueryRecord> for SavedQueryDto {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveQueryRequest {
+    #[serde(default)]
+    pub id: Option<String>,
     pub conn_id: Option<String>,
     pub title: String,
     pub sql_text: String,
@@ -82,15 +84,31 @@ pub fn saved_query_save(
             "saved query title and sqlText must be non-empty",
         ));
     }
-    let rec = meta
-        .insert_saved_query(
+    let existing_id = request
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rec = if let Some(id) = existing_id {
+        meta.update_saved_query(
+            id,
             request.conn_id.as_deref(),
             title,
             sql_text,
             request.folder.as_deref(),
             request.pinned,
         )
-        .map_err(ApiError::from)?;
+        .map_err(ApiError::from)?
+    } else {
+        meta.insert_saved_query(
+            request.conn_id.as_deref(),
+            title,
+            sql_text,
+            request.folder.as_deref(),
+            request.pinned,
+        )
+        .map_err(ApiError::from)?
+    };
     Ok(SavedQueryDto::from(rec))
 }
 

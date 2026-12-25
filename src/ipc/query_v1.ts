@@ -402,6 +402,15 @@ export async function fetchSchemaSnapshot(
   return invoke<SchemaSnapshotDto>('schema_snapshot', { request });
 }
 
+export interface RowChangeDto {
+  primaryKey: Array<{ column: string; value: ValueEnvelopeV2 }>;
+  versionColumn?: string | null;
+  expectedVersion?: ValueEnvelopeV2 | null;
+  expectedValues: Array<{ column: string; value: ValueEnvelopeV2 }>;
+  edits: Array<{ column: string; value: ValueEnvelopeV2 }>;
+  delete: boolean;
+}
+
 export async function commitGridTx(request: Record<string, unknown>): Promise<Record<string, unknown>> {
   return invoke<Record<string, unknown>>('grid_commit_tx', { request });
 }
@@ -454,6 +463,7 @@ export interface SavedQueryDto {
 }
 
 export interface SaveQueryRequestDto {
+  id?: string | null;
   connId?: string | null;
   title: string;
   sqlText: string;

@@ -24,17 +24,18 @@ import {
   type SortDirection,
 } from './keyset';
 import { formatEnvelopeForGrid } from './masking';
+import { buildRowPkIdentity, type StagedRowSnapshot } from './staging';
 
 export interface DataGridProps {
   columns: string[];
   columnMeta?: SchemaColumnDto[];
+  pkCols?: string[];
   rows: ValueEnvelopeV2[][];
   totalRows: number;
   pageState: KeysetPageState;
   isLoading: boolean;
   editable?: boolean;
-  stagedEdits?: Record<string, ValueEnvelopeV2>;
-  stagedDeletes?: Set<number>;
+  stagedRowsByKey?: Record<string, StagedRowSnapshot>;
   selectedRowIndex?: number | null;
   inspectorOpen?: boolean;
   onToggleInspector?: () => void;
@@ -64,13 +65,13 @@ function compactTypeName(dataType: string): string {
 export const DataGrid: React.FC<DataGridProps> = ({
   columns,
   columnMeta,
+  pkCols = ['id'],
   rows,
   totalRows,
   pageState,
   isLoading,
   editable = false,
-  stagedEdits,
-  stagedDeletes,
+  stagedRowsByKey,
   selectedRowIndex = null,
   inspectorOpen = false,
   onToggleInspector,
@@ -108,8 +109,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
         out.push({ rowIndex: i, cells });
         continue;
       }
+      const pkId = buildRowPkIdentity(cells, columns, pkCols);
+      const snap = pkId ? stagedRowsByKey?.[pkId.rowKey] : undefined;
       const matched = cells.some((cell, cIdx) => {
-        const effective = stagedEdits?.[`${i}:${cIdx}`] ?? cell;
+        const colName = columns[cIdx] ?? '';
+        const effective = snap?.edits[colName] ?? cell;
         const formatted = formatEnvelopeForGrid(effective);
         return formatted.text.toLowerCase().includes(q);
       });
@@ -118,7 +122,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       }
     }
     return out;
-  }, [filterText, rows, stagedEdits]);
+  }, [columns, filterText, pkCols, rows, stagedRowsByKey]);
 
   const columnDefs = useMemo(() => buildGridColumns(columns), [columns]);
 
@@ -292,8 +296,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 const row = tableRows[vRow.index];
                 if (!row) return null;
                 const origRowIdx = row.original.rowIndex;
+                const rowPkId = buildRowPkIdentity(row.original.cells, columns, pkCols);
+                const stagedSnap = rowPkId ? stagedRowsByKey?.[rowPkId.rowKey] : undefined;
                 const isSelected = selectedRowIndex === origRowIdx;
-                const isDeleted = Boolean(stagedDeletes?.has(origRowIdx));
+                const isDeleted = Boolean(stagedSnap?.deleted);
                 return (
                   <div
                     key={row.id}
@@ -327,12 +333,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     {row.original.cells.map((rawVal, colIdx) => {
                       const colName = columns[colIdx] ?? '';
                       const meta = metaByName.get(colName);
-                      const stagedKey = `${origRowIdx}:${colIdx}`;
-                      const stagedVal = stagedEdits?.[stagedKey];
+                      const stagedVal = stagedSnap?.edits[colName];
                       const effectiveVal = stagedVal ?? rawVal;
                       const isDirty = Boolean(stagedVal);
                       const formatted = formatEnvelopeForGrid(effectiveVal);
-                      const cellEditable = editable && !isDeleted && !meta?.isPrimaryKey;
+                      const cellEditable = editable && !isDeleted && !meta?.isPrimaryKey && Boolean(rowPkId);
                       const isEditing =
                         editingCell?.rowIndex === origRowIdx && editingCell?.colIndex === colIdx;
 

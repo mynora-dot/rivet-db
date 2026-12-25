@@ -808,6 +808,24 @@ impl RedisWorkbenchRegistry {
             })
     }
 
+    pub fn validate_lease(
+        &self,
+        session_id: &str,
+        generation: u64,
+    ) -> Result<RedisSessionSummary, ApiError> {
+        let entry = self.get(session_id)?;
+        if entry.summary.generation != generation {
+            return Err(ApiError::new(
+                ErrorCode::StaleGeneration,
+                format!(
+                    "Redis session '{session_id}' generation mismatch: expected {}, got {generation}",
+                    entry.summary.generation
+                ),
+            ));
+        }
+        Ok(entry.summary.clone())
+    }
+
     pub fn insert(&self, entry: RedisSessionEntry) -> RedisSessionSummary {
         let summary = entry.summary.clone();
         self.sessions

@@ -46,11 +46,18 @@ import { DataGrid } from './grid/DataGrid';
 import {
   advanceKeysetCursor,
   buildKeysetPageRequest,
-  createInitialKeysetState,
   rewindKeysetCursor,
   type PageSize,
   type SortDirection,
 } from './grid/keyset';
+import {
+  buildRowChangesFromSnapshots,
+  buildRowPkIdentity,
+  countStagedChanges,
+  reconcileSnapshotsWithRows,
+  stageCellEditOnSnapshots,
+  toggleStageDeleteOnSnapshots,
+} from './grid/staging';
 import { RowInspector } from './grid/RowInspector';
 import { DatasetInfo, getSpikeDatasetInfo } from './ipc';
 import {
@@ -82,14 +89,6 @@ import {
   type ValueEnvelopeV2,
 } from './ipc/query_v1';
 
-interface RowChangeDto {
-  primaryKey: Array<{ column: string; value: ValueEnvelopeV2 }>;
-  versionColumn?: string | null;
-  expectedVersion?: ValueEnvelopeV2 | null;
-  expectedValues: Array<{ column: string; value: ValueEnvelopeV2 }>;
-  edits: Array<{ column: string; value: ValueEnvelopeV2 }>;
-  delete: boolean;
-}
 import { SchemaDesigner } from './schema/SchemaDesigner';
 import { SchemaDiffView } from './schema/SchemaDiffView';
 import { SqlConsole } from './sql/SqlConsole';
@@ -100,7 +99,12 @@ import {
   selectActiveTabGeneration,
   selectActiveTabTask,
 } from './store/selectors';
-import { useWorkspaceStore, type TabView } from './store/workspace';
+import {
+  createInitialGridTabState,
+  useWorkspaceStore,
+  type GridFilterOp,
+  type TabView,
+} from './store/workspace';
 import { SpikeStreamSession, StreamMetrics } from './stream';
 import { TransferWizard } from './transfer/TransferWizard';
 import type { ImportRowError } from './transfer/types';
@@ -267,14 +271,6 @@ function buildTypedEnvelope(
   return { kind: 'text', text: rawText };
 }
 
-function envelopesEqual(a: ValueEnvelopeV2 | undefined, b: ValueEnvelopeV2): boolean {
-  if (!a) return false;
-  if (a.kind === 'null' && b.kind === 'null') return true;
-  if (a.kind !== b.kind) return false;
-  if ('text' in a && 'text' in b) return a.text === b.text;
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
 function GridTabPane({
   tab,
   generation,
@@ -292,20 +288,28 @@ function GridTabPane({
   commitSignal: number;
   onDirtyCountChange?: (tabId: string, count: number) => void;
 }) {
-  const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
-  const [pageIndex, setPageIndex] = useState(0);
+  const gridState = tab.gridState ?? createInitialGridTabState();
+  const {
+    pageState,
+    pageIndex,
+    appliedWhereSql,
+    filterCol,
+    filterOp,
+    filterVal,
+    hasInitialized,
+    stagedRows,
+  } = gridState;
+
   const [selectedRowIndex, setSelectedRowIndex] = useState<number | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [stagedEdits, setStagedEdits] = useState<Record<string, ValueEnvelopeV2>>({});
-  const [stagedDeletes, setStagedDeletes] = useState<Set<number>>(() => new Set());
   const [showSqlPreview, setShowSqlPreview] = useState(false);
   const [committing, setCommitting] = useState(false);
-  const [filterCol, setFilterCol] = useState('');
-  const [filterOp, setFilterOp] = useState<'=' | '!=' | '>' | '<' | 'LIKE' | 'IS NULL' | 'IS NOT NULL'>('=');
-  const [filterVal, setFilterVal] = useState('');
-  const [appliedWhereSql, setAppliedWhereSql] = useState<string | null>(null);
-  const didAutoLoadRef = useRef(false);
+  const [pendingNavGuard, setPendingNavGuard] = useState<{
+    label: string;
+    run: () => void;
+  } | null>(null);
 
+  const updateTabGridState = useWorkspaceStore((s) => s.updateTabGridState);
   const beginTaskStart = useWorkspaceStore((s) => s.beginTaskStart);
   const endTaskStart = useWorkspaceStore((s) => s.endTaskStart);
   const registerTask = useWorkspaceStore((s) => s.registerTask);
@@ -354,11 +358,24 @@ function GridTabPane({
     });
   }, [isSingleIntegerPk, pkColIndex, tab.result.rows]);
 
-  const stagedChangeCount = Object.keys(stagedEdits).length + stagedDeletes.size;
+  const stagedCounts = useMemo(() => countStagedChanges(stagedRows), [stagedRows]);
+  const stagedChangeCount = stagedCounts.total;
+
+  const reconciledMap = useMemo(
+    () => reconcileSnapshotsWithRows(stagedRows, tab.result.columns, tab.result.rows, pkCols),
+    [pkCols, stagedRows, tab.result.columns, tab.result.rows],
+  );
+
+  const reconciledWarnings = useMemo(
+    () =>
+      Object.values(reconciledMap).filter(
+        (s) => s.state === 'version_or_value_changed' || s.state === 'missing_from_page',
+      ),
+    [reconciledMap],
+  );
 
   useEffect(() => {
     onDirtyCountChange?.(tab.id, stagedChangeCount);
-    return () => onDirtyCountChange?.(tab.id, 0);
   }, [onDirtyCountChange, stagedChangeCount, tab.id]);
 
   const ackChunkEvent = useCallback(
@@ -388,6 +405,9 @@ function GridTabPane({
       whereOverride?: string | null,
     ) => {
       if (!beginTaskStart(tab.id)) return;
+      updateTabGridState(tab.id, (prev) =>
+        prev.hasInitialized ? prev : { ...prev, hasInitialized: true },
+      );
       const table = tab.tableName ?? 'spike_records';
       const pkCol = pkCols[0] ?? 'id';
       const quotedPk = `"${pkCol.replace(/"/g, '""')}"`;
@@ -483,16 +503,25 @@ function GridTabPane({
       tab.connId,
       tab.id,
       tab.tableName,
+      updateTabGridState,
     ],
   );
 
-  // Auto-load page 1 when opening a fresh table tab
+  // Auto-load page 1 ONLY once per tab (persisted in store `hasInitialized` so tab switch/refresh never re-triggers page 1)
   useEffect(() => {
-    if (!didAutoLoadRef.current && tab.result.rows.length === 0 && !tab.result.lastError) {
-      didAutoLoadRef.current = true;
+    if (!hasInitialized && tab.result.rows.length === 0 && !tab.result.lastError) {
+      updateTabGridState(tab.id, (prev) => ({ ...prev, hasInitialized: true }));
       void loadPage(pageState.limit, null, 'asc', null, 0, true);
     }
-  }, [loadPage, pageState.limit, tab.result.lastError, tab.result.rows.length]);
+  }, [
+    hasInitialized,
+    loadPage,
+    pageState.limit,
+    tab.id,
+    tab.result.lastError,
+    tab.result.rows.length,
+    updateTabGridState,
+  ]);
 
   const lastRowId = useMemo(() => {
     const last = tab.result.rows[tab.result.rows.length - 1];
@@ -521,70 +550,111 @@ function GridTabPane({
   }, [effectiveUseIntegerKeyset, lastRowId, pageIndex, pageState, tab.result.rows.length]);
 
   const clearStaging = useCallback(() => {
-    setStagedEdits({});
-    setStagedDeletes(new Set());
+    updateTabGridState(tab.id, (prev) => ({ ...prev, stagedRows: {} }));
     setShowSqlPreview(false);
-  }, []);
+    setPendingNavGuard(null);
+  }, [tab.id, updateTabGridState]);
+
+  const guardStagedNavigation = useCallback(
+    (label: string, action: () => void) => {
+      if (stagedChangeCount > 0) {
+        setPendingNavGuard({ label, run: action });
+        toast.warn(`存在 ${stagedChangeCount} 处未提交暂存变更，请先提交或显式放弃后再执行「${label}」`);
+        return;
+      }
+      action();
+    },
+    [stagedChangeCount],
+  );
 
   const handlePageSize = (size: PageSize) => {
-    clearStaging();
-    setPageIndex(0);
-    setPageState((prev) => ({
-      ...prev,
-      limit: size,
-      cursor: null,
-      prevCursors: [],
-      nextCursor: null,
-    }));
-    void loadPage(size, pageState.sortColumn, pageState.sortDirection, null, 0, effectiveUseIntegerKeyset);
+    guardStagedNavigation(`切换页大小为 ${size}`, () => {
+      updateTabGridState(tab.id, (prev) => ({
+        ...prev,
+        pageIndex: 0,
+        pageState: {
+          ...prev.pageState,
+          limit: size,
+          cursor: null,
+          prevCursors: [],
+          nextCursor: null,
+        },
+      }));
+      void loadPage(size, pageState.sortColumn, pageState.sortDirection, null, 0, effectiveUseIntegerKeyset);
+    });
   };
 
   const handleSort = (column: string, direction: SortDirection) => {
-    clearStaging();
-    setPageIndex(0);
-    setPageState((prev) => ({
-      ...prev,
-      sortColumn: column,
-      sortDirection: direction,
-      cursor: null,
-      prevCursors: [],
-      nextCursor: null,
-    }));
-    void loadPage(pageState.limit, column, direction, null, 0, allLoadedPksAreInteger);
+    guardStagedNavigation(`按 ${column} ${direction.toUpperCase()} 排序`, () => {
+      updateTabGridState(tab.id, (prev) => ({
+        ...prev,
+        pageIndex: 0,
+        pageState: {
+          ...prev.pageState,
+          sortColumn: column,
+          sortDirection: direction,
+          cursor: null,
+          prevCursors: [],
+          nextCursor: null,
+        },
+      }));
+      void loadPage(pageState.limit, column, direction, null, 0, allLoadedPksAreInteger);
+    });
   };
 
   const handleNextPage = () => {
     if (!effectivePageState.nextCursor) return;
-    clearStaging();
-    const nextIdx = pageIndex + 1;
-    setPageIndex(nextIdx);
-    const next = advanceKeysetCursor(effectivePageState);
-    setPageState(next);
-    void loadPage(
-      next.limit,
-      next.sortColumn,
-      next.sortDirection,
-      effectiveUseIntegerKeyset ? next.cursor : null,
-      nextIdx,
-      effectiveUseIntegerKeyset,
-    );
+    guardStagedNavigation('翻至下一页', () => {
+      const nextIdx = pageIndex + 1;
+      const next = advanceKeysetCursor(effectivePageState);
+      updateTabGridState(tab.id, (prev) => ({
+        ...prev,
+        pageIndex: nextIdx,
+        pageState: next,
+      }));
+      void loadPage(
+        next.limit,
+        next.sortColumn,
+        next.sortDirection,
+        effectiveUseIntegerKeyset ? next.cursor : null,
+        nextIdx,
+        effectiveUseIntegerKeyset,
+      );
+    });
   };
 
   const handlePrevPage = () => {
     if (pageIndex === 0 && pageState.prevCursors.length === 0) return;
-    clearStaging();
-    const prevIdx = Math.max(0, pageIndex - 1);
-    setPageIndex(prevIdx);
-    const prev = rewindKeysetCursor(effectivePageState);
-    setPageState(prev);
-    void loadPage(
-      prev.limit,
-      prev.sortColumn,
-      prev.sortDirection,
-      effectiveUseIntegerKeyset ? prev.cursor : null,
-      prevIdx,
-      effectiveUseIntegerKeyset,
-    );
+    guardStagedNavigation('翻至上一页', () => {
+      const prevIdx = Math.max(0, pageIndex - 1);
+      const prevState = rewindKeysetCursor(effectivePageState);
+      updateTabGridState(tab.id, (prev) => ({
+        ...prev,
+        pageIndex: prevIdx,
+        pageState: prevState,
+      }));
+      void loadPage(
+        prevState.limit,
+        prevState.sortColumn,
+        prevState.sortDirection,
+        effectiveUseIntegerKeyset ? prevState.cursor : null,
+        prevIdx,
+        effectiveUseIntegerKeyset,
+      );
+    });
+  };
+
+  const handleRefresh = () => {
+    guardStagedNavigation('刷新当前页', () => {
+      void loadPage(
+        pageState.limit,
+        pageState.sortColumn,
+        pageState.sortDirection,
+        effectiveUseIntegerKeyset ? pageState.cursor : null,
+        pageIndex,
+        effectiveUseIntegerKeyset,
+      );
+    });
   };
 
   const handleStageCellEdit = useCallback(
@@ -592,115 +662,82 @@ function GridTabPane({
       const origRow = tab.result.rows[rowIndex];
       const origCell = origRow?.[colIndex];
       const colName = tab.result.columns[colIndex];
+      if (!colName) return;
       const meta = tableMeta?.columns.find((c) => c.name === colName);
       const nextVal = buildTypedEnvelope(nextRaw, isNull, origCell, meta?.dataType);
-      const key = `${rowIndex}:${colIndex}`;
-      setStagedEdits((prev) => {
-        const next = { ...prev };
-        if (envelopesEqual(origCell, nextVal)) {
-          delete next[key];
-        } else {
-          next[key] = nextVal;
+      const table = tab.tableName ?? 'spike_records';
+      updateTabGridState(tab.id, (prev) => {
+        const res = stageCellEditOnSnapshots(prev.stagedRows, {
+          connId: tab.connId,
+          generation,
+          tableName: table,
+          columns: tab.result.columns,
+          pkCols,
+          row: origRow,
+          colName,
+          nextVal,
+        });
+        if (res.error) {
+          toast.error(res.error);
+          return prev;
         }
-        return next;
+        return { ...prev, stagedRows: res.next };
       });
     },
-    [tab.result.columns, tab.result.rows, tableMeta?.columns],
+    [
+      generation,
+      pkCols,
+      tab.connId,
+      tab.id,
+      tab.result.columns,
+      tab.result.rows,
+      tab.tableName,
+      tableMeta?.columns,
+      updateTabGridState,
+    ],
   );
 
-  const handleToggleStageDelete = useCallback((rowIndex: number) => {
-    setStagedDeletes((prev) => {
-      const next = new Set(prev);
-      if (next.has(rowIndex)) {
-        next.delete(rowIndex);
-      } else {
-        next.add(rowIndex);
-      }
-      return next;
-    });
-  }, []);
-
-  // Build exact optimistic-lock RowChangeDto[] from staged edits & deletes
-  const buildStagedRowChanges = useCallback((): RowChangeDto[] => {
-    const editsByRow = new Map<number, Map<number, ValueEnvelopeV2>>();
-    for (const [k, val] of Object.entries(stagedEdits)) {
-      const [rStr, cStr] = k.split(':');
-      const rIdx = Number(rStr);
-      const cIdx = Number(cStr);
-      if (stagedDeletes.has(rIdx)) continue;
-      if (!editsByRow.has(rIdx)) editsByRow.set(rIdx, new Map());
-      editsByRow.get(rIdx)!.set(cIdx, val);
-    }
-
-    const versionColIdx = tab.result.columns.findIndex((c) => c.toLowerCase() === 'version');
-    const affectedRows = new Set<number>([...editsByRow.keys(), ...stagedDeletes]);
-    const changes: RowChangeDto[] = [];
-
-    for (const rIdx of Array.from(affectedRows).sort((a, b) => a - b)) {
-      const row = tab.result.rows[rIdx];
-      if (!row) continue;
-
-      const primaryKey = pkCols
-        .map((pkName) => {
-          const idx = tab.result.columns.findIndex((c) => c === pkName);
-          const cell = idx >= 0 ? row[idx] : undefined;
-          return cell ? { column: pkName, value: cell } : null;
-        })
-        .filter((x): x is { column: string; value: ValueEnvelopeV2 } => x !== null);
-
-      const verCell = versionColIdx >= 0 ? row[versionColIdx] : undefined;
-      const useVersionLock =
-        verCell && (verCell.kind === 'int64' || verCell.kind === 'uInt64');
-
-      if (stagedDeletes.has(rIdx)) {
-        const expectedValues = useVersionLock
-          ? []
-          : tab.result.columns
-              .map((cName, cIdx) => {
-                if (pkCols.includes(cName)) return null;
-                const val = row[cIdx];
-                return val ? { column: cName, value: val } : null;
-              })
-              .filter((x): x is { column: string; value: ValueEnvelopeV2 } => x !== null);
-        changes.push({
-          primaryKey,
-          versionColumn: useVersionLock ? tab.result.columns[versionColIdx] : null,
-          expectedVersion: useVersionLock ? verCell : null,
-          expectedValues,
-          edits: [],
-          delete: true,
+  const handleToggleStageDelete = useCallback(
+    (rowIndex: number) => {
+      const origRow = tab.result.rows[rowIndex];
+      const table = tab.tableName ?? 'spike_records';
+      updateTabGridState(tab.id, (prev) => {
+        const res = toggleStageDeleteOnSnapshots(prev.stagedRows, {
+          connId: tab.connId,
+          generation,
+          tableName: table,
+          columns: tab.result.columns,
+          pkCols,
+          row: origRow,
         });
-      } else {
-        const colEdits = editsByRow.get(rIdx);
-        if (!colEdits || colEdits.size === 0) continue;
-        const edits: Array<{ column: string; value: ValueEnvelopeV2 }> = [];
-        const expectedValues: Array<{ column: string; value: ValueEnvelopeV2 }> = [];
-        for (const [cIdx, newVal] of colEdits.entries()) {
-          const colName = tab.result.columns[cIdx];
-          const origVal = row[cIdx];
-          if (!colName) continue;
-          edits.push({ column: colName, value: newVal });
-          if (!useVersionLock && origVal) {
-            expectedValues.push({ column: colName, value: origVal });
-          }
+        if (res.error) {
+          toast.error(res.error);
+          return prev;
         }
-        changes.push({
-          primaryKey,
-          versionColumn: useVersionLock ? tab.result.columns[versionColIdx] : null,
-          expectedVersion: useVersionLock ? verCell : null,
-          expectedValues,
-          edits,
-          delete: false,
-        });
-      }
-    }
-    return changes;
-  }, [pkCols, stagedDeletes, stagedEdits, tab.result.columns, tab.result.rows]);
+        return { ...prev, stagedRows: res.next };
+      });
+    },
+    [
+      generation,
+      pkCols,
+      tab.connId,
+      tab.id,
+      tab.result.columns,
+      tab.result.rows,
+      tab.tableName,
+      updateTabGridState,
+    ],
+  );
+
+  // Build exact optimistic-lock RowChangeDto[] EXCLUSIVELY from frozen PK snapshots (never rowIndex!)
+  const stagedChangesResult = useMemo(() => {
+    const table = tab.tableName ?? 'spike_records';
+    return buildRowChangesFromSnapshots(stagedRows, tab.connId, generation, table);
+  }, [generation, stagedRows, tab.connId, tab.tableName]);
 
   const stagedSqlPreviewLines = useMemo(() => {
     const table = tab.tableName ?? 'spike_records';
-    const changes = buildStagedRowChanges();
-    return changes.map((ch) => {
+    return stagedChangesResult.changes.map((ch) => {
       const pkCond = ch.primaryKey
         .map((k) => `"${k.column}" = ${'text' in k.value ? `'${k.value.text}'` : 'NULL'}`)
         .join(' AND ');
@@ -708,18 +745,25 @@ function GridTabPane({
         return `DELETE FROM "${table}" WHERE ${pkCond};`;
       }
       const setClause = ch.edits
-        .map((e) => `"${e.column}" = ${e.value.kind === 'null' ? 'NULL' : `'${'text' in e.value ? e.value.text : ''}'`}`)
+        .map(
+          (e) =>
+            `"${e.column}" = ${e.value.kind === 'null' ? 'NULL' : `'${'text' in e.value ? e.value.text : ''}'`}`,
+        )
         .join(', ');
       return `UPDATE "${table}" SET ${setClause} WHERE ${pkCond};`;
     });
-  }, [buildStagedRowChanges, tab.tableName]);
+  }, [stagedChangesResult.changes, tab.tableName]);
 
-  const handleCommitStaged = useCallback(async () => {
-    if (committing) return;
-    const changes = buildStagedRowChanges();
+  const handleCommitStaged = useCallback(async (): Promise<boolean> => {
+    if (committing) return false;
+    if (stagedChangesResult.error) {
+      toast.error(stagedChangesResult.error);
+      return false;
+    }
+    const changes = stagedChangesResult.changes;
     if (changes.length === 0) {
       toast.info('当前表没有待提交的暂存变更（双击任意单元格可原地编辑）');
-      return;
+      return false;
     }
     setCommitting(true);
     const table = tab.tableName ?? 'spike_records';
@@ -738,25 +782,26 @@ function GridTabPane({
       const conflicts = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
       if (conflicts > 0) {
         toast.warn(`提交触发乐观锁冲突：committed=${committed}, conflicts=${conflicts}，已自动回滚`);
-      } else {
-        toast.success(`已原子提交 ${committed} 行变更（审计 ${String(res.auditId ?? '').slice(0, 8)}）`);
-        clearStaging();
-        void loadPage(
-          pageState.limit,
-          pageState.sortColumn,
-          pageState.sortDirection,
-          effectiveUseIntegerKeyset ? pageState.cursor : null,
-          pageIndex,
-          effectiveUseIntegerKeyset,
-        );
+        return false;
       }
+      toast.success(`已原子提交 ${committed} 行变更（审计 ${String(res.auditId ?? '').slice(0, 8)}）`);
+      clearStaging();
+      void loadPage(
+        pageState.limit,
+        pageState.sortColumn,
+        pageState.sortDirection,
+        effectiveUseIntegerKeyset ? pageState.cursor : null,
+        pageIndex,
+        effectiveUseIntegerKeyset,
+      );
+      return true;
     } catch (err) {
       toast.error(`提交失败: ${formatIpcError(err)}`);
+      return false;
     } finally {
       setCommitting(false);
     }
   }, [
-    buildStagedRowChanges,
     capability?.token,
     clearStaging,
     committing,
@@ -769,6 +814,8 @@ function GridTabPane({
     pageState.sortColumn,
     pageState.sortDirection,
     pkCols,
+    stagedChangesResult.changes,
+    stagedChangesResult.error,
     tab.connId,
     tab.id,
     tab.tableName,
@@ -810,29 +857,91 @@ function GridTabPane({
           : `'${filterVal.replace(/'/g, "''")}'`;
       pred = `${qCol} ${filterOp} ${literal}`;
     }
-    clearStaging();
-    setAppliedWhereSql(pred);
-    setPageIndex(0);
-    setPageState((prev) => ({ ...prev, cursor: null, prevCursors: [], nextCursor: null }));
-    void loadPage(pageState.limit, pageState.sortColumn, pageState.sortDirection, null, 0, true, pred);
+    guardStagedNavigation('应用 WHERE 筛选', () => {
+      updateTabGridState(tab.id, (prev) => ({
+        ...prev,
+        appliedWhereSql: pred,
+        pageIndex: 0,
+        pageState: { ...prev.pageState, cursor: null, prevCursors: [], nextCursor: null },
+      }));
+      void loadPage(pageState.limit, pageState.sortColumn, pageState.sortDirection, null, 0, true, pred);
+    });
   };
 
   const handleClearWhere = () => {
-    clearStaging();
-    setAppliedWhereSql(null);
-    setFilterVal('');
-    setPageIndex(0);
-    setPageState((prev) => ({ ...prev, cursor: null, prevCursors: [], nextCursor: null }));
-    void loadPage(pageState.limit, pageState.sortColumn, pageState.sortDirection, null, 0, true, null);
+    guardStagedNavigation('清除 WHERE 筛选', () => {
+      updateTabGridState(tab.id, (prev) => ({
+        ...prev,
+        appliedWhereSql: null,
+        filterVal: '',
+        pageIndex: 0,
+        pageState: { ...prev.pageState, cursor: null, prevCursors: [], nextCursor: null },
+      }));
+      void loadPage(pageState.limit, pageState.sortColumn, pageState.sortDirection, null, 0, true, null);
+    });
   };
 
   const inspectedRow =
     selectedRowIndex !== null ? tab.result.rows[selectedRowIndex] ?? null : null;
+  const inspectedRowPk = useMemo(
+    () => (inspectedRow ? buildRowPkIdentity(inspectedRow, tab.result.columns, pkCols) : null),
+    [inspectedRow, pkCols, tab.result.columns],
+  );
+  const inspectedStagedRow = inspectedRowPk ? stagedRows[inspectedRowPk.rowKey] : undefined;
 
   return (
     <div className="rv-grid-tab">
       {tab.result.lastError && (
         <div className="rv-error-banner mono">Error: {tab.result.lastError}</div>
+      )}
+
+      {reconciledWarnings.length > 0 && (
+        <div className="rv-error-banner mono">
+          暂存行状态提示：{reconciledWarnings[0]!.reason}（共 {reconciledWarnings.length} 处）
+        </div>
+      )}
+
+      {pendingNavGuard && (
+        <div className="rv-where-bar" role="alert" style={{ borderColor: 'var(--warn-border)' }}>
+          <span className="warn mono" style={{ fontSize: 12 }}>
+            存在 {stagedChangeCount} 处未提交暂存变更，已阻止「{pendingNavGuard.label}」以防止主键漂移：
+          </span>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={committing}
+            onClick={() => {
+              const action = pendingNavGuard.run;
+              void handleCommitStaged().then((ok) => {
+                if (ok) {
+                  setPendingNavGuard(null);
+                  action();
+                }
+              });
+            }}
+          >
+            先提交暂存变更
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={committing}
+            onClick={() => {
+              const action = pendingNavGuard.run;
+              clearStaging();
+              action();
+            }}
+          >
+            放弃暂存并继续
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => setPendingNavGuard(null)}
+          >
+            取消
+          </button>
+        </div>
       )}
 
       {filterableColumns.length > 0 && (
@@ -847,7 +956,7 @@ function GridTabPane({
             ariaLabel="过滤字段"
             value={filterCol || filterableColumns[0] || ''}
             options={filterableColumns.map((c) => ({ value: c, label: c }))}
-            onChange={(v) => setFilterCol(v)}
+            onChange={(v) => updateTabGridState(tab.id, (prev) => ({ ...prev, filterCol: v }))}
           />
           <CustomSelect
             className="mono"
@@ -863,7 +972,9 @@ function GridTabPane({
               { value: 'IS NULL', label: 'IS NULL' },
               { value: 'IS NOT NULL', label: 'IS NOT NULL' },
             ]}
-            onChange={(v) => setFilterOp(v as typeof filterOp)}
+            onChange={(v) =>
+              updateTabGridState(tab.id, (prev) => ({ ...prev, filterOp: v as GridFilterOp }))
+            }
           />
           {filterOp !== 'IS NULL' && filterOp !== 'IS NOT NULL' && (
             <input
@@ -871,7 +982,9 @@ function GridTabPane({
               style={{ width: 180, height: 27 }}
               placeholder={filterOp === 'LIKE' ? '%keyword%' : '过滤值...'}
               value={filterVal}
-              onChange={(e) => setFilterVal(e.target.value)}
+              onChange={(e) =>
+                updateTabGridState(tab.id, (prev) => ({ ...prev, filterVal: e.target.value }))
+              }
             />
           )}
           <button type="submit" className="btn" disabled={isLoading}>
@@ -894,13 +1007,13 @@ function GridTabPane({
         <DataGrid
           columns={tab.result.columns}
           columnMeta={tableMeta?.columns}
+          pkCols={pkCols}
           rows={tab.result.rows}
           totalRows={tab.result.totalRows}
           pageState={effectivePageState}
           isLoading={isLoading}
           editable={!readOnly}
-          stagedEdits={stagedEdits}
-          stagedDeletes={stagedDeletes}
+          stagedRowsByKey={stagedRows}
           selectedRowIndex={selectedRowIndex}
           inspectorOpen={inspectorOpen}
           onToggleInspector={() => setInspectorOpen((o) => !o)}
@@ -911,16 +1024,7 @@ function GridTabPane({
           onSortChange={handleSort}
           onPrevPage={handlePrevPage}
           onNextPage={handleNextPage}
-          onRefresh={() =>
-            void loadPage(
-              pageState.limit,
-              pageState.sortColumn,
-              pageState.sortDirection,
-              effectiveUseIntegerKeyset ? pageState.cursor : null,
-              pageIndex,
-              effectiveUseIntegerKeyset,
-            )
-          }
+          onRefresh={handleRefresh}
         />
 
         {inspectorOpen && inspectedRow && selectedRowIndex !== null && (
@@ -929,7 +1033,7 @@ function GridTabPane({
             columns={tab.result.columns}
             columnMeta={tableMeta?.columns}
             row={inspectedRow}
-            stagedEdits={stagedEdits}
+            stagedRow={inspectedStagedRow}
             onClose={() => setInspectorOpen(false)}
           />
         )}
@@ -941,9 +1045,9 @@ function GridTabPane({
           <span className="rv-staging-badge">
             <IconEdit size={13} />
             <span>
-              {Object.keys(stagedEdits).length > 0 && `${Object.keys(stagedEdits).length} 处修改`}
-              {Object.keys(stagedEdits).length > 0 && stagedDeletes.size > 0 && ' · '}
-              {stagedDeletes.size > 0 && `${stagedDeletes.size} 行待删除`}
+              {stagedCounts.editedCells > 0 && `${stagedCounts.editedCells} 处修改`}
+              {stagedCounts.editedCells > 0 && stagedCounts.deletedRows > 0 && ' · '}
+              {stagedCounts.deletedRows > 0 && `${stagedCounts.deletedRows} 行待删除`}
             </span>
           </span>
 
@@ -1164,6 +1268,13 @@ function App() {
   const [transferRunning, setTransferRunning] = useState(false);
   const [transferProgress, setTransferProgress] = useState<string | null>(null);
   const [transferErrors, setTransferErrors] = useState<ImportRowError[]>([]);
+  const [unlockTargetOverride, setUnlockTargetOverride] = useState<{
+    connId: string;
+    connName: string;
+    generation: number;
+    ownerId: string;
+  } | null>(null);
+  const tabbarRef = useRef<HTMLDivElement | null>(null);
   const transferSessionIdRef = useRef(0);
   const transferStageSeqRef = useRef(0);
   const exportTargetSeqRef = useRef(0);
@@ -1172,12 +1283,22 @@ function App() {
   const openTab = useWorkspaceStore((s) => s.openTab);
   const selectConnection = useWorkspaceStore((s) => s.selectConnection);
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
+  const setTabSavedQuery = useWorkspaceStore((s) => s.setTabSavedQuery);
   const closeTab = useWorkspaceStore((s) => s.closeTab);
   const openModal = useWorkspaceStore((s) => s.openModal);
   const toggleCommandPalette = useWorkspaceStore((s) => s.toggleCommandPalette);
   const closeTopModal = useWorkspaceStore((s) => s.closeTopModal);
   const revokeConnectionCapability = useWorkspaceStore((s) => s.revokeConnectionCapability);
   const setSecurityNotice = useWorkspaceStore((s) => s.setSecurityNotice);
+
+  // R5-09: Auto-scroll active tab into tabbar viewport whenever active tab changes or tabs are added
+  useEffect(() => {
+    const activeId = activeTab?.id;
+    const container = tabbarRef.current;
+    if (!activeId || !container) return;
+    const el = container.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(activeId)}"]`);
+    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activeTab?.id, tabs.length]);
 
   const handleDirtyCountChange = useCallback((tabId: string, count: number) => {
     setDirtyTabs((prev) => {
@@ -1800,6 +1921,7 @@ function App() {
                           title: sq.title,
                           connId: sq.connId ?? activeConn?.id ?? 'sqlite-default',
                           sqlText: sq.sqlText,
+                          savedQueryId: sq.id,
                         })
                       }
                     >
@@ -1879,13 +2001,14 @@ function App() {
 
         {/* Main Workspace */}
         <main className="rv-workspace">
-          <div className="rv-tabbar" role="tablist">
+          <div ref={tabbarRef} className="rv-tabbar" role="tablist">
             {tabs.map((tab) => {
               const isActive = activeTab?.id === tab.id;
               const isDirty = (dirtyTabs[tab.id] ?? 0) > 0;
               return (
                 <div
                   key={tab.id}
+                  data-tab-id={tab.id}
                   role="tab"
                   aria-selected={isActive}
                   className={`rv-tab ${isActive ? 'is-active' : ''}`}
@@ -1962,14 +2085,19 @@ function App() {
                 generation={activeGen}
                 readOnly={effectiveReadOnly}
                 executeSignal={executeSignal}
-                onSaveQuery={async (title, sqlText) => {
+                onSaveQuery={async (title, sqlText, saveAsNew) => {
                   try {
-                    await saveNamedQuery({
+                    const targetId = saveAsNew ? undefined : activeTab.savedQueryId;
+                    const saved = await saveNamedQuery({
+                      id: targetId,
                       connId: activeTab.connId,
                       title,
                       sqlText,
                     });
-                    toast.success(`已保存查询「${title}」`);
+                    setTabSavedQuery(activeTab.id, saved.id, saved.title);
+                    toast.success(
+                      targetId ? `已更新查询「${saved.title}」` : `已保存查询「${saved.title}」`,
+                    );
                     await refreshSavedQueries();
                   } catch (err) {
                     toast.error(`保存失败: ${formatIpcError(err)}`);
@@ -2023,7 +2151,34 @@ function App() {
                 }
               />
             ) : activeTab.kind === 'redis' ? (
-              <RedisWorkbench key={activeTab.id} ownerId={activeTab.id} />
+              <RedisWorkbench
+                key={activeTab.id}
+                ownerId={activeTab.id}
+                capabilityByConnId={capabilityByConnId}
+                onRequestUnlockSession={(session) => {
+                  setUnlockTargetOverride({
+                    connId: session.sessionId,
+                    connName: `Redis ${session.name}`,
+                    generation: session.generation,
+                    ownerId: activeTab.id,
+                  });
+                  openModal('unlockProd');
+                }}
+                onRelockSession={(session) => {
+                  void relockProdConnection({
+                    connId: session.sessionId,
+                    generation: session.generation,
+                  })
+                    .then(() => {
+                      revokeConnectionCapability(
+                        session.sessionId,
+                        `Redis ${session.name} 已立即复锁并撤销写许可`,
+                      );
+                      toast.info(`已复锁 Redis ${session.name}`);
+                    })
+                    .catch((err) => toast.error(`复锁失败: ${formatIpcError(err)}`));
+                }}
+              />
             ) : (
               <Spike1CompatPanel dataset={dataset} />
             )}
@@ -2043,13 +2198,16 @@ function App() {
         </span>
       </footer>
 
-      {showUnlockModal && activeConn && (
+      {showUnlockModal && (unlockTargetOverride || activeConn) && (
         <UnlockProdModal
-          connId={activeConn.id}
-          connName={activeConn.name}
-          generation={activeGen}
-          ownerId={activeTab?.id ?? 'main'}
-          onClose={closeTopModal}
+          connId={unlockTargetOverride?.connId ?? activeConn!.id}
+          connName={unlockTargetOverride?.connName ?? activeConn!.name}
+          generation={unlockTargetOverride?.generation ?? activeGen}
+          ownerId={unlockTargetOverride?.ownerId ?? activeTab?.id ?? 'main'}
+          onClose={() => {
+            setUnlockTargetOverride(null);
+            closeTopModal();
+          }}
         />
       )}
 

@@ -247,6 +247,17 @@ impl AuditSink for SqliteAuditStore {
             .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
 
         let conn = self.conn.lock().unwrap();
+        // Relational connections exist in `connections(id)`; non-relational sessions (e.g. Redis)
+        // store NULL in `connection_id` to satisfy the FK while preserving full session identity in
+        // `target_object` and `metadata_json`.
+        let fk_conn_id: Option<&str> = conn
+            .query_row(
+                "SELECT 1 FROM connections WHERE id = ?1",
+                params![record.conn_id.as_str()],
+                |_| Ok(()),
+            )
+            .ok()
+            .map(|_| record.conn_id.as_str());
         conn.execute(
             "INSERT INTO audit_records (
                 id, connection_id, generation, owner_id_hash, action, request_hash,
@@ -255,7 +266,7 @@ impl AuditSink for SqliteAuditStore {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 record.audit_id,
-                record.conn_id,
+                fk_conn_id,
                 record.generation as i64,
                 record.owner_id_hash,
                 audit_action_str(record.action),

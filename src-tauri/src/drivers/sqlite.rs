@@ -401,43 +401,91 @@ impl RivetDriver for SqliteDriver {
             let conn = open_readonly_worker_conn(&path)
                 .map_err(|e| DriverError::ConnectionFailed(e.to_string()))?;
             let mut stmt = conn
-                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+                .prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
                 .map_err(|e| DriverError::Internal(e.to_string()))?;
-            let table_names: Vec<String> = stmt
-                .query_map([], |r| r.get(0))
+            let table_defs: Vec<(String, Option<String>)> = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
                 .map_err(|e| DriverError::Internal(e.to_string()))?
                 .filter_map(Result::ok)
                 .collect();
 
-            let mut tables = Vec::with_capacity(table_names.len());
-            for name in table_names {
+            // First pass: collect columns & ordered primary-key column lists per table so
+            // implicit foreign keys (`REFERENCES ParentTable` with NULL `to` column) can be
+            // accurately paired by PK ordinal rather than fabricating `"id"`.
+            let mut pk_cols_by_table: HashMap<String, Vec<String>> = HashMap::new();
+            let mut cols_by_table: Vec<(String, Vec<ColumnMeta>)> =
+                Vec::with_capacity(table_defs.len());
+
+            for (name, create_sql) in &table_defs {
+                let is_without_rowid = create_sql
+                    .as_deref()
+                    .map(|s| s.to_ascii_uppercase().contains("WITHOUT ROWID"))
+                    .unwrap_or(false);
+
+                // R5-08: In SQLite, `INTEGER PRIMARY KEY DESC` (on a rowid table) is NOT a rowid
+                // alias — SQLite creates an `origin = 'pk'` autoindex and allows NULL values!
+                let idx_pragma = format!("PRAGMA index_list(\"{}\")", name.replace('"', "\"\""));
+                let has_pk_autoindex = conn
+                    .prepare(&idx_pragma)
+                    .ok()
+                    .and_then(|mut istmt| {
+                        istmt
+                            .query_map([], |r| r.get::<_, String>(3))
+                            .ok()
+                            .map(|rows| {
+                                rows.filter_map(Result::ok)
+                                    .any(|origin| origin.eq_ignore_ascii_case("pk"))
+                            })
+                    })
+                    .unwrap_or(false);
+
                 let pragma = format!("PRAGMA table_info(\"{}\")", name.replace('"', "\"\""));
                 let mut cstmt = conn
                     .prepare(&pragma)
                     .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let raw_cols: Vec<(String, String, i64, bool)> = cstmt
+                let raw_cols: Vec<(String, String, i64, i64)> = cstmt
                     .query_map([], |r| {
                         Ok((
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
                             r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(5)? > 0,
+                            r.get::<_, i64>(5)?,
                         ))
                     })
                     .map_err(|e| DriverError::Internal(e.to_string()))?
                     .filter_map(Result::ok)
                     .collect();
-                let pk_count = raw_cols.iter().filter(|(_, _, _, is_pk)| *is_pk).count();
+
+                let mut pk_ordered: Vec<(i64, String)> = raw_cols
+                    .iter()
+                    .filter(|(_, _, _, pk_ord)| *pk_ord > 0)
+                    .map(|(col_name, _, _, pk_ord)| (*pk_ord, col_name.clone()))
+                    .collect();
+                pk_ordered.sort_by_key(|(ord, _)| *ord);
+                let pk_count = pk_ordered.len();
+                pk_cols_by_table.insert(
+                    name.to_ascii_lowercase(),
+                    pk_ordered.into_iter().map(|(_, c)| c).collect(),
+                );
+
                 let cols: Vec<ColumnMeta> = raw_cols
                     .into_iter()
-                    .map(|(col_name, data_type, notnull, is_primary_key)| {
-                        // In SQLite, ONLY a single-column `INTEGER PRIMARY KEY` (exact rowid alias)
-                        // is implicitly non-null when `notnull == 0`; plain `TEXT PRIMARY KEY`
-                        // without `NOT NULL` can genuinely store NULLs!
-                        let is_integer_rowid_pk = pk_count == 1
+                    .map(|(col_name, data_type, notnull, pk_ord)| {
+                        let is_primary_key = pk_ord > 0;
+                        // In SQLite, when `notnull == 0`:
+                        // - `WITHOUT ROWID` tables enforce NOT NULL on all PK columns.
+                        // - Otherwise ONLY a true rowid alias (`INTEGER PRIMARY KEY` without DESC,
+                        //   which has NO `origin='pk'` index in `PRAGMA index_list`) is non-null.
+                        // - `INTEGER PRIMARY KEY DESC` and `TEXT PRIMARY KEY` allow NULL!
+                        let is_true_integer_rowid_pk = pk_count == 1
                             && is_primary_key
-                            && data_type.trim().eq_ignore_ascii_case("INTEGER");
-                        let nullable = (notnull == 0) && !is_integer_rowid_pk;
+                            && data_type.trim().eq_ignore_ascii_case("INTEGER")
+                            && !has_pk_autoindex;
+                        let is_implicitly_not_null =
+                            is_true_integer_rowid_pk || (is_without_rowid && is_primary_key);
+                        let nullable = (notnull == 0) && !is_implicitly_not_null;
                         ColumnMeta {
                             name: col_name,
                             data_type,
@@ -446,6 +494,12 @@ impl RivetDriver for SqliteDriver {
                         }
                     })
                     .collect();
+                cols_by_table.push((name.clone(), cols));
+            }
+
+            // Second pass: resolve foreign keys using parent PK ordinal when `to` column is omitted
+            let mut tables = Vec::with_capacity(cols_by_table.len());
+            for (name, cols) in cols_by_table {
                 let fk_pragma =
                     format!("PRAGMA foreign_key_list(\"{}\")", name.replace('"', "\"\""));
                 let foreign_keys: Vec<ForeignKeyMeta> = conn
@@ -454,12 +508,24 @@ impl RivetDriver for SqliteDriver {
                     .map(|mut fstmt| {
                         fstmt
                             .query_map([], |r| {
+                                let seq = r.get::<_, i64>(1)?;
+                                let to_table = r.get::<_, String>(2)?;
+                                let from_column = r.get::<_, String>(3)?;
+                                let raw_to_col = r.get::<_, Option<String>>(4)?;
+                                let to_column = match raw_to_col.filter(|s| !s.is_empty()) {
+                                    Some(explicit) => explicit,
+                                    None => pk_cols_by_table
+                                        .get(&to_table.to_ascii_lowercase())
+                                        .and_then(|pks| {
+                                            usize::try_from(seq).ok().and_then(|i| pks.get(i))
+                                        })
+                                        .cloned()
+                                        .unwrap_or_else(|| "(unknown)".to_string()),
+                                };
                                 Ok(ForeignKeyMeta {
-                                    to_table: r.get::<_, String>(2)?,
-                                    from_column: r.get::<_, String>(3)?,
-                                    to_column: r
-                                        .get::<_, Option<String>>(4)?
-                                        .unwrap_or_else(|| "id".to_string()),
+                                    to_table,
+                                    from_column,
+                                    to_column,
                                 })
                             })
                             .ok()
@@ -476,33 +542,10 @@ impl RivetDriver for SqliteDriver {
                 });
             }
 
-            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            let prime: u64 = 0x0000_0100_0000_01b3;
-            for t in &tables {
-                for &b in t.name.as_bytes() {
-                    hash ^= u64::from(b);
-                    hash = hash.wrapping_mul(prime);
-                }
-                for c in &t.columns {
-                    for &b in c.name.as_bytes().iter().chain(c.data_type.as_bytes()) {
-                        hash ^= u64::from(b);
-                        hash = hash.wrapping_mul(prime);
-                    }
-                }
-                for fk in &t.foreign_keys {
-                    for &b in fk
-                        .from_column
-                        .as_bytes()
-                        .iter()
-                        .chain(fk.to_table.as_bytes())
-                        .chain(fk.to_column.as_bytes())
-                    {
-                        hash ^= u64::from(b);
-                        hash = hash.wrapping_mul(prime);
-                    }
-                }
-            }
-            let schema_hash = format!("sqlite-{}t-{hash:016x}", tables.len());
+            // R5-04: Deterministic, versioned, field-delimited schema_hash covering table names,
+            // column names, types, nullability, primary-key flags, and foreign keys.
+            let schema_hash =
+                crate::api::schema::compute_stable_schema_hash(EngineKind::Sqlite, &tables);
             Ok(SchemaSnapshot {
                 conn_id: lease.conn_id,
                 generation: lease.generation.0,

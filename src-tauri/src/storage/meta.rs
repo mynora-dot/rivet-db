@@ -376,6 +376,58 @@ impl MetaStore {
         })
     }
 
+    pub fn update_saved_query(
+        &self,
+        id: &str,
+        connection_id: Option<&str>,
+        title: &str,
+        sql_text: &str,
+        folder: Option<&str>,
+        pinned: bool,
+    ) -> Result<SavedQueryRecord, StorageError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let updated = match connection_id {
+            Some(cid) => conn.execute(
+                "UPDATE saved_queries
+                 SET title = ?2, sql_text = ?3, folder = ?4, pinned = ?5, updated_at = ?6
+                 WHERE id = ?1 AND (connection_id = ?7 OR connection_id IS NULL)",
+                params![
+                    id,
+                    title,
+                    sql_text,
+                    folder,
+                    if pinned { 1i64 } else { 0i64 },
+                    now,
+                    cid,
+                ],
+            )?,
+            None => conn.execute(
+                "UPDATE saved_queries
+                 SET title = ?2, sql_text = ?3, folder = ?4, pinned = ?5, updated_at = ?6
+                 WHERE id = ?1",
+                params![
+                    id,
+                    title,
+                    sql_text,
+                    folder,
+                    if pinned { 1i64 } else { 0i64 },
+                    now,
+                ],
+            )?,
+        };
+        if updated != 1 {
+            return Err(StorageError::NotFound(format!("saved query '{id}'")));
+        }
+        let rec = conn.query_row(
+            "SELECT id, connection_id, title, sql_text, folder, pinned, created_at, updated_at
+             FROM saved_queries WHERE id = ?1",
+            params![id],
+            map_saved_query_row,
+        )?;
+        Ok(rec)
+    }
+
     pub fn list_saved_queries(
         &self,
         connection_id: Option<&str>,

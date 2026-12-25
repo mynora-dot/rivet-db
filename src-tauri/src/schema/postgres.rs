@@ -2,11 +2,21 @@ use crate::api::protocol_v1::ApiError;
 use crate::api::schema::{
     ColumnDraft, MigrationWarning, PlannedStatement, SchemaDraft, WarningSeverity,
 };
+use crate::drivers::ForeignKeyMeta;
 use crate::schema::planner::make_drop_statement;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn q(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn fk_norm_key(fk: &ForeignKeyMeta) -> String {
+    format!(
+        "{}->{}({})",
+        fk.from_column.to_ascii_lowercase(),
+        fk.to_table.to_ascii_lowercase(),
+        fk.to_column.to_ascii_lowercase()
+    )
 }
 
 fn table_ref(draft: &SchemaDraft) -> String {
@@ -57,6 +67,14 @@ pub fn plan_postgres_ddl(
             .collect();
         if !pks.is_empty() {
             defs.push(format!("PRIMARY KEY ({})", pks.join(", ")));
+        }
+        for fk in &draft.desired_foreign_keys {
+            defs.push(format!(
+                "FOREIGN KEY ({}) REFERENCES {} ({})",
+                q(&fk.from_column),
+                q(&fk.to_table),
+                q(&fk.to_column)
+            ));
         }
         stmts.push(PlannedStatement {
             sql: format!("CREATE TABLE {tbl} (\n  {}\n);", defs.join(",\n  ")),
@@ -235,6 +253,46 @@ pub fn plan_postgres_ddl(
                 draft.allow_destructive_drop,
                 "ACCESS EXCLUSIVE (destructive column drop)",
             ));
+        }
+    }
+
+    let existing_fks: BTreeMap<String, &ForeignKeyMeta> = draft
+        .existing_foreign_keys
+        .iter()
+        .map(|f| (fk_norm_key(f), f))
+        .collect();
+    let desired_fks: BTreeMap<String, &ForeignKeyMeta> = draft
+        .desired_foreign_keys
+        .iter()
+        .map(|f| (fk_norm_key(f), f))
+        .collect();
+    for (k, fk) in &desired_fks {
+        if !existing_fks.contains_key(k) {
+            stmts.push(PlannedStatement {
+                sql: format!(
+                    "ALTER TABLE {tbl} ADD FOREIGN KEY ({}) REFERENCES {} ({});",
+                    q(&fk.from_column),
+                    q(&fk.to_table),
+                    q(&fk.to_column)
+                ),
+                destructive: false,
+                requires_confirmation: false,
+                commented_out: false,
+                lock_impact: "SHARE ROW EXCLUSIVE on child & referenced table".into(),
+            });
+        }
+    }
+    for (k, fk) in &existing_fks {
+        if !desired_fks.contains_key(k) {
+            executable = false;
+            warnings.push(MigrationWarning {
+                severity: WarningSeverity::Warning,
+                code: "PG_FK_DROP_REQUIRES_CONSTRAINT_NAME".into(),
+                message: format!(
+                    "Dropping foreign key ({} -> {}({})) requires explicit constraint name",
+                    fk.from_column, fk.to_table, fk.to_column
+                ),
+            });
         }
     }
 

@@ -23,8 +23,13 @@ import {
   type RedisSessionSummaryDto,
 } from '../ipc/query_v1';
 
+import type { CapabilityView } from '../store/security';
+
 export interface RedisWorkbenchProps {
   ownerId: string;
+  capabilityByConnId?: Record<string, CapabilityView>;
+  onRequestUnlockSession?: (session: RedisSessionSummaryDto) => void;
+  onRelockSession?: (session: RedisSessionSummaryDto) => void;
 }
 
 interface CliLogEntry {
@@ -35,7 +40,12 @@ interface CliLogEntry {
   latencyMs?: number;
 }
 
-export const RedisWorkbench: React.FC<RedisWorkbenchProps> = ({ ownerId }) => {
+export const RedisWorkbench: React.FC<RedisWorkbenchProps> = ({
+  ownerId,
+  capabilityByConnId,
+  onRequestUnlockSession,
+  onRelockSession,
+}) => {
   const [sessions, setSessions] = useState<RedisSessionSummaryDto[]>([]);
   const [activeSessionId, setActiveSessionId] = useState('redis-sandbox');
   const [pattern, setPattern] = useState('*');
@@ -62,6 +72,13 @@ export const RedisWorkbench: React.FC<RedisWorkbenchProps> = ({ ownerId }) => {
     () => sessions.find((s) => s.sessionId === activeSessionId) ?? sessions[0] ?? null,
     [activeSessionId, sessions],
   );
+
+  const activeSessionCap = useMemo(() => {
+    if (!activeSession || !capabilityByConnId) return null;
+    const cap = capabilityByConnId[activeSession.sessionId];
+    if (!cap || cap.revoked || cap.generation !== activeSession.generation) return null;
+    return cap;
+  }, [activeSession, capabilityByConnId]);
 
   const runScan = useCallback(
     async (sessionId: string, cursor: string, append: boolean, pat: string) => {
@@ -143,6 +160,7 @@ export const RedisWorkbench: React.FC<RedisWorkbenchProps> = ({ ownerId }) => {
         sessionId: activeSession.sessionId,
         ownerId,
         commandLine: trimmed,
+        writeCapability: activeSessionCap?.token ?? null,
       });
       setCliLogs((prev) => [
         {
@@ -248,14 +266,45 @@ export const RedisWorkbench: React.FC<RedisWorkbenchProps> = ({ ownerId }) => {
           )}
           {activeSession && (
             <span
-              className={`rv-lock-chip mono ${activeSession.readOnly ? 'is-ro' : 'is-unlocked'}`}
+              className={`rv-lock-chip mono ${
+                activeSession.readOnly && !activeSessionCap ? 'is-ro' : 'is-unlocked'
+              }`}
             >
-              {activeSession.readOnly ? <IconLock size={11} /> : <IconUnlock size={11} />}
+              {activeSession.readOnly && !activeSessionCap ? (
+                <IconLock size={11} />
+              ) : (
+                <IconUnlock size={11} />
+              )}
               <span>
-                {activeSession.environment} · {activeSession.readOnly ? 'RO' : 'RW'} · DB
-                {activeSession.db}
+                {activeSession.environment} ·{' '}
+                {activeSession.readOnly && !activeSessionCap
+                  ? 'RO'
+                  : activeSessionCap
+                    ? 'TempWrite'
+                    : 'RW'}{' '}
+                · DB{activeSession.db}
               </span>
             </span>
+          )}
+          {activeSession && activeSession.readOnly && !activeSessionCap && onRequestUnlockSession && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => onRequestUnlockSession(activeSession)}
+            >
+              <IconUnlock size={12} />
+              <span>临时解锁写权限</span>
+            </button>
+          )}
+          {activeSession && activeSessionCap && onRelockSession && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => onRelockSession(activeSession)}
+            >
+              <IconLock size={12} />
+              <span>立即复锁</span>
+            </button>
           )}
         </div>
 

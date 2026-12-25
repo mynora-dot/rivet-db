@@ -3,13 +3,14 @@ import { IconCopy, IconKey, IconX } from '../components/Icons';
 import { toast } from '../components/Toast';
 import type { SchemaColumnDto, ValueEnvelopeV2 } from '../ipc/query_v1';
 import { formatEnvelopeForGrid } from './masking';
+import type { StagedRowSnapshot } from './staging';
 
 export interface RowInspectorProps {
   rowIndex: number;
   columns: string[];
   columnMeta?: SchemaColumnDto[];
   row: ValueEnvelopeV2[];
-  stagedEdits?: Record<string, ValueEnvelopeV2>;
+  stagedRow?: StagedRowSnapshot;
   onClose: () => void;
 }
 
@@ -33,7 +34,7 @@ export const RowInspector: React.FC<RowInspectorProps> = ({
   columns,
   columnMeta,
   row,
-  stagedEdits,
+  stagedRow,
   onClose,
 }) => {
   const metaByName = React.useMemo(() => {
@@ -61,9 +62,9 @@ export const RowInspector: React.FC<RowInspectorProps> = ({
       </div>
       <div className="rv-inspector-body">
         {columns.map((colName, colIdx) => {
-          const stagedKey = `${rowIndex}:${colIdx}`;
-          const effectiveVal = stagedEdits?.[stagedKey] ?? row[colIdx];
-          const isDirty = Boolean(stagedEdits?.[stagedKey]);
+          const stagedVal = stagedRow?.edits[colName];
+          const effectiveVal = stagedVal ?? row[colIdx];
+          const isDirty = Boolean(stagedVal);
           const meta = metaByName.get(colName);
           if (!effectiveVal) return null;
 

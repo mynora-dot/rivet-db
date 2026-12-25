@@ -34,7 +34,7 @@ export interface SqlConsoleProps {
   generation: number;
   readOnly: boolean;
   executeSignal?: number;
-  onSaveQuery?: (title: string, sqlText: string) => Promise<void>;
+  onSaveQuery?: (title: string, sqlText: string, saveAsNew?: boolean) => Promise<void>;
   onOpenAiAssistant?: () => void;
 }
 
@@ -397,7 +397,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             e.preventDefault();
             if (!saveTitle.trim() || !tab.sqlText.trim() || savingQuery) return;
             setSavingQuery(true);
-            void onSaveQuery(saveTitle.trim(), tab.sqlText)
+            void onSaveQuery(saveTitle.trim(), tab.sqlText, false)
               .then(() => {
                 setShowSaveBar(false);
                 setSaveTitle('');
@@ -405,7 +405,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               .finally(() => setSavingQuery(false));
           }}
         >
-          <span className="rv-muted">保存名称</span>
+          <span className="rv-muted">{tab.savedQueryId ? '更新名称' : '保存名称'}</span>
           <input
             className="rv-input"
             style={{ width: 220, height: 26 }}
@@ -420,8 +420,28 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             style={{ height: 26 }}
             disabled={savingQuery || !saveTitle.trim() || !tab.sqlText.trim()}
           >
-            {savingQuery ? '保存中...' : '确认保存'}
+            {savingQuery ? '保存中...' : tab.savedQueryId ? '覆盖更新' : '确认保存'}
           </button>
+          {tab.savedQueryId && (
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 26 }}
+              disabled={savingQuery || !saveTitle.trim() || !tab.sqlText.trim()}
+              onClick={() => {
+                if (!saveTitle.trim() || !tab.sqlText.trim() || savingQuery) return;
+                setSavingQuery(true);
+                void onSaveQuery(saveTitle.trim(), tab.sqlText, true)
+                  .then(() => {
+                    setShowSaveBar(false);
+                    setSaveTitle('');
+                  })
+                  .finally(() => setSavingQuery(false));
+              }}
+            >
+              另存为新查询
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-ghost"
@@ -438,6 +458,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           {lineNumbers.map((n) => (
             <div key={n}>{n}</div>
           ))}
+          <div aria-hidden="true">&nbsp;</div>
         </div>
         <div className="rv-sql-editor-layer">
           <pre
