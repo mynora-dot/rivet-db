@@ -32,11 +32,25 @@ impl MetaPaths {
     }
 }
 
+/// Purpose tag separating staged CSV import sources from export destinations so
+/// an import handle can NEVER be overwritten by `export_start` and vice versa (R4-03 / P1-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopedFilePurpose {
+    ImportSource,
+    ExportDestination,
+}
+
+#[derive(Debug, Clone)]
+struct ScopedHandleEntry {
+    path: ScopedExportPath,
+    purpose: ScopedFilePurpose,
+}
+
 /// Backend-owned registry mapping opaque dialog-issued file handles to validated
-/// `ScopedExportPath` values so frontend callers never pass arbitrary raw OS paths.
+/// `ScopedExportPath` values + strict purpose tags so frontend callers never pass arbitrary raw OS paths.
 #[derive(Default)]
 pub struct ScopedFileRegistry {
-    handles: Mutex<HashMap<String, ScopedExportPath>>,
+    handles: Mutex<HashMap<String, ScopedHandleEntry>>,
 }
 
 impl ScopedFileRegistry {
@@ -49,12 +63,31 @@ impl ScopedFileRegistry {
         allowed_root: &Path,
         candidate: &Path,
     ) -> Result<String, ApiError> {
+        self.register_for_purpose_under(
+            allowed_root,
+            candidate,
+            ScopedFilePurpose::ExportDestination,
+        )
+    }
+
+    pub fn register_for_purpose_under(
+        &self,
+        allowed_root: &Path,
+        candidate: &Path,
+        purpose: ScopedFilePurpose,
+    ) -> Result<String, ApiError> {
         let scoped = ScopedExportPath::resolve_under(allowed_root, candidate)?;
         let handle = format!("scoped-file-{}", Uuid::new_v4());
         self.handles
             .lock()
             .expect("scoped file registry mutex poisoned")
-            .insert(handle.clone(), scoped);
+            .insert(
+                handle.clone(),
+                ScopedHandleEntry {
+                    path: scoped,
+                    purpose,
+                },
+            );
         Ok(handle)
     }
 
@@ -63,13 +96,68 @@ impl ScopedFileRegistry {
             .lock()
             .expect("scoped file registry mutex poisoned")
             .get(handle)
-            .cloned()
+            .map(|e| e.path.clone())
             .ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::ExportPathDenied,
                     "unrecognized or revoked scoped file handle",
                 )
             })
+    }
+
+    pub fn resolve_handle_for(
+        &self,
+        handle: &str,
+        expected: ScopedFilePurpose,
+    ) -> Result<ScopedExportPath, ApiError> {
+        let guard = self
+            .handles
+            .lock()
+            .expect("scoped file registry mutex poisoned");
+        let entry = guard.get(handle).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::ExportPathDenied,
+                "unrecognized, consumed, or revoked scoped file handle",
+            )
+        })?;
+        if entry.purpose != expected {
+            return Err(ApiError::new(
+                ErrorCode::ExportPathDenied,
+                format!(
+                    "scoped file handle purpose mismatch: expected {:?}, got {:?}",
+                    expected, entry.purpose
+                ),
+            ));
+        }
+        Ok(entry.path.clone())
+    }
+
+    /// Validates handle purpose and atomically consumes it (single-use export destination guarantee).
+    pub fn take_handle_for(
+        &self,
+        handle: &str,
+        expected: ScopedFilePurpose,
+    ) -> Result<ScopedExportPath, ApiError> {
+        let mut guard = self
+            .handles
+            .lock()
+            .expect("scoped file registry mutex poisoned");
+        let entry = guard.get(handle).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::ExportPathDenied,
+                "unrecognized, already-consumed, or revoked scoped file handle",
+            )
+        })?;
+        if entry.purpose != expected {
+            return Err(ApiError::new(
+                ErrorCode::ExportPathDenied,
+                format!(
+                    "scoped file handle purpose mismatch: expected {:?}, got {:?}",
+                    expected, entry.purpose
+                ),
+            ));
+        }
+        Ok(guard.remove(handle).expect("checked entry exists").path)
     }
 
     pub fn revoke(&self, handle: &str) {

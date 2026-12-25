@@ -160,7 +160,7 @@ fn r2_04_r2_05_ddl_plan_binding_dry_run_rejection_drift_and_failed_audit_status(
     let _ = rusqlite::Connection::open(&data_db).unwrap();
 
     let export_dir = dir.path().join("exports");
-    std::fs::create_dir_all(&export_dir).unwrap();
+    std::fs::create_dir_all(export_dir.join("staged-imports")).unwrap();
     let scoped = ScopedFileRegistry::new();
     let handle = scoped
         .register_under(&export_dir, Path::new("report.csv"))
@@ -386,7 +386,7 @@ fn r2_10_empty_table_streaming_export_preserves_csv_header_and_r2_11_sqlite_upse
     let dir = tempdir().unwrap();
     let data_db = dir.path().join("transfer_r2.db");
     let export_dir = dir.path().join("exports");
-    std::fs::create_dir_all(&export_dir).unwrap();
+    std::fs::create_dir_all(export_dir.join("staged-imports")).unwrap();
 
     {
         let conn = rusqlite::Connection::open(&data_db).unwrap();
@@ -705,7 +705,7 @@ async fn r3_p1_sqlite_int_pk_non_nullable_env_staging_unlock_audit_and_async_exp
     let data_db = dir.path().join("r3_p1.db");
     let meta_db = dir.path().join("r3_p1_meta.db");
     let export_dir = dir.path().join("exports");
-    std::fs::create_dir_all(&export_dir).unwrap();
+    std::fs::create_dir_all(export_dir.join("staged-imports")).unwrap();
 
     {
         let conn = rusqlite::Connection::open(&data_db).unwrap();
@@ -919,4 +919,258 @@ async fn r3_p1_sqlite_int_pk_non_nullable_env_staging_unlock_audit_and_async_exp
         !export_dir.join("big_60k.csv").exists(),
         "cancelled export MUST NOT commit destination file"
     );
+}
+
+#[tokio::test]
+async fn r4_p1_scoped_handle_purpose_single_use_import_audit_and_sqlite_text_pk_nullable() {
+    use rivet_db_lib::commands::transfer::execute_csv_import_with_audit;
+    use rivet_db_lib::drivers::RivetDriver;
+    use rivet_db_lib::storage::paths::ScopedFilePurpose;
+
+    let dir = tempdir().unwrap();
+    let data_db = dir.path().join("r4_wiring.db");
+    let meta_db = dir.path().join("r4_meta.db");
+    let export_dir = dir.path().join("exports");
+    std::fs::create_dir_all(export_dir.join("staged-imports")).unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(&data_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pk_int (id INTEGER PRIMARY KEY, label TEXT);
+             CREATE TABLE pk_text_nullable (k TEXT PRIMARY KEY, val TEXT);
+             CREATE TABLE pk_text_nn (k TEXT PRIMARY KEY NOT NULL, val TEXT);",
+        )
+        .unwrap();
+    }
+
+    // 1. P2-1: SQLite `INTEGER PRIMARY KEY` is non-null, while plain `TEXT PRIMARY KEY` (no NOT NULL) IS nullable!
+    let drv = SqliteDriver::new();
+    drv.register_local_path("sq-r4", data_db.clone());
+    let snap = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "sq-r4".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+    let int_col = snap
+        .tables
+        .iter()
+        .find(|t| t.name == "pk_int")
+        .unwrap()
+        .columns
+        .iter()
+        .find(|c| c.name == "id")
+        .unwrap();
+    assert!(int_col.is_primary_key && !int_col.nullable);
+
+    let text_null_col = snap
+        .tables
+        .iter()
+        .find(|t| t.name == "pk_text_nullable")
+        .unwrap()
+        .columns
+        .iter()
+        .find(|c| c.name == "k")
+        .unwrap();
+    assert!(
+        text_null_col.is_primary_key && text_null_col.nullable,
+        "SQLite plain TEXT PRIMARY KEY without NOT NULL allows NULLs"
+    );
+
+    let text_nn_col = snap
+        .tables
+        .iter()
+        .find(|t| t.name == "pk_text_nn")
+        .unwrap()
+        .columns
+        .iter()
+        .find(|c| c.name == "k")
+        .unwrap();
+    assert!(text_nn_col.is_primary_key && !text_nn_col.nullable);
+
+    // 2. R4-03 / P1-2: Backend ScopedFileRegistry strictly isolates ImportSource vs ExportDestination
+    // AND consumes ExportDestination handles atomically on single use!
+    let scoped = ScopedFileRegistry::new();
+    let imp_handle = scoped
+        .register_for_purpose_under(
+            &export_dir,
+            Path::new("staged-imports/a.csv"),
+            ScopedFilePurpose::ImportSource,
+        )
+        .unwrap();
+    let exp_handle = scoped
+        .register_for_purpose_under(
+            &export_dir,
+            Path::new("t_1.csv"),
+            ScopedFilePurpose::ExportDestination,
+        )
+        .unwrap();
+
+    // Import handle CANNOT be used as ExportDestination (blocks overwriting staged CSV!)
+    assert_eq!(
+        scoped
+            .take_handle_for(&imp_handle, ScopedFilePurpose::ExportDestination)
+            .unwrap_err()
+            .code,
+        ErrorCode::ExportPathDenied
+    );
+    // Export handle CANNOT be used as ImportSource
+    assert_eq!(
+        scoped
+            .resolve_handle_for(&exp_handle, ScopedFilePurpose::ImportSource)
+            .unwrap_err()
+            .code,
+        ErrorCode::ExportPathDenied
+    );
+    // Export handle succeeds ONCE, then second use is REJECTED (prevents cross-table overwrite!)
+    assert!(scoped
+        .take_handle_for(&exp_handle, ScopedFilePurpose::ExportDestination)
+        .is_ok());
+    assert_eq!(
+        scoped
+            .take_handle_for(&exp_handle, ScopedFilePurpose::ExportDestination)
+            .unwrap_err()
+            .code,
+        ErrorCode::ExportPathDenied
+    );
+
+    // 3. P1-1: CSV import writes AEAD-sealed `action = 'import'` audit record (`committed` on success, `failed` on cancel)
+    let meta = MetaStore::open(&meta_db).unwrap();
+    let saved = meta
+        .insert_connection(NewConnectionRecord {
+            name: "R4 Import Audit".into(),
+            engine: EngineKind::Sqlite,
+            environment: Environment::Dev,
+            group_name: None,
+            host: None,
+            port: None,
+            database_name: data_db.to_string_lossy().into_owned(),
+            username: None,
+            credential_ref: None,
+            tls_config_json: "{}".into(),
+            ssh_config_json: "{}".into(),
+            readonly_default: false,
+        })
+        .unwrap();
+    let cap_store = InMemoryCapabilityStore::new();
+    let audit_store = SqliteAuditStore::open(&meta_db, 30).unwrap();
+    let backend = SqliteImportBackend::new(&data_db);
+
+    let csv_ok = b"id,label\n1,alpha\n2,beta\n";
+    let imp_ok = execute_csv_import_with_audit(
+        "main",
+        false,
+        EngineKind::Sqlite,
+        &["id".into(), "label".into()],
+        &cap_store,
+        &audit_store,
+        &backend,
+        &csv_ok[..],
+        &ImportRequest {
+            conn_id: saved.id.clone(),
+            generation: 1,
+            owner_id: "tab-r4".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "pk_int".into(),
+            },
+            format: ImportFormat::Csv,
+            source_handle: imp_handle.clone(),
+            conflict: ConflictMode::Upsert,
+            primary_key_columns: vec!["id".into()],
+            options: CsvImportOptions::default(),
+            write_capability: String::new(),
+        },
+        &AtomicBool::new(false),
+    )
+    .expect("DEV audited CSV import should succeed");
+    assert_eq!(imp_ok.imported, 2);
+
+    // Cancelled import MUST finalize audit as `failed` (0 pending)
+    let csv_cancel = b"id,label\n3,gamma\n";
+    let imp_cancel = execute_csv_import_with_audit(
+        "main",
+        false,
+        EngineKind::Sqlite,
+        &["id".into(), "label".into()],
+        &cap_store,
+        &audit_store,
+        &backend,
+        &csv_cancel[..],
+        &ImportRequest {
+            conn_id: saved.id.clone(),
+            generation: 1,
+            owner_id: "tab-r4".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "pk_int".into(),
+            },
+            format: ImportFormat::Csv,
+            source_handle: imp_handle.clone(),
+            conflict: ConflictMode::Upsert,
+            primary_key_columns: vec!["id".into()],
+            options: CsvImportOptions::default(),
+            write_capability: String::new(),
+        },
+        &AtomicBool::new(true),
+    )
+    .expect("cancelled import returns structured cancelled result");
+    assert!(imp_cancel.cancelled);
+
+    // Unauthorized PROD import MUST still return FORBIDDEN
+    let prod_err = execute_csv_import_with_audit(
+        "main",
+        true,
+        EngineKind::Sqlite,
+        &["id".into(), "label".into()],
+        &cap_store,
+        &audit_store,
+        &backend,
+        &csv_cancel[..],
+        &ImportRequest {
+            conn_id: saved.id,
+            generation: 1,
+            owner_id: "tab-r4".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "pk_int".into(),
+            },
+            format: ImportFormat::Csv,
+            source_handle: imp_handle,
+            conflict: ConflictMode::Upsert,
+            primary_key_columns: vec!["id".into()],
+            options: CsvImportOptions::default(),
+            write_capability: String::new(),
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert_eq!(prod_err.code, ErrorCode::Forbidden);
+
+    let meta_conn = rusqlite::Connection::open(&meta_db).unwrap();
+    let committed_imports: i64 = meta_conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_records WHERE action = 'import' AND status = 'committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let failed_imports: i64 = meta_conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_records WHERE action = 'import' AND status = 'failed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let pending_imports: i64 = meta_conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_records WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(committed_imports, 1);
+    assert_eq!(failed_imports, 1);
+    assert_eq!(pending_imports, 0);
 }

@@ -249,6 +249,28 @@ function GridTabPane({
     [tab.id],
   );
 
+  // Derive keyset nextCursor from last row's PK cell when page is full
+  const pkColIndex = React.useMemo(() => {
+    const pkCol = pkCols[0] ?? 'id';
+    const idx = tab.result.columns.findIndex((c) => c === pkCol);
+    return idx >= 0 ? idx : 0;
+  }, [pkCols, tab.result.columns]);
+
+  // P1-3: In SQLite dynamic typing, an INT-declared PK column can still hold TEXT values.
+  // Verify actual loaded PK cell runtime kinds before using integer keyset cursor!
+  const allLoadedPksAreInteger = React.useMemo(() => {
+    if (!isSingleIntegerPk) return false;
+    if (tab.result.rows.length === 0) return true;
+    return tab.result.rows.every((row) => {
+      const cell = row[pkColIndex];
+      return (
+        cell != null &&
+        (cell.kind === 'int64' || cell.kind === 'uInt64') &&
+        /^-?\d+$/.test(cell.text)
+      );
+    });
+  }, [isSingleIntegerPk, pkColIndex, tab.result.rows]);
+
   const loadPage = useCallback(
     async (
       limit: PageSize,
@@ -256,16 +278,21 @@ function GridTabPane({
       sortDir: SortDirection,
       afterCursor: string | null = null,
       offsetIndex = 0,
+      allowIntegerKeyset = true,
     ) => {
       if (!beginTaskStart(tab.id)) return;
       const table = tab.tableName ?? 'spike_records';
       const pkCol = pkCols[0] ?? 'id';
       const quotedPk = `"${pkCol.replace(/"/g, '""')}"`;
-      const useIntegerKeyset = isSingleIntegerPk && (!sortCol || sortCol === pkCol);
+      const useIntegerKeyset =
+        allowIntegerKeyset &&
+        isSingleIntegerPk &&
+        (!sortCol || sortCol === pkCol) &&
+        (offsetIndex === 0 || (afterCursor !== null && /^-?\d+$/.test(afterCursor)));
 
-      // Use exact integer keyset cursor ONLY for single integer PK sort;
-      // use deterministic full-PK tie-breaker OFFSET for text PKs, composite PKs, and non-PK sorts
-      // so page 2 NEVER duplicates page 1 or drops rows!
+      // Use exact integer keyset cursor ONLY for verified integer single-PK sort;
+      // use deterministic full-PK tie-breaker OFFSET for text PKs, INT-declared PKs storing text,
+      // composite PKs, and non-PK sorts so page 2 NEVER duplicates page 1 or drops rows!
       let sql: string;
       if (useIntegerKeyset) {
         const dir = sortCol ? sortDir.toUpperCase() : 'ASC';
@@ -352,35 +379,31 @@ function GridTabPane({
     ],
   );
 
-  // Derive keyset nextCursor from last row's PK cell when page is full
-  const pkColIndex = React.useMemo(() => {
-    const pkCol = pkCols[0] ?? 'id';
-    const idx = tab.result.columns.findIndex((c) => c === pkCol);
-    return idx >= 0 ? idx : 0;
-  }, [pkCols, tab.result.columns]);
-
   const lastRowId = React.useMemo(() => {
     const last = tab.result.rows[tab.result.rows.length - 1];
     const pkCell = last?.[pkColIndex];
     if (!pkCell) return null;
-    if (pkCell.kind === 'int64' || pkCell.kind === 'uInt64' || pkCell.kind === 'text') {
+    if (pkCell.kind === 'int64' || pkCell.kind === 'uInt64') {
       return pkCell.text;
     }
     return null;
   }, [pkColIndex, tab.result.rows]);
 
-  const effectivePageState = React.useMemo(() => {
+  const effectiveUseIntegerKeyset = React.useMemo(() => {
     const pkCol = pkCols[0] ?? 'id';
-    const useIntegerKeyset = isSingleIntegerPk && (!pageState.sortColumn || pageState.sortColumn === pkCol);
+    return allLoadedPksAreInteger && (!pageState.sortColumn || pageState.sortColumn === pkCol);
+  }, [allLoadedPksAreInteger, pageState.sortColumn, pkCols]);
+
+  const effectivePageState = React.useMemo(() => {
     const hasMore = tab.result.rows.length >= pageState.limit;
     return {
       ...pageState,
-      prevCursors: useIntegerKeyset
+      prevCursors: effectiveUseIntegerKeyset
         ? pageState.prevCursors
         : Array.from({ length: pageIndex }, (_, i) => String(i)),
-      nextCursor: hasMore ? (useIntegerKeyset ? lastRowId : String(pageIndex + 1)) : null,
+      nextCursor: hasMore ? (effectiveUseIntegerKeyset ? lastRowId : String(pageIndex + 1)) : null,
     };
-  }, [isSingleIntegerPk, lastRowId, pageIndex, pageState, pkCols, tab.result.rows.length]);
+  }, [effectiveUseIntegerKeyset, lastRowId, pageIndex, pageState, tab.result.rows.length]);
 
   const handlePageSize = (size: PageSize) => {
     setPageIndex(0);
@@ -391,7 +414,7 @@ function GridTabPane({
       prevCursors: [],
       nextCursor: null,
     }));
-    void loadPage(size, pageState.sortColumn, pageState.sortDirection, null, 0);
+    void loadPage(size, pageState.sortColumn, pageState.sortDirection, null, 0, effectiveUseIntegerKeyset);
   };
 
   const handleSort = (column: string, direction: SortDirection) => {
@@ -404,7 +427,7 @@ function GridTabPane({
       prevCursors: [],
       nextCursor: null,
     }));
-    void loadPage(pageState.limit, column, direction, null, 0);
+    void loadPage(pageState.limit, column, direction, null, 0, allLoadedPksAreInteger);
   };
 
   const handleNextPage = () => {
@@ -413,7 +436,14 @@ function GridTabPane({
     setPageIndex(nextIdx);
     const next = advanceKeysetCursor(effectivePageState);
     setPageState(next);
-    void loadPage(next.limit, next.sortColumn, next.sortDirection, next.cursor, nextIdx);
+    void loadPage(
+      next.limit,
+      next.sortColumn,
+      next.sortDirection,
+      effectiveUseIntegerKeyset ? next.cursor : null,
+      nextIdx,
+      effectiveUseIntegerKeyset,
+    );
   };
 
   const handlePrevPage = () => {
@@ -422,7 +452,14 @@ function GridTabPane({
     setPageIndex(prevIdx);
     const prev = rewindKeysetCursor(effectivePageState);
     setPageState(prev);
-    void loadPage(prev.limit, prev.sortColumn, prev.sortDirection, prev.cursor, prevIdx);
+    void loadPage(
+      prev.limit,
+      prev.sortColumn,
+      prev.sortDirection,
+      effectiveUseIntegerKeyset ? prev.cursor : null,
+      prevIdx,
+      effectiveUseIntegerKeyset,
+    );
   };
 
   const handleGridCommit = useCallback(async () => {
@@ -473,8 +510,9 @@ function GridTabPane({
           pageState.limit,
           pageState.sortColumn,
           pageState.sortDirection,
-          pageState.cursor,
+          effectiveUseIntegerKeyset ? pageState.cursor : null,
           pageIndex,
+          effectiveUseIntegerKeyset,
         );
       }
     } catch (err) {
@@ -486,6 +524,7 @@ function GridTabPane({
     editExpectedValue,
     editNewValue,
     editPkValue,
+    effectiveUseIntegerKeyset,
     generation,
     loadPage,
     pageIndex,
@@ -531,8 +570,9 @@ function GridTabPane({
             pageState.limit,
             pageState.sortColumn,
             pageState.sortDirection,
-            pageState.cursor,
+            effectiveUseIntegerKeyset ? pageState.cursor : null,
             pageIndex,
+            effectiveUseIntegerKeyset,
           )
         }
       />
@@ -899,9 +939,14 @@ function App() {
 
   const [importSourceHandle, setImportSourceHandle] = useState<string | null>(null);
   const [exportDestHandle, setExportDestHandle] = useState<string | null>(null);
+  const [transferStaging, setTransferStaging] = useState(false);
+  const [transferSessionKey, setTransferSessionKey] = useState(0);
   const [transferRunning, setTransferRunning] = useState(false);
   const [transferProgress, setTransferProgress] = useState<string | null>(null);
   const [transferErrors, setTransferErrors] = useState<ImportRowError[]>([]);
+  const transferSessionIdRef = useRef(0);
+  const transferStageSeqRef = useRef(0);
+  const exportTargetSeqRef = useRef(0);
 
   const registerConnection = useWorkspaceStore((s) => s.registerConnection);
   const openTab = useWorkspaceStore((s) => s.openTab);
@@ -1035,6 +1080,23 @@ function App() {
   const showUnlockModal = modalStack[modalStack.length - 1] === 'unlockProd';
   const showConnectionModal = modalStack[modalStack.length - 1] === 'connection';
   const showTransferModal = modalStack[modalStack.length - 1] === 'export';
+
+  // R4-02 & R4-03: Unified transfer modal lifecycle cleanup across ALL close/switch paths
+  // (Esc key, backdrop click, close button, tab/table/connection change) so handles & late async
+  // stage responses can NEVER leak across wizard sessions or overwrite another table's export!
+  useEffect(() => {
+    transferSessionIdRef.current += 1;
+    transferStageSeqRef.current += 1;
+    exportTargetSeqRef.current += 1;
+    setImportSourceHandle(null);
+    setExportDestHandle(null);
+    setTransferStaging(false);
+    setTransferProgress(null);
+    setTransferErrors([]);
+    if (showTransferModal) {
+      setTransferSessionKey((k) => k + 1);
+    }
+  }, [showTransferModal, activeTab?.id, activeTab?.tableName, activeConn?.id]);
   const envClass = activeConn ? `rv-env-${activeConn.environment.toLowerCase()}` : 'rv-env-dev';
   const activeCap = activeConn ? capabilityByConnId[activeConn.id] : undefined;
   const isProdUnlocked = Boolean(
@@ -1262,6 +1324,7 @@ function App() {
               <div className="rv-grid-empty">按 Ctrl+T 新建 SQL 查询或从左侧打开数据表</div>
             ) : activeTab.kind === 'grid' ? (
               <GridTabPane
+                key={activeTab.id}
                 tab={activeTab}
                 generation={activeGen}
                 tableMeta={schemasByConnId[activeTab.connId]?.tables.find(
@@ -1272,6 +1335,7 @@ function App() {
               />
             ) : activeTab.kind === 'sql' ? (
               <SqlConsole
+                key={activeTab.id}
                 tab={activeTab}
                 generation={activeGen}
                 readOnly={effectiveReadOnly}
@@ -1279,6 +1343,7 @@ function App() {
               />
             ) : activeTab.kind === 'schema' ? (
               <SchemaTabPane
+                key={activeTab.id}
                 tab={activeTab}
                 engine={activeConn?.engine ?? 'sqlite'}
                 isProd={activeConn?.environment === 'PROD'}
@@ -1349,35 +1414,78 @@ function App() {
 
         return (
           <TransferWizard
+            key={`${activeConn.id}:${targetTableName}:${transferSessionKey}`}
             tableName={targetTableName}
             tableColumns={targetCols}
             importSourceHandle={importSourceHandle}
             exportDestHandle={exportDestHandle}
+            isStaging={transferStaging}
             isRunning={transferRunning}
             progressText={transferProgress}
             errors={transferErrors}
             onSelectExportTarget={(fmt) => {
               const ext = fmt === 'json' ? 'json' : fmt === 'sql' ? 'sql' : 'csv';
               const fname = `${targetTableName}_${Date.now()}.${ext}`;
+              const reqSession = transferSessionIdRef.current;
+              const reqSeq = ++exportTargetSeqRef.current;
+              setExportDestHandle(null);
               void registerScopedTransferFile(fname)
                 .then((handle) => {
+                  if (
+                    transferSessionIdRef.current !== reqSession ||
+                    exportTargetSeqRef.current !== reqSeq
+                  ) {
+                    return;
+                  }
                   setExportDestHandle(handle);
                   setTransferProgress(`已签发导出受控句柄: ${handle}`);
                 })
-                .catch((err) => setTransferProgress(`句柄申请失败: ${formatIpcError(err)}`));
+                .catch((err) => {
+                  if (
+                    transferSessionIdRef.current !== reqSession ||
+                    exportTargetSeqRef.current !== reqSeq
+                  ) {
+                    return;
+                  }
+                  setTransferProgress(`句柄申请失败: ${formatIpcError(err)}`);
+                });
             }}
             onStageImportFile={(fileName, content) => {
+              const reqSession = transferSessionIdRef.current;
+              const reqSeq = ++transferStageSeqRef.current;
+              setImportSourceHandle(null);
+              setTransferStaging(true);
+              setTransferProgress(`正在暂存 ${fileName}...`);
               void stageImportCsvBytes(fileName, content)
                 .then((handle) => {
+                  if (
+                    transferSessionIdRef.current !== reqSession ||
+                    transferStageSeqRef.current !== reqSeq
+                  ) {
+                    return;
+                  }
                   setImportSourceHandle(handle);
+                  setTransferStaging(false);
                   setTransferProgress(`已将 ${fileName} 暂存为导入句柄: ${handle}`);
                 })
-                .catch((err) => setTransferProgress(`文件暂存失败: ${formatIpcError(err)}`));
+                .catch((err) => {
+                  if (
+                    transferSessionIdRef.current !== reqSession ||
+                    transferStageSeqRef.current !== reqSeq
+                  ) {
+                    return;
+                  }
+                  setTransferStaging(false);
+                  setTransferProgress(`文件暂存失败: ${formatIpcError(err)}`);
+                });
             }}
             onInvalidateImportHandle={() => {
+              transferStageSeqRef.current += 1;
               setImportSourceHandle(null);
+              setTransferStaging(false);
             }}
             onStartImport={(opts) => {
+              const reqSession = transferSessionIdRef.current;
               setTransferRunning(true);
               setTransferErrors([]);
               void startImport({
@@ -1398,15 +1506,28 @@ function App() {
                 writeCapability: activeCap?.token ?? '',
               })
                 .then((res) => {
+                  if (transferSessionIdRef.current !== reqSession) return;
                   setTransferErrors(res.errors);
-                  setTransferProgress(
-                    `导入完成: 新增 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`,
-                  );
+                  if (res.cancelled) {
+                    setTransferProgress(
+                      `导入已取消: 已提交 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`,
+                    );
+                  } else {
+                    setTransferProgress(
+                      `导入完成: 新增 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`,
+                    );
+                  }
                 })
-                .catch((err) => setTransferProgress(`导入被拦截: ${formatIpcError(err)}`))
+                .catch((err) => {
+                  if (transferSessionIdRef.current !== reqSession) return;
+                  setTransferProgress(`导入被拦截: ${formatIpcError(err)}`);
+                })
                 .finally(() => setTransferRunning(false));
             }}
             onStartExport={(opts) => {
+              const reqSession = transferSessionIdRef.current;
+              // Single-use export destination consumption (R4-03): clear immediately before invoking
+              setExportDestHandle(null);
               setTransferRunning(true);
               void startExport({
                 connId: activeConn.id,
@@ -1420,12 +1541,22 @@ function App() {
                 includeUtf8Bom: opts.format === 'csv',
                 csvNullToken: '\\N',
               })
-                .then((res) =>
-                  setTransferProgress(
-                    `原子导出完成: ${res.rowsWritten} 行 / ${res.bytesWritten} B`,
-                  ),
-                )
-                .catch((err) => setTransferProgress(`导出失败: ${formatIpcError(err)}`))
+                .then((res) => {
+                  if (transferSessionIdRef.current !== reqSession) return;
+                  if (res.cancelled) {
+                    setTransferProgress(
+                      `导出已取消（未生成目标文件，已处理 ${res.rowsWritten} 行）`,
+                    );
+                  } else {
+                    setTransferProgress(
+                      `原子导出完成: ${res.rowsWritten} 行 / ${res.bytesWritten} B`,
+                    );
+                  }
+                })
+                .catch((err) => {
+                  if (transferSessionIdRef.current !== reqSession) return;
+                  setTransferProgress(`导出失败: ${formatIpcError(err)}`);
+                })
                 .finally(() => setTransferRunning(false));
             }}
             onCancelTask={() => {
@@ -1437,11 +1568,7 @@ function App() {
                 )
                 .catch((err) => setTransferProgress(`取消失败: ${formatIpcError(err)}`));
             }}
-            onClose={() => {
-              setImportSourceHandle(null);
-              setExportDestHandle(null);
-              closeTopModal();
-            }}
+            onClose={closeTopModal}
           />
         );
       })()}

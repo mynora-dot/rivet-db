@@ -415,21 +415,36 @@ impl RivetDriver for SqliteDriver {
                 let mut cstmt = conn
                     .prepare(&pragma)
                     .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let cols: Vec<ColumnMeta> = cstmt
+                let raw_cols: Vec<(String, String, i64, bool)> = cstmt
                     .query_map([], |r| {
-                        let is_primary_key = r.get::<_, i64>(5)? > 0;
-                        // SQLite `INTEGER PRIMARY KEY` reports `notnull = 0` in PRAGMA table_info
-                        // even though PK columns are non-nullable in DDL drafts.
-                        let nullable = (r.get::<_, i64>(3)? == 0) && !is_primary_key;
-                        Ok(ColumnMeta {
-                            name: r.get(1)?,
-                            data_type: r.get(2)?,
-                            nullable,
-                            is_primary_key,
-                        })
+                        Ok((
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(5)? > 0,
+                        ))
                     })
                     .map_err(|e| DriverError::Internal(e.to_string()))?
                     .filter_map(Result::ok)
+                    .collect();
+                let pk_count = raw_cols.iter().filter(|(_, _, _, is_pk)| *is_pk).count();
+                let cols: Vec<ColumnMeta> = raw_cols
+                    .into_iter()
+                    .map(|(col_name, data_type, notnull, is_primary_key)| {
+                        // In SQLite, ONLY a single-column `INTEGER PRIMARY KEY` (exact rowid alias)
+                        // is implicitly non-null when `notnull == 0`; plain `TEXT PRIMARY KEY`
+                        // without `NOT NULL` can genuinely store NULLs!
+                        let is_integer_rowid_pk = pk_count == 1
+                            && is_primary_key
+                            && data_type.trim().eq_ignore_ascii_case("INTEGER");
+                        let nullable = (notnull == 0) && !is_integer_rowid_pk;
+                        ColumnMeta {
+                            name: col_name,
+                            data_type,
+                            nullable,
+                            is_primary_key,
+                        }
+                    })
                     .collect();
                 tables.push(TableMeta {
                     schema: Some("main".into()),

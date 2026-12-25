@@ -193,8 +193,19 @@ pub fn build_optimistic_row_sql_for_engine(
                 "row update requires at least one column edit",
             ));
         }
+        let mut seen_edit_cols: HashSet<String> = HashSet::with_capacity(change.edits.len());
         let mut sets = Vec::with_capacity(change.edits.len() + 1);
         for edit in &change.edits {
+            let norm = edit.column.to_ascii_lowercase();
+            if !seen_edit_cols.insert(norm) {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "duplicate edit target column '{}' (case-insensitive) is forbidden",
+                        edit.column
+                    ),
+                ));
+            }
             ensure_writable_envelope_v2(&edit.value).map_err(ApiError::from)?;
             let col = quote_ident_for_engine(engine, &edit.column)?;
             let ph = next_placeholder(edit.value.clone());
@@ -948,14 +959,98 @@ impl GridTxSession for SqliteGridTxSession {
         table: &QualifiedName,
         change: &RowChange,
     ) -> Result<RowApplyOutcome, ApiError> {
+        let table_ref = match &table.schema {
+            Some(s) => format!(
+                "{}.{}",
+                quote_ident_for_engine(EngineKind::Sqlite, s)?,
+                quote_ident_for_engine(EngineKind::Sqlite, &table.name)?
+            ),
+            None => quote_ident_for_engine(EngineKind::Sqlite, &table.name)?,
+        };
+
+        // R4-01: Inspect live SQLite column type & stored value BEFORE building/executing UPDATE
+        // so client-supplied Text("1") / Text("01") can NEVER bypass integer affinity rules!
+        let mut pre_version_value: Option<SqliteValue> = None;
+        if !change.delete {
+            if let (Some(vcol), Some(expected_ver)) =
+                (&change.version_column, &change.expected_version)
+            {
+                let pragma = match &table.schema {
+                    Some(s) => format!(
+                        "PRAGMA {}.table_info({})",
+                        quote_ident_for_engine(EngineKind::Sqlite, s)?,
+                        quote_ident_for_engine(EngineKind::Sqlite, &table.name)?
+                    ),
+                    None => format!(
+                        "PRAGMA table_info({})",
+                        quote_ident_for_engine(EngineKind::Sqlite, &table.name)?
+                    ),
+                };
+                let mut tstmt = self
+                    .conn
+                    .prepare(&pragma)
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                let vcol_decl: Option<String> = tstmt
+                    .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+                    .filter_map(Result::ok)
+                    .find(|(cname, _)| cname.eq_ignore_ascii_case(vcol))
+                    .map(|(_, dtype)| dtype);
+
+                let decl_is_integer = vcol_decl
+                    .as_deref()
+                    .map(|d| d.to_ascii_uppercase().contains("INT"))
+                    .unwrap_or(false);
+
+                let mut pk_preds = Vec::with_capacity(change.primary_key.len());
+                let mut pk_params = Vec::with_capacity(change.primary_key.len());
+                for kv in &change.primary_key {
+                    pk_preds.push(format!(
+                        "{} = ?",
+                        quote_ident_for_engine(EngineKind::Sqlite, &kv.column)?
+                    ));
+                    pk_params.push(envelope_to_sqlite_param(&kv.value)?);
+                }
+                let q_vcol = quote_ident_for_engine(EngineKind::Sqlite, vcol)?;
+                let sel_ver_sql = format!(
+                    "SELECT {q_vcol} FROM {table_ref} WHERE {} LIMIT 1",
+                    pk_preds.join(" AND ")
+                );
+                let live_ver: Option<SqliteValue> = self
+                    .conn
+                    .query_row(
+                        &sel_ver_sql,
+                        rusqlite::params_from_iter(pk_params.iter()),
+                        |r| r.get::<_, SqliteValue>(0),
+                    )
+                    .ok();
+
+                let stored_is_integer = matches!(live_ver, Some(SqliteValue::Integer(_)));
+                if (decl_is_integer || stored_is_integer)
+                    && !matches!(
+                        expected_ver,
+                        ValueEnvelopeV2::Int64 { .. } | ValueEnvelopeV2::UInt64 { .. }
+                    )
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "integer version column '{vcol}' requires Int64/UInt64 expected_version (rejected non-integer variant)"
+                        ),
+                    ));
+                }
+                pre_version_value = live_ver;
+            }
+        }
+
         let (sql, envelopes) =
             build_optimistic_row_sql_for_engine(EngineKind::Sqlite, table, change)?;
         let params: Result<Vec<SqliteValue>, ApiError> =
             envelopes.iter().map(envelope_to_sqlite_param).collect();
         let params = params?;
 
-        // Isolate EVERY row mutation in a SAVEPOINT so `affected > 1` is ALWAYS rolled back
-        // immediately and can NEVER be committed (even when `atomic = false`)!
+        // Isolate EVERY row mutation in a SAVEPOINT so `affected > 1` or failed version advance
+        // is ALWAYS rolled back immediately and can NEVER be committed (even when `atomic = false`)!
         self.conn
             .execute_batch("SAVEPOINT rivet_grid_row")
             .map_err(|e| {
@@ -982,6 +1077,67 @@ impl GridTxSession for SqliteGridTxSession {
         };
 
         if affected == 1 {
+            // R4-01 post-UPDATE storage proof BEFORE releasing SAVEPOINT:
+            // Confirm SQLite's actual stored version value genuinely advanced!
+            if !change.delete {
+                if let (Some(vcol), Some(before_val)) = (&change.version_column, &pre_version_value)
+                {
+                    let mut post_pk_preds = Vec::with_capacity(change.primary_key.len());
+                    let mut post_pk_params = Vec::with_capacity(change.primary_key.len());
+                    for kv in &change.primary_key {
+                        let effective_val = change
+                            .edits
+                            .iter()
+                            .find(|e| e.column.eq_ignore_ascii_case(&kv.column))
+                            .map(|e| &e.value)
+                            .unwrap_or(&kv.value);
+                        post_pk_preds.push(format!(
+                            "{} = ?",
+                            quote_ident_for_engine(EngineKind::Sqlite, &kv.column)?
+                        ));
+                        post_pk_params.push(envelope_to_sqlite_param(effective_val)?);
+                    }
+                    let q_vcol = quote_ident_for_engine(EngineKind::Sqlite, vcol)?;
+                    let post_sql = format!(
+                        "SELECT {q_vcol} FROM {table_ref} WHERE {} LIMIT 1",
+                        post_pk_preds.join(" AND ")
+                    );
+                    let after_val: SqliteValue = self
+                        .conn
+                        .query_row(
+                            &post_sql,
+                            rusqlite::params_from_iter(post_pk_params.iter()),
+                            |r| r.get::<_, SqliteValue>(0),
+                        )
+                        .map_err(|e| {
+                            let _ = self.conn.execute_batch(
+                                "ROLLBACK TO SAVEPOINT rivet_grid_row; RELEASE SAVEPOINT rivet_grid_row",
+                            );
+                            ApiError::new(
+                                ErrorCode::Internal,
+                                format!("failed to verify post-update version column '{vcol}': {e}"),
+                            )
+                        })?;
+
+                    let advanced = match (before_val, &after_val) {
+                        (SqliteValue::Integer(b), SqliteValue::Integer(a)) => a > b,
+                        (SqliteValue::Integer(_), _) => false,
+                        (b, a) => !matches!(a, SqliteValue::Null) && a != b,
+                    };
+                    if !advanced {
+                        let _ = self.conn.execute_batch(
+                            "ROLLBACK TO SAVEPOINT rivet_grid_row; RELEASE SAVEPOINT rivet_grid_row",
+                        );
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "version column '{vcol}' failed to advance in SQLite storage; rolled back savepoint"
+                            ),
+                        ));
+                    }
+                }
+            }
+
             self.conn
                 .execute_batch("RELEASE SAVEPOINT rivet_grid_row")
                 .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;

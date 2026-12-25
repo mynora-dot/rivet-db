@@ -4,10 +4,14 @@ use crate::api::transfer::{
     ImportCell, ImportFormat, ImportRequest, ImportResult, ImportRowError,
 };
 use crate::drivers::{ColumnMeta, ConnectionGeneration, ConnectionLease, EngineKind};
+use crate::security::audit::{
+    hash_audit_field, AuditAction, AuditRecordInput, AuditSink, AuditStatus,
+};
 use crate::security::capability::{CapabilityScope, CapabilityStore};
 use crate::security::masking::{MaskAction, MaskingContext, MaskingPolicy, OwnedRow};
 use crate::security::sql_guard::QualifiedName;
-use crate::storage::paths::{AtomicTempFile, ScopedExportPath};
+use crate::storage::audit_store::SqliteAuditStore;
+use crate::storage::paths::{AtomicTempFile, ScopedExportPath, ScopedFilePurpose};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -1377,8 +1381,9 @@ impl ImportBatchTx for SqliteImportTx {
     }
 }
 
-/// Issues an opaque backend-owned `scoped-file-...` handle inside `RuntimeExportRoot`
-/// so frontend callers never pass raw arbitrary OS paths to `import_start` / `export_start`.
+/// Issues an opaque backend-owned `scoped-file-...` **ExportDestination** handle inside
+/// `RuntimeExportRoot` so frontend callers never pass raw OS paths and export destinations
+/// can NEVER be confused with import sources (R4-03 / P1-2).
 #[tauri::command]
 pub fn transfer_register_scoped_file(
     export_root: tauri::State<'_, Arc<RuntimeExportRoot>>,
@@ -1387,11 +1392,15 @@ pub fn transfer_register_scoped_file(
 ) -> Result<String, ApiError> {
     std::fs::create_dir_all(&export_root.0)
         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-    scoped_files.register_under(&export_root.0, Path::new(&relative_path))
+    scoped_files.register_for_purpose_under(
+        &export_root.0,
+        Path::new(&relative_path),
+        ScopedFilePurpose::ExportDestination,
+    )
 }
 
 /// Stages user-selected CSV content from the frontend file picker into an isolated file under
-/// `RuntimeExportRoot/staged-imports/` and returns its opaque `scoped-file-...` handle (R2-08).
+/// `RuntimeExportRoot/staged-imports/` and returns its opaque **ImportSource** handle (R2-08 / R4-03).
 #[tauri::command]
 pub fn transfer_stage_import_bytes(
     export_root: tauri::State<'_, Arc<RuntimeExportRoot>>,
@@ -1417,7 +1426,11 @@ pub fn transfer_stage_import_bytes(
     let mut tmp = AtomicTempFile::create(&scoped)?;
     tmp.write_all_bytes(content.as_bytes())?;
     let _ = tmp.commit()?;
-    scoped_files.register_under(&export_root.0, Path::new(&rel))
+    scoped_files.register_for_purpose_under(
+        &export_root.0,
+        Path::new(&rel),
+        ScopedFilePurpose::ImportSource,
+    )
 }
 
 /// Flips the backend `AtomicBool` cancel flag for an active transfer task (or all active transfers) (R2-09).
@@ -1433,17 +1446,153 @@ pub fn transfer_cancel(
     }
 }
 
+/// Testable CSV import runner that wraps `execute_csv_import_with_policy` in full AEAD audit
+/// lifecycle (`Pending` -> `Committed` / `Failed`), distinguishing committed, cancelled, partial,
+/// and failed outcomes (Round 4 P1-1).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_csv_import_with_audit<R: Read>(
+    window_label: &str,
+    require_capability: bool,
+    engine: EngineKind,
+    table_columns: &[String],
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    backend: &dyn ImportBackend,
+    reader: R,
+    request: &ImportRequest,
+    cancel_flag: &AtomicBool,
+) -> Result<ImportResult, ApiError> {
+    // 1. Enforce capability FIRST so unauthorized PROD requests return FORBIDDEN before audit
+    if require_capability {
+        let lease = ConnectionLease {
+            conn_id: request.conn_id.clone(),
+            generation: ConnectionGeneration(request.generation),
+        };
+        capabilities
+            .verify_token(
+                &request.write_capability,
+                &lease,
+                &request.owner_id,
+                window_label,
+                CapabilityScope {
+                    import: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(ApiError::from)?;
+    }
+
+    // 2. Append AEAD-sealed `Pending` audit intent before touching target DB
+    let audit_id = uuid::Uuid::new_v4().to_string();
+    let intent_bytes = serde_json::to_vec(&serde_json::json!({
+        "table": request.table,
+        "format": request.format,
+        "conflict": request.conflict,
+        "primaryKeyColumns": request.primary_key_columns,
+        "batchSize": request.options.batch_size,
+    }))
+    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let request_hash = hash_audit_field(&String::from_utf8_lossy(&intent_bytes));
+    let before_sealed = audit_sink
+        .seal_payload(&intent_bytes)
+        .map_err(ApiError::from)?;
+
+    audit_sink
+        .append(AuditRecordInput {
+            audit_id: audit_id.clone(),
+            conn_id: request.conn_id.clone(),
+            generation: request.generation,
+            owner_id_hash: hash_audit_field(&request.owner_id),
+            action: AuditAction::Import,
+            request_hash,
+            target: Some(request.table.clone()),
+            before: Some(before_sealed),
+            after: None,
+            metadata: serde_json::json!({
+                "conflict": request.conflict,
+                "format": request.format,
+            }),
+            status: AuditStatus::Pending,
+        })
+        .map_err(ApiError::from)?;
+    audit_sink.flush().map_err(ApiError::from)?;
+
+    // 3. Execute CSV import (capability already verified above when required)
+    let res = execute_csv_import_with_policy(
+        window_label,
+        require_capability,
+        engine,
+        table_columns,
+        capabilities,
+        backend,
+        reader,
+        request,
+        cancel_flag,
+    );
+
+    // 4. Finalize audit record to terminal state (never leave `pending`)
+    match &res {
+        Ok(ok) => {
+            let outcome = if ok.cancelled {
+                "cancelled"
+            } else if ok.failed > 0 && (ok.imported > 0 || ok.updated > 0) {
+                "partial"
+            } else if ok.failed > 0 {
+                "failed"
+            } else {
+                "committed"
+            };
+            let final_status = if outcome == "committed" {
+                AuditStatus::Committed
+            } else {
+                AuditStatus::Failed
+            };
+            let after_bytes = serde_json::to_vec(&serde_json::json!({
+                "outcome": outcome,
+                "imported": ok.imported,
+                "updated": ok.updated,
+                "skipped": ok.skipped,
+                "failed": ok.failed,
+                "cancelled": ok.cancelled,
+            }))
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            let after_sealed = audit_sink
+                .seal_payload(&after_bytes)
+                .map_err(ApiError::from)?;
+            audit_sink
+                .update_status(&audit_id, final_status, Some(after_sealed))
+                .map_err(ApiError::from)?;
+            audit_sink.flush().map_err(ApiError::from)?;
+        }
+        Err(err) => {
+            let err_bytes = serde_json::to_vec(&serde_json::json!({
+                "outcome": "failed",
+                "errorCode": err.code,
+            }))
+            .unwrap_or_default();
+            let after_sealed = audit_sink.seal_payload(&err_bytes).ok();
+            let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, after_sealed);
+            let _ = audit_sink.flush();
+        }
+    }
+
+    res
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn import_start(
     window: tauri::WebviewWindow,
     registry: tauri::State<'_, Arc<crate::drivers::lease::ConnectionRegistry>>,
     capabilities: tauri::State<'_, Arc<dyn CapabilityStore>>,
+    audit_store: tauri::State<'_, Arc<SqliteAuditStore>>,
     scoped_files: tauri::State<'_, Arc<crate::storage::paths::ScopedFileRegistry>>,
     transfers: tauri::State<'_, Arc<TransferTaskRegistry>>,
     request: ImportRequest,
 ) -> Result<ImportResult, ApiError> {
     let window_label = window.label().to_string();
-    let scoped_src = scoped_files.resolve_handle(&request.source_handle)?;
+    let scoped_src =
+        scoped_files.resolve_handle_for(&request.source_handle, ScopedFilePurpose::ImportSource)?;
     let lease = ConnectionLease {
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),
@@ -1453,6 +1602,7 @@ pub async fn import_start(
     let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
 
     let cap_store = Arc::clone(capabilities.inner());
+    let audit_arc = Arc::clone(audit_store.inner());
     let transfers_arc = Arc::clone(transfers.inner());
     let task_id = format!("import-{}", uuid::Uuid::new_v4());
     let cancel_flag = transfers_arc.register(task_id.clone());
@@ -1489,12 +1639,13 @@ pub async fn import_start(
             )
         })?;
         let backend = SqliteImportBackend::new(db_path);
-        execute_csv_import_with_policy(
+        execute_csv_import_with_audit(
             &window_label,
             cfg.read_only,
             EngineKind::Sqlite,
             &table_cols,
             cap_store.as_ref(),
+            audit_arc.as_ref(),
             &backend,
             file,
             &request,
@@ -1630,7 +1781,11 @@ pub async fn export_start(
     request: ExportRequest,
 ) -> Result<ExportResult, ApiError> {
     let window_label = window.label().to_string();
-    let scoped_dest = scoped_files.resolve_handle(&request.destination_handle)?;
+    // Validate ExportDestination purpose AND consume handle atomically (single-use guarantee, R4-03 / P1-2)
+    let scoped_dest = scoped_files.take_handle_for(
+        &request.destination_handle,
+        ScopedFilePurpose::ExportDestination,
+    )?;
     let lease = ConnectionLease {
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),

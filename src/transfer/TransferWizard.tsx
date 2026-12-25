@@ -12,6 +12,7 @@ export interface TransferWizardProps {
   tableColumns: string[];
   importSourceHandle: string | null;
   exportDestHandle: string | null;
+  isStaging: boolean;
   isRunning: boolean;
   progressText: string | null;
   errors: ImportRowError[];
@@ -38,6 +39,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
   tableColumns,
   importSourceHandle,
   exportDestHandle,
+  isStaging,
   isRunning,
   progressText,
   errors,
@@ -57,6 +59,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
   const [sampleCsv, setSampleCsv] = useState('');
   const [stagedCsvSnapshot, setStagedCsvSnapshot] = useState<string | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const fileReadSeqRef = React.useRef(0);
 
   const preview = useMemo(
     () =>
@@ -67,22 +70,25 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
     [literalNullAsSqlNull, sampleCsv, tableColumns],
   );
 
-  // P0-C invariant: preview text MUST match the exact staged CSV bytes before import can start.
+  // P0-C / R4-02 invariant: preview text MUST match exact staged CSV bytes AND staging MUST be complete!
   const isImportStale =
     Boolean(sampleCsv.trim()) && (stagedCsvSnapshot === null || sampleCsv !== stagedCsvSnapshot);
   const canStartImport =
-    !isRunning && Boolean(importSourceHandle) && !isImportStale && !preview.parseError;
+    !isRunning && !isStaging && Boolean(importSourceHandle) && !isImportStale && !preview.parseError;
   const canStartExport = !isRunning && Boolean(exportDestHandle);
 
   const handleSampleChange = (nextText: string) => {
+    fileReadSeqRef.current += 1;
     setSampleCsv(nextText);
-    if (stagedCsvSnapshot !== null && nextText !== stagedCsvSnapshot) {
+    if (stagedCsvSnapshot !== null || importSourceHandle !== null || isStaging) {
       setStagedCsvSnapshot(null);
       onInvalidateImportHandle();
     }
   };
 
   const handleStage = (fileName: string, content: string) => {
+    // R4-02: Immediately clear any previous handle BEFORE starting async staging!
+    onInvalidateImportHandle();
     setStagedCsvSnapshot(content);
     onStageImportFile(fileName, content);
   };
@@ -114,13 +120,15 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
           <div className="rv-field">
             <span>
               {mode === 'import'
-                ? '已暂存导入 CSV 受控句柄（独立于导出目标；编辑预览会立即作废旧句柄）'
-                : '已授权 Scoped 导出目标句柄（独立于导入源文件，禁止覆盖导入副本）'}
+                ? '已暂存导入 CSV 受控句柄（独立于导出目标；切换或编辑预览会立即作废旧句柄）'
+                : '已授权 Scoped 导出目标句柄（单次消费，独立于导入源文件，禁止跨表复用）'}
             </span>
             <div className="rv-grid-toolbar-group">
               <span className="rv-muted mono rv-truncate">
                 {mode === 'import'
-                  ? importSourceHandle ?? '尚未暂存导入 CSV'
+                  ? isStaging
+                    ? '正在暂存新 CSV 文件...'
+                    : importSourceHandle ?? '尚未暂存导入 CSV'
                   : exportDestHandle ?? '尚未分配导出目标'}
               </span>
               {mode === 'import' ? (
@@ -132,8 +140,14 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                     style={{ display: 'none' }}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = '';
                       if (!file) return;
+                      // R4-02: Invalidate previous handle synchronously the instant a new file is picked!
+                      const readSeq = ++fileReadSeqRef.current;
+                      setStagedCsvSnapshot(null);
+                      onInvalidateImportHandle();
                       void file.text().then((text) => {
+                        if (fileReadSeqRef.current !== readSeq) return;
                         setSampleCsv(text);
                         handleStage(file.name, text);
                       });
@@ -151,7 +165,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                     type="button"
                     className="btn"
                     onClick={() => handleStage(`${tableName}.csv`, sampleCsv)}
-                    disabled={isRunning || !sampleCsv.trim() || Boolean(preview.parseError)}
+                    disabled={isRunning || isStaging || !sampleCsv.trim() || Boolean(preview.parseError)}
                   >
                     暂存下方 CSV
                   </button>

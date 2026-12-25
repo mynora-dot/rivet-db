@@ -1188,3 +1188,228 @@ fn p0_a_rejects_text_version_bypass_and_allows_dev_writable_commit() {
     assert_eq!(second.committed, 0);
     assert_eq!(second.conflicts.len(), 1);
 }
+
+#[test]
+fn r4_01_rejects_duplicate_case_insensitive_edits_and_text_expected_version_on_int_column() {
+    use rivet_db_lib::commands::mutation::{execute_grid_commit_with_policy, SqliteGridTxBackend};
+    use rivet_db_lib::storage::audit_store::SqliteAuditStore;
+    use rivet_db_lib::storage::meta::{Environment, MetaStore, NewConnectionRecord};
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let data_db = dir.path().join("r4_01.db");
+    let meta_db = dir.path().join("r4_01_meta.db");
+
+    {
+        let conn = Connection::open(&data_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE docs (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                version INTEGER NOT NULL
+            );
+            INSERT INTO docs VALUES (1, 'Orig', 1);
+            CREATE TABLE untyped_ver (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                version
+            );
+            INSERT INTO untyped_ver VALUES (1, 'Orig', 1);",
+        )
+        .unwrap();
+    }
+
+    let meta = MetaStore::open(&meta_db).unwrap();
+    let saved_id = meta
+        .ensure_connection_with_id(
+            "r4-01-dev",
+            NewConnectionRecord {
+                name: "R4-01 DEV".into(),
+                engine: rivet_db_lib::drivers::EngineKind::Sqlite,
+                environment: Environment::Dev,
+                group_name: None,
+                host: None,
+                port: None,
+                database_name: data_db.to_string_lossy().into_owned(),
+                username: None,
+                credential_ref: None,
+                tls_config_json: "{}".into(),
+                ssh_config_json: "{}".into(),
+                readonly_default: false,
+            },
+        )
+        .unwrap()
+        .id;
+
+    let cap_store = InMemoryCapabilityStore::new();
+    let audit_store = SqliteAuditStore::open(&meta_db, 30).unwrap();
+    let backend = SqliteGridTxBackend::new(&data_db);
+
+    // 1. Round 4 Probe 1: Duplicate case-insensitive edits `version=2` AND `VERSION=1` MUST be rejected!
+    let dup_err = execute_grid_commit_with_policy(
+        "main",
+        false,
+        &cap_store,
+        &audit_store,
+        &backend,
+        GridCommitRequest {
+            conn_id: saved_id.clone(),
+            generation: 1,
+            owner_id: "tab-r4".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "docs".into(),
+            },
+            primary_key_columns: vec!["id".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "id".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Int64 {
+                    text: "1".into(),
+                    signed: true,
+                }),
+                expected_values: vec![],
+                edits: vec![
+                    ColumnEdit {
+                        column: "title".into(),
+                        value: ValueEnvelopeV2::Text {
+                            text: "Hijack".into(),
+                        },
+                    },
+                    ColumnEdit {
+                        column: "version".into(),
+                        value: ValueEnvelopeV2::Int64 {
+                            text: "2".into(),
+                            signed: true,
+                        },
+                    },
+                    ColumnEdit {
+                        column: "VERSION".into(),
+                        value: ValueEnvelopeV2::Int64 {
+                            text: "1".into(),
+                            signed: true,
+                        },
+                    },
+                ],
+                delete: false,
+            }],
+            atomic: true,
+            write_capability: String::new(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(dup_err.code, ErrorCode::InvalidRequest);
+
+    // 2. Round 4 Probe 2: `expected_version = Text("1")` + edit `Text("01")` on INTEGER column MUST be rejected!
+    let text_ver_err = execute_grid_commit_with_policy(
+        "main",
+        false,
+        &cap_store,
+        &audit_store,
+        &backend,
+        GridCommitRequest {
+            conn_id: saved_id.clone(),
+            generation: 1,
+            owner_id: "tab-r4".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "docs".into(),
+            },
+            primary_key_columns: vec!["id".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "id".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Text { text: "1".into() }),
+                expected_values: vec![],
+                edits: vec![
+                    ColumnEdit {
+                        column: "title".into(),
+                        value: ValueEnvelopeV2::Text {
+                            text: "HijackText01".into(),
+                        },
+                    },
+                    ColumnEdit {
+                        column: "version".into(),
+                        value: ValueEnvelopeV2::Text { text: "01".into() },
+                    },
+                ],
+                delete: false,
+            }],
+            atomic: true,
+            write_capability: String::new(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(text_ver_err.code, ErrorCode::InvalidRequest);
+
+    // 3. Even on a typeless SQLite column storing Integer(1), `expected_version = Text("1")` MUST be rejected!
+    let untyped_err = execute_grid_commit_with_policy(
+        "main",
+        false,
+        &cap_store,
+        &audit_store,
+        &backend,
+        GridCommitRequest {
+            conn_id: saved_id,
+            generation: 1,
+            owner_id: "tab-r4".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "untyped_ver".into(),
+            },
+            primary_key_columns: vec!["id".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "id".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Text { text: "1".into() }),
+                expected_values: vec![],
+                edits: vec![
+                    ColumnEdit {
+                        column: "title".into(),
+                        value: ValueEnvelopeV2::Text {
+                            text: "HijackUntyped".into(),
+                        },
+                    },
+                    ColumnEdit {
+                        column: "version".into(),
+                        value: ValueEnvelopeV2::Text { text: "01".into() },
+                    },
+                ],
+                delete: false,
+            }],
+            atomic: true,
+            write_capability: String::new(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(untyped_err.code, ErrorCode::InvalidRequest);
+
+    // Verify DB rows remained 100% untouched
+    let conn = Connection::open(&data_db).unwrap();
+    let (title, ver): (String, i64) = conn
+        .query_row("SELECT title, version FROM docs WHERE id = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(title, "Orig");
+    assert_eq!(ver, 1);
+}
