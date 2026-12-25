@@ -1,0 +1,276 @@
+import React from 'react';
+
+export interface IconProps {
+  size?: number;
+  className?: string;
+}
+
+const baseProps = (size: number, className?: string): React.SVGProps<SVGSVGElement> => ({
+  width: size,
+  height: size,
+  viewBox: '0 0 24 24',
+  fill: 'none',
+  stroke: 'currentColor',
+  strokeWidth: 1.65,
+  strokeLinecap: 'round',
+  strokeLinejoin: 'round',
+  className,
+  'aria-hidden': true,
+});
+
+export const IconDatabase: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...baseProps(size, className)}>
+    <ellipse cx="12" cy="5" rx="9" ry="3" />
+    <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+    <path d="M3 12a9 3 0 0 0 18 0" />
+  </svg>
+);
+
+export const IconTable: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <path d="M3 9h18" />
+    <path d="M3 15h18" />
+    <path d="M9 3v18" />
+  </svg>
+);
+
+export const IconTerminal: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <polyline points="4 17 10 11 4 5" />
+    <line x1="12" y1="19" x2="20" y2="19" />
+  </svg>
+);
+
+export const IconColumns: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <path d="M9 3v18" />
+    <path d="M15 3v18" />
+  </svg>
+);
+
+export const IconKey: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg {...baseProps(size, className)}>
+    <circle cx="7.5" cy="15.5" r="4.5" />
+    <path d="m21 2-9.6 9.6" />
+    <path d="m15.5 7.5 3 3L22 7l-3-3" />
+  </svg>
+);
+
+export const IconLock: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="3" y="11" width="18" height="11" rx="2" />
+    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+  </svg>
+);
+
+export const IconUnlock: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="3" y="11" width="18" height="11" rx="2" />
+    <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+  </svg>
+);
+
+export const IconSearch: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <circle cx="11" cy="11" r="8" />
+    <path d="m21 21-4.3-4.3" />
+  </svg>
+);
+
+export const IconPlus: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M12 5v14" />
+    <path d="M5 12h14" />
+  </svg>
+);
+
+export const IconRefresh: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M3 12a9 9 0 0 1 15.5-6.3L21 8" />
+    <path d="M21 3v5h-5" />
+    <path d="M21 12a9 9 0 0 1-15.5 6.3L3 16" />
+    <path d="M8 16H3v5" />
+  </svg>
+);
+
+export const IconPlay: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <polygon points="6 3 20 12 6 21 6 3" />
+  </svg>
+);
+
+export const IconSquare: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="4" y="4" width="16" height="16" rx="2" />
+  </svg>
+);
+
+export const IconTrash: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M3 6h18" />
+    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+    <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+  </svg>
+);
+
+export const IconCopy: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="9" y="9" width="13" height="13" rx="2" />
+    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+  </svg>
+);
+
+export const IconCheck: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <polyline points="20 6 9 17 4 12" />
+  </svg>
+);
+
+export const IconX: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M18 6 6 18" />
+    <path d="m6 6 12 12" />
+  </svg>
+);
+
+export const IconSun: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2" />
+    <path d="M12 20v2" />
+    <path d="m4.93 4.93 1.41 1.41" />
+    <path d="m17.66 17.66 1.41 1.41" />
+    <path d="M2 12h2" />
+    <path d="M20 12h2" />
+    <path d="m6.34 17.66-1.41 1.41" />
+    <path d="m19.07 4.93-1.41 1.41" />
+  </svg>
+);
+
+export const IconMoon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+  </svg>
+);
+
+export const IconTransfer: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m17 2 4 4-4 4" />
+    <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
+    <path d="m7 22-4-4 4-4" />
+    <path d="M21 13v1a4 4 0 0 1-4 4H3" />
+  </svg>
+);
+
+export const IconHistory: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+    <path d="M3 3v5h5" />
+    <path d="M12 7v5l4 2" />
+  </svg>
+);
+
+export const IconChevronRight: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m9 18 6-6-6-6" />
+  </svg>
+);
+
+export const IconChevronDown: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m6 9 6 6 6-6" />
+  </svg>
+);
+
+export const IconChevronLeft: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m15 18-6-6 6-6" />
+  </svg>
+);
+
+export const IconPanelRight: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <path d="M15 3v18" />
+  </svg>
+);
+
+export const IconActivity: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+  </svg>
+);
+
+export const IconZap: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+  </svg>
+);
+
+export const IconAlertTriangle: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+    <path d="M12 9v4" />
+    <path d="M12 17h.01" />
+  </svg>
+);
+
+export const IconFilter: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+  </svg>
+);
+
+export const IconRotateCcw: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+    <path d="M3 3v5h5" />
+  </svg>
+);
+
+export const IconFileCode: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+    <polyline points="14 2 14 8 20 8" />
+    <path d="m10 13-2 2 2 2" />
+    <path d="m14 17 2-2-2-2" />
+  </svg>
+);
+
+export const IconArrowUp: React.FC<IconProps> = ({ size = 11, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m18 15-6-6-6 6" />
+  </svg>
+);
+
+export const IconArrowDown: React.FC<IconProps> = ({ size = 11, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m6 9 6 6 6-6" />
+  </svg>
+);
+
+export const IconPlug: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M12 22v-5" />
+    <path d="M9 8V2" />
+    <path d="M15 8V2" />
+    <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+  </svg>
+);
+
+export const IconEdit: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+  </svg>
+);
+
+export const IconRivetMark: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <rect x="2.5" y="2.5" width="19" height="19" rx="5" fill="currentColor" fillOpacity="0.14" stroke="currentColor" strokeWidth="1.6" />
+    <circle cx="8.5" cy="8.5" r="1.5" fill="currentColor" />
+    <circle cx="15.5" cy="8.5" r="1.5" fill="currentColor" />
+    <path d="M8.5 15.5h7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+  </svg>
+);

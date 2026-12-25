@@ -1,4 +1,6 @@
 import React, { useMemo, useState } from 'react';
+import { IconAlertTriangle, IconPlay, IconSquare, IconTransfer, IconX } from '../components/Icons';
+import { CustomSelect } from '../components/Select';
 import {
   previewCsvFourState,
   type ConflictMode,
@@ -87,7 +89,6 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
   };
 
   const handleStage = (fileName: string, content: string) => {
-    // R4-02: Immediately clear any previous handle BEFORE starting async staging!
     onInvalidateImportHandle();
     setStagedCsvSnapshot(content);
     onStageImportFile(fileName, content);
@@ -95,23 +96,37 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
 
   return (
     <div className="rv-modal-backdrop" onClick={onClose}>
-      <div className="rv-command-palette rv-transfer-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="rv-command-palette rv-transfer-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`数据导入 / 导出 · ${tableName}`}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="rv-palette-header">
-          <span>数据导入 / 导出向导 · {tableName}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <IconTransfer size={14} />
+            <span>数据导入 / 导出 · {tableName}</span>
+          </span>
           <div className="rv-grid-toolbar-group">
-            <button
-              type="button"
-              className={`btn ${mode === 'import' ? 'btn-active' : ''}`}
-              onClick={() => setMode('import')}
-            >
-              导入 (RFC-4180)
-            </button>
-            <button
-              type="button"
-              className={`btn ${mode === 'export' ? 'btn-active' : ''}`}
-              onClick={() => setMode('export')}
-            >
-              原子导出
+            <div className="rv-segmented">
+              <button
+                type="button"
+                className={`rv-seg-btn ${mode === 'import' ? 'is-active' : ''}`}
+                onClick={() => setMode('import')}
+              >
+                导入 (RFC-4180)
+              </button>
+              <button
+                type="button"
+                className={`rv-seg-btn ${mode === 'export' ? 'is-active' : ''}`}
+                onClick={() => setMode('export')}
+              >
+                原子导出
+              </button>
+            </div>
+            <button type="button" className="rv-icon-btn-xs" onClick={onClose} aria-label="关闭">
+              <IconX size={14} />
             </button>
           </div>
         </div>
@@ -123,8 +138,8 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                 ? '已暂存导入 CSV 受控句柄（独立于导出目标；切换或编辑预览会立即作废旧句柄）'
                 : '已授权 Scoped 导出目标句柄（单次消费，独立于导入源文件，禁止跨表复用）'}
             </span>
-            <div className="rv-grid-toolbar-group">
-              <span className="rv-muted mono rv-truncate">
+            <div className="rv-grid-toolbar-group" style={{ justifyContent: 'space-between' }}>
+              <span className="rv-muted mono rv-truncate" style={{ maxWidth: 320 }}>
                 {mode === 'import'
                   ? isStaging
                     ? '正在暂存新 CSV 文件...'
@@ -132,7 +147,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                   : exportDestHandle ?? '尚未分配导出目标'}
               </span>
               {mode === 'import' ? (
-                <>
+                <div className="rv-grid-toolbar-group">
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -142,7 +157,6 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                       const file = e.target.files?.[0];
                       e.target.value = '';
                       if (!file) return;
-                      // R4-02: Invalidate previous handle synchronously the instant a new file is picked!
                       const readSeq = ++fileReadSeqRef.current;
                       setStagedCsvSnapshot(null);
                       onInvalidateImportHandle();
@@ -169,7 +183,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                   >
                     暂存下方 CSV
                   </button>
-                </>
+                </div>
               ) : (
                 <button
                   type="button"
@@ -185,18 +199,21 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
 
           {mode === 'import' ? (
             <>
-              <div className="rv-grid-toolbar-group">
+              <div className="rv-grid-toolbar-group" style={{ justifyContent: 'space-between' }}>
                 <label className="rv-inline-label">
                   <span>冲突策略</span>
-                  <select
-                    className="rv-select mono"
+                  <CustomSelect
+                    className="mono"
+                    style={{ width: 205 }}
+                    ariaLabel="冲突策略"
                     value={conflict}
-                    onChange={(e) => setConflict(e.target.value as ConflictMode)}
-                  >
-                    <option value="insert">INSERT (冲突报错)</option>
-                    <option value="upsert">UPSERT (仅更新显式列)</option>
-                    <option value="ignore">IGNORE (跳过冲突行)</option>
-                  </select>
+                    options={[
+                      { value: 'insert', label: 'INSERT (冲突报错)' },
+                      { value: 'upsert', label: 'UPSERT (仅更新显式列)' },
+                      { value: 'ignore', label: 'IGNORE (跳过冲突行)' },
+                    ]}
+                    onChange={(v) => setConflict(v as ConflictMode)}
+                  />
                 </label>
 
                 <label className="rv-inline-label">
@@ -205,29 +222,32 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                     checked={literalNullAsSqlNull}
                     onChange={(e) => setLiteralNullAsSqlNull(e.target.checked)}
                   />
-                  <span>将未加引号的 NULL 文本视为 SQL NULL</span>
+                  <span>未加引号的 NULL 视为 SQL NULL</span>
                 </label>
               </div>
 
               <label className="rv-field">
-                <span>四态预览样本（敏感邮箱/Token 自动脱敏预览）</span>
+                <span>四态预览样本（敏感邮箱 / Token 自动脱敏预览）</span>
                 <textarea
                   className="rv-sql-editor mono"
-                  style={{ height: 76 }}
+                  style={{ height: 84, resize: 'vertical', maxWidth: '100%' }}
                   value={sampleCsv}
                   onChange={(e) => handleSampleChange(e.target.value)}
-                  placeholder="可粘贴前几行 CSV 预览 Missing / NULL / Empty / Value 四态映射..."
+                  placeholder="选择本地 CSV 或直接粘贴样本，预览 Missing / NULL / Empty / Value 四态映射..."
                 />
               </label>
 
               {isImportStale && (
-                <div className="rv-error-banner mono">
-                  预览内容已修改，旧导入句柄已作废；请点击「暂存下方 CSV」后再执行导入
+                <div className="rv-warn-banner mono">
+                  <IconAlertTriangle size={13} />
+                  <span>预览内容已修改，旧导入句柄已作废；请点击「暂存下方 CSV」后再执行导入</span>
                 </div>
               )}
 
               {preview.parseError && (
-                <div className="rv-error-banner mono">{preview.parseError}</div>
+                <div className="rv-error-banner mono" style={{ borderRadius: 6 }}>
+                  {preview.parseError}
+                </div>
               )}
 
               {preview.rows.length > 0 && (
@@ -237,37 +257,42 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
               )}
 
               {errors.length > 0 && (
-                <div className="rv-error-banner mono">
+                <div className="rv-error-banner mono" style={{ borderRadius: 6 }}>
                   错误行 {errors[0]?.rowNumber}（{errors[0]?.errorCode}）：{errors[0]?.message}
                 </div>
               )}
             </>
           ) : (
-            <div className="rv-grid-toolbar-group">
-              <label className="rv-inline-label">
+            <div className="rv-form-row">
+              <div className="rv-field">
                 <span>导出格式</span>
-                <select
-                  className="rv-select mono"
+                <CustomSelect
+                  className="mono"
+                  style={{ width: '100%' }}
+                  ariaLabel="导出格式"
                   value={exportFormat}
-                  onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
-                >
-                  <option value="csv">CSV (RFC-4180)</option>
-                  <option value="json">JSON</option>
-                  <option value="sql">SQL INSERT</option>
-                </select>
-              </label>
+                  options={[
+                    { value: 'csv', label: 'CSV (RFC-4180)' },
+                    { value: 'json', label: 'JSON' },
+                    { value: 'sql', label: 'SQL INSERT' },
+                  ]}
+                  onChange={(v) => setExportFormat(v as ExportFormat)}
+                />
+              </div>
 
-              <label className="rv-inline-label">
+              <div className="rv-field">
                 <span>脱敏策略 (Rust MaskingPolicy)</span>
-                <select
-                  className="rv-select"
+                <CustomSelect
+                  style={{ width: '100%' }}
+                  ariaLabel="脱敏策略"
                   value={maskMode}
-                  onChange={(e) => setMaskMode(e.target.value as ExportMaskMode)}
-                >
-                  <option value="masked">默认强制脱敏 (推荐)</option>
-                  <option value="unmaskedAuthorized">明文导出 (需后端 WriteCapability)</option>
-                </select>
-              </label>
+                  options={[
+                    { value: 'masked', label: '默认强制脱敏（推荐）' },
+                    { value: 'unmaskedAuthorized', label: '明文导出（需后端 WriteCapability）' },
+                  ]}
+                  onChange={(v) => setMaskMode(v as ExportMaskMode)}
+                />
+              </div>
             </div>
           )}
 
@@ -276,7 +301,8 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
           <div className="rv-modal-actions">
             {isRunning && (
               <button type="button" className="btn btn-danger" onClick={onCancelTask}>
-                取消任务
+                <IconSquare size={11} />
+                <span>取消任务</span>
               </button>
             )}
             <button type="button" className="btn" onClick={onClose}>
@@ -297,7 +323,8 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                   })
                 }
               >
-                开始导入
+                <IconPlay size={12} />
+                <span>开始导入</span>
               </button>
             ) : (
               <button
@@ -313,7 +340,8 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                   })
                 }
               >
-                开始原子导出
+                <IconPlay size={12} />
+                <span>开始原子导出</span>
               </button>
             )}
           </div>

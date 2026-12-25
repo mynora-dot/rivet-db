@@ -1,4 +1,16 @@
 import React, { useMemo, useState } from 'react';
+import {
+  IconAlertTriangle,
+  IconColumns,
+  IconCopy,
+  IconKey,
+  IconPlay,
+  IconPlus,
+  IconTrash,
+  IconUnlock,
+  IconZap,
+} from '../components/Icons';
+import { toast } from '../components/Toast';
 import type { ColumnDraftDto, MigrationPlanDto } from '../ipc/query_v1';
 import type { CapabilityView } from '../store/security';
 import { evaluateMigrationExecutionGate } from './types';
@@ -16,6 +28,19 @@ export interface SchemaDesignerProps {
   onExecutePlan: (planId: string) => void;
   onRequestUnlockProd?: () => void;
 }
+
+const COMMON_SQL_TYPES = [
+  'INTEGER',
+  'BIGINT',
+  'TEXT',
+  'VARCHAR(255)',
+  'DECIMAL(18,2)',
+  'NUMERIC',
+  'BOOLEAN',
+  'TIMESTAMP',
+  'JSONB',
+  'BLOB',
+];
 
 export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
   connId,
@@ -54,6 +79,7 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
         nullable: true,
         isPrimaryKey: false,
         autoIncrement: false,
+        defaultExpr: null,
       },
     ]);
   };
@@ -62,112 +88,196 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
     onChangeColumns(columns.filter((_, i) => i !== idx));
   };
 
+  const copyAllDdl = () => {
+    if (!plan || plan.statements.length === 0) return;
+    const text = plan.statements.map((s) => s.sql).join('\n\n');
+    void navigator.clipboard
+      ?.writeText(text)
+      .then(() => toast.success('已复制全部 DDL 语句'))
+      .catch(() => toast.warn('无法访问系统剪贴板'));
+  };
+
   return (
     <div className="rv-sql-workspace">
       <div className="rv-sql-toolbar">
         <div className="rv-grid-toolbar-group">
-          <strong>表结构设计器 · {tableName}</strong>
-          <span className="rv-muted mono">Gen #{generation}</span>
+          <IconColumns size={14} />
+          <strong>{tableName}</strong>
+          <span className="rv-muted mono">· {columns.length} 列 · Gen #{generation}</span>
         </div>
         <div className="rv-grid-toolbar-group">
           <button type="button" className="btn" onClick={handleAddColumn}>
-            新增字段
+            <IconPlus size={13} />
+            <span>新增字段</span>
           </button>
           <button type="button" className="btn btn-primary" onClick={onRunDryRun}>
-            Dry-Run 生成迁移计划
+            <IconZap size={13} />
+            <span>Dry-Run 生成迁移计划</span>
           </button>
         </div>
       </div>
 
       <div className="rv-history-list">
-        {columns.map((col, idx) => (
-          <div key={`${col.name}-${idx}`} className="rv-history-item">
-            <div className="rv-grid-toolbar-group">
-              <input
-                className="rv-input mono"
-                value={col.name}
-                onChange={(e) => {
-                  const next = [...columns];
-                  next[idx] = { ...col, name: e.target.value };
-                  onChangeColumns(next);
-                }}
-              />
-              <input
-                className="rv-input mono"
-                value={col.dataType}
-                onChange={(e) => {
-                  const next = [...columns];
-                  next[idx] = { ...col, dataType: e.target.value };
-                  onChangeColumns(next);
-                }}
-              />
-              <label className="rv-inline-label">
-                <input
-                  type="checkbox"
-                  checked={col.isPrimaryKey}
-                  onChange={(e) => {
-                    const next = [...columns];
-                    next[idx] = {
-                      ...col,
-                      isPrimaryKey: e.target.checked,
-                      nullable: e.target.checked ? false : col.nullable,
-                    };
-                    onChangeColumns(next);
-                  }}
-                />
-                <span>PK</span>
-              </label>
-              <label className="rv-inline-label">
-                <input
-                  type="checkbox"
-                  checked={!col.nullable}
-                  disabled={col.isPrimaryKey}
-                  onChange={(e) => {
-                    const next = [...columns];
-                    next[idx] = { ...col, nullable: !e.target.checked };
-                    onChangeColumns(next);
-                  }}
-                />
-                <span>NOT NULL</span>
-              </label>
-              <button type="button" className="btn btn-danger" onClick={() => handleRemoveColumn(idx)}>
-                删除
-              </button>
-            </div>
-          </div>
-        ))}
+        <datalist id="rv-sql-types">
+          {COMMON_SQL_TYPES.map((t) => (
+            <option key={t} value={t} />
+          ))}
+        </datalist>
+
+        <table className="rv-schema-table">
+          <thead>
+            <tr>
+              <th style={{ width: '28%' }}>字段名</th>
+              <th style={{ width: '24%' }}>数据类型</th>
+              <th style={{ width: '24%' }}>默认值 (DEFAULT)</th>
+              <th style={{ width: 64, textAlign: 'center' }}>PK</th>
+              <th style={{ width: 88, textAlign: 'center' }}>NOT NULL</th>
+              <th style={{ width: 60, textAlign: 'center' }}>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {columns.length === 0 ? (
+              <tr>
+                <td colSpan={6} style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}>
+                  暂无字段，点击右上角「新增字段」开始设计表结构
+                </td>
+              </tr>
+            ) : (
+              columns.map((col, idx) => (
+                <tr key={idx}>
+                  <td>
+                    <input
+                      className="rv-input mono"
+                      style={{ width: '100%' }}
+                      value={col.name}
+                      onChange={(e) => {
+                        const next = [...columns];
+                        next[idx] = { ...col, name: e.target.value };
+                        onChangeColumns(next);
+                      }}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      className="rv-input rv-input-datalist mono"
+                      style={{ width: '100%' }}
+                      list="rv-sql-types"
+                      value={col.dataType}
+                      onChange={(e) => {
+                        const next = [...columns];
+                        next[idx] = { ...col, dataType: e.target.value };
+                        onChangeColumns(next);
+                      }}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      className="rv-input mono"
+                      style={{ width: '100%' }}
+                      placeholder="NULL"
+                      value={col.defaultExpr ?? ''}
+                      onChange={(e) => {
+                        const next = [...columns];
+                        next[idx] = {
+                          ...col,
+                          defaultExpr: e.target.value.trim() ? e.target.value : null,
+                        };
+                        onChangeColumns(next);
+                      }}
+                    />
+                  </td>
+                  <td style={{ textAlign: 'center' }}>
+                    <label className="rv-inline-label" style={{ justifyContent: 'center' }}>
+                      <input
+                        type="checkbox"
+                        checked={col.isPrimaryKey}
+                        aria-label={`${col.name} 主键`}
+                        onChange={(e) => {
+                          const next = [...columns];
+                          next[idx] = {
+                            ...col,
+                            isPrimaryKey: e.target.checked,
+                            nullable: e.target.checked ? false : col.nullable,
+                          };
+                          onChangeColumns(next);
+                        }}
+                      />
+                      {col.isPrimaryKey && <IconKey size={11} className="rv-th-pk-icon" />}
+                    </label>
+                  </td>
+                  <td style={{ textAlign: 'center' }}>
+                    <input
+                      type="checkbox"
+                      checked={!col.nullable}
+                      disabled={col.isPrimaryKey}
+                      aria-label={`${col.name} 非空`}
+                      onChange={(e) => {
+                        const next = [...columns];
+                        next[idx] = { ...col, nullable: !e.target.checked };
+                        onChangeColumns(next);
+                      }}
+                    />
+                  </td>
+                  <td style={{ textAlign: 'center' }}>
+                    <button
+                      type="button"
+                      className="rv-icon-btn"
+                      title="删除该字段"
+                      onClick={() => handleRemoveColumn(idx)}
+                    >
+                      <IconTrash size={13} />
+                    </button>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
 
         {plan && (
-          <div className="rv-history-item">
-            <div className="rv-history-meta mono">
-              <span>Plan {plan.planId.slice(0, 8)}</span>
-              <span>
-                {plan.sourceEngine} → {plan.targetEngine}
-              </span>
-              <span>{plan.executable ? 'EXECUTABLE' : 'REPORT ONLY (跨引擎禁止执行)'}</span>
+          <div className="rv-history-item" style={{ gap: 10 }}>
+            <div className="rv-palette-header" style={{ padding: '0 0 8px', borderBottom: '1px solid var(--border-subtle)' }}>
+              <div className="rv-history-meta mono">
+                <span className="rv-status-pill rv-status-completed">PLAN {plan.planId.slice(0, 8)}</span>
+                <span>{plan.sourceEngine} → {plan.targetEngine}</span>
+                <span className={plan.executable ? 'ok' : 'warn'}>
+                  {plan.executable ? 'EXECUTABLE' : 'REPORT ONLY (跨引擎禁止执行)'}
+                </span>
+              </div>
+              {plan.statements.length > 0 && (
+                <button type="button" className="btn" onClick={copyAllDdl}>
+                  <IconCopy size={12} />
+                  <span>复制 DDL</span>
+                </button>
+              )}
             </div>
 
             {plan.warnings.map((w, i) => (
               <div
                 key={`${w.code}-${i}`}
-                className={`rv-error-banner mono ${w.severity === 'danger' ? 'danger' : ''}`}
+                className={w.severity === 'danger' ? 'rv-error-banner mono' : 'rv-warn-banner mono'}
               >
-                [{w.severity.toUpperCase()} · {w.code}] {w.message}
+                <IconAlertTriangle size={13} />
+                <span>[{w.severity.toUpperCase()} · {w.code}] {w.message}</span>
               </div>
             ))}
 
-            {plan.statements.map((st, i) => (
-              <div key={i} className="rv-history-item">
-                <div className="rv-history-meta mono">
-                  <span>{st.lockImpact}</span>
-                  {st.destructive && <span className="danger">DESTRUCTIVE</span>}
-                  {st.commentedOut && <span className="warn">COMMENTED BY DEFAULT</span>}
+            {plan.statements.length === 0 ? (
+              <div className="rv-muted mono">无结构差异，无需生成 DDL 语句。</div>
+            ) : (
+              plan.statements.map((st, i) => (
+                <div key={i} className="rv-ddl-block">
+                  <div className="rv-history-meta mono">
+                    <span>锁影响: {st.lockImpact}</span>
+                    {st.destructive && <span className="danger">DESTRUCTIVE</span>}
+                    {st.commentedOut && <span className="warn">COMMENTED BY DEFAULT</span>}
+                  </div>
+                  <pre className="rv-history-sql mono" style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
+                    {st.sql}
+                  </pre>
                 </div>
-                <pre className="rv-history-sql mono" style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
-                  {st.sql}
-                </pre>
-              </div>
-            ))}
+              ))
+            )}
 
             {gate?.requiresDestructiveConfirm && (
               <label className="rv-field">
@@ -182,16 +292,12 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
             )}
 
             {gate?.reason === 'CAPABILITY_REQUIRED_OR_EXPIRED' && (
-              <div className="rv-error-banner mono">
-                生产环境 DDL 需要有效的后端 WriteCapability (ddl scope)；当前能力已过期或未授权。
+              <div className="rv-error-banner mono" style={{ justifyContent: 'space-between', borderRadius: 6 }}>
+                <span>生产环境 DDL 需要有效的后端 WriteCapability（ddl scope）</span>
                 {onRequestUnlockProd && (
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ marginLeft: 8 }}
-                    onClick={onRequestUnlockProd}
-                  >
-                    申请生产临时解锁
+                  <button type="button" className="btn" onClick={onRequestUnlockProd}>
+                    <IconUnlock size={12} />
+                    <span>申请生产临时解锁</span>
                   </button>
                 )}
               </div>
@@ -204,7 +310,8 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
                 disabled={!gate?.canExecute}
                 onClick={() => onExecutePlan(plan.planId)}
               >
-                执行迁移计划（由 Rust 再次校验 Guard 与 Capability）
+                <IconPlay size={12} />
+                <span>执行迁移计划</span>
               </button>
             </div>
           </div>

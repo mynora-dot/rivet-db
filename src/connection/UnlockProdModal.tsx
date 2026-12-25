@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import { IconAlertTriangle, IconUnlock, IconX } from '../components/Icons';
+import { toast } from '../components/Toast';
 import { formatIpcError, unlockProdConnection } from '../ipc/query_v1';
 import { useWorkspaceStore } from '../store/workspace';
 
@@ -10,11 +12,6 @@ export interface UnlockProdModalProps {
   onClose: () => void;
 }
 
-/**
- * UI surface for requesting a backend-issued `WriteCapability`.
- * Never grants write permissions locally; submits ticket + reason + reauth + explicit scopes
- * to Rust `conn_unlock_prod`.
- */
 export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
   connId,
   connName,
@@ -66,6 +63,7 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
       });
       applyBackendCapability(resp);
       setReauthToken('');
+      toast.warn(`PROD 已临时解锁 15 分钟（审计 ${resp.auditId.slice(0, 8)}）`);
       onClose();
     } catch (err) {
       setError(formatIpcError(err));
@@ -78,26 +76,51 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
     <div className="rv-modal-backdrop" onClick={onClose}>
       <form
         className="rv-command-palette"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`生产环境临时解锁 · ${connName}`}
         onClick={(e) => e.stopPropagation()}
         onSubmit={(e) => void handleSubmit(e)}
       >
         <div className="rv-palette-header">
-          <span>生产环境临时解锁（{connName} · Gen #{generation}）</span>
-          <kbd className="mono">Esc</kbd>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <IconUnlock size={14} className="warn" />
+            <span>生产环境临时解锁 · {connName}</span>
+          </span>
+          <button type="button" className="rv-icon-btn-xs" onClick={onClose} aria-label="关闭">
+            <IconX size={14} />
+          </button>
         </div>
         <div className="rv-modal-body">
-          <div className="rv-muted">
-            将由 Rust Core 校验 OS Keyring 与代次并签发最长 15 分钟的单调时钟写能力；到期、断线或重连自动复锁。
+          <div className="rv-warn-banner">
+            <IconAlertTriangle size={14} />
+            <span>
+              由 Rust 内核校验 OS Keyring 与代次（Gen #{generation}），签发最长 15 分钟的单调时钟写能力并写入 AEAD 审计；到期或重连自动复锁。
+            </span>
           </div>
-          <label className="rv-field">
-            <span>工单编号（≥ 3 字符）</span>
-            <input
-              className="rv-input mono"
-              value={ticket}
-              onChange={(e) => setTicket(e.target.value)}
-              placeholder="例如 INC-2026-8841"
-            />
-          </label>
+
+          <div className="rv-form-row">
+            <label className="rv-field">
+              <span>工单编号（≥ 3 字符）</span>
+              <input
+                className="rv-input mono"
+                value={ticket}
+                onChange={(e) => setTicket(e.target.value)}
+                placeholder="INC-2026-8841"
+              />
+            </label>
+            <label className="rv-field">
+              <span>二次认证口令 / 令牌</span>
+              <input
+                className="rv-input mono"
+                type="password"
+                value={reauthToken}
+                onChange={(e) => setReauthToken(e.target.value)}
+                placeholder="输入二次认证凭证"
+              />
+            </label>
+          </div>
+
           <label className="rv-field">
             <span>操作理由（≥ 3 字符）</span>
             <input
@@ -107,19 +130,10 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
               placeholder="简述本次生产变更原因"
             />
           </label>
-          <label className="rv-field">
-            <span>二次认证口令 / 令牌</span>
-            <input
-              className="rv-input mono"
-              type="password"
-              value={reauthToken}
-              onChange={(e) => setReauthToken(e.target.value)}
-              placeholder="输入系统二次认证凭证"
-            />
-          </label>
+
           <div className="rv-field">
             <span>最小权限范围（Scopes）</span>
-            <div className="rv-grid-toolbar-group" style={{ flexWrap: 'wrap' }}>
+            <div className="rv-grid-toolbar-group" style={{ gap: 12, paddingTop: 2 }}>
               <label className="rv-inline-label">
                 <input type="checkbox" checked={gridWrite} onChange={(e) => setGridWrite(e.target.checked)} />
                 <span>网格写回</span>
@@ -146,13 +160,16 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
               </label>
             </div>
           </div>
-          {error && <div className="rv-error-banner mono">{error}</div>}
+
+          {error && <div className="rv-error-banner mono" style={{ borderRadius: 6 }}>{error}</div>}
+
           <div className="rv-modal-actions">
             <button type="button" className="btn" onClick={onClose}>
               取消
             </button>
             <button type="submit" className="btn btn-primary" disabled={!canSubmit}>
-              {submitting ? '校验中...' : '申请 15 分钟写能力'}
+              <IconUnlock size={13} />
+              <span>{submitting ? '校验中...' : '申请 15 分钟写能力'}</span>
             </button>
           </div>
         </div>

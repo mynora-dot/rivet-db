@@ -1,7 +1,20 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import {
+  IconFileCode,
+  IconHistory,
+  IconLock,
+  IconPlay,
+  IconSquare,
+  IconTable,
+  IconUnlock,
+  IconZap,
+} from '../components/Icons';
+import { CustomSelect } from '../components/Select';
+import { toast } from '../components/Toast';
 import {
   ackQueryV1,
   cancelQueryV1,
+  formatIpcError,
   QUERY_PROTOCOL_VERSION,
   startQueryV1,
 } from '../ipc/query_v1';
@@ -21,6 +34,74 @@ export interface SqlConsoleProps {
   executeSignal?: number;
 }
 
+const SQL_KEYWORDS = new Set([
+  'SELECT', 'FROM', 'WHERE', 'ORDER', 'BY', 'GROUP', 'HAVING', 'LIMIT', 'OFFSET',
+  'JOIN', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'FULL', 'CROSS', 'ON', 'AS', 'AND',
+  'OR', 'NOT', 'IN', 'IS', 'NULL', 'ASC', 'DESC', 'DISTINCT', 'UNION', 'ALL',
+  'WITH', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'INSERT', 'INTO', 'VALUES',
+  'UPDATE', 'SET', 'DELETE', 'CREATE', 'ALTER', 'DROP', 'TABLE', 'INDEX', 'VIEW',
+  'EXPLAIN', 'QUERY', 'PLAN', 'PRAGMA', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX',
+  'COALESCE', 'CAST', 'LIKE', 'BETWEEN', 'EXISTS',
+]);
+
+function renderHighlightedSql(sql: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  const tokenRegex = /(--[^\n]*|'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = tokenRegex.exec(sql)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(sql.slice(lastIndex, match.index));
+    }
+    const tok = match[0];
+    if (tok.startsWith('--')) {
+      nodes.push(
+        <span key={key++} className="rv-tok-com">
+          {tok}
+        </span>,
+      );
+    } else if (tok.startsWith("'")) {
+      nodes.push(
+        <span key={key++} className="rv-tok-str">
+          {tok}
+        </span>,
+      );
+    } else if (/^\d/.test(tok)) {
+      nodes.push(
+        <span key={key++} className="rv-tok-num">
+          {tok}
+        </span>,
+      );
+    } else if (SQL_KEYWORDS.has(tok.toUpperCase())) {
+      nodes.push(
+        <span key={key++} className="rv-tok-kw">
+          {tok}
+        </span>,
+      );
+    } else {
+      nodes.push(tok);
+    }
+    lastIndex = match.index + tok.length;
+  }
+
+  if (lastIndex < sql.length) {
+    nodes.push(sql.slice(lastIndex));
+  }
+  // Ensure trailing newline keeps scroll height aligned with textarea
+  nodes.push('\n');
+  return nodes;
+}
+
+function formatBasicSql(raw: string): string {
+  const collapsed = raw.trim().replace(/\s+/g, ' ');
+  if (!collapsed) return raw;
+  return collapsed
+    .replace(/\b(SELECT|FROM|WHERE|LEFT JOIN|RIGHT JOIN|INNER JOIN|JOIN|GROUP BY|ORDER BY|HAVING|LIMIT|OFFSET|UNION ALL|UNION)\b/gi, (m) => `\n${m.toUpperCase()}`)
+    .replace(/^\n/, '');
+}
+
 export const SqlConsole: React.FC<SqlConsoleProps> = ({
   tab,
   generation,
@@ -29,6 +110,10 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 }) => {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
   const [subTab, setSubTab] = useState<'results' | 'history'>('results');
+  const [editorHeight, setEditorHeight] = useState(190);
+  const [elapsedMs, setElapsedMs] = useState<number | null>(null);
+  const highlightRef = useRef<HTMLPreElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
 
   const updateTabSql = useWorkspaceStore((s) => s.updateTabSql);
   const beginTaskStart = useWorkspaceStore((s) => s.beginTaskStart);
@@ -44,6 +129,13 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
   const isRunning = activeTask?.status === 'Running' || activeTask?.status === 'Cancelling';
 
+  const lineNumbers = useMemo(() => {
+    const count = Math.max(1, tab.sqlText.split('\n').length);
+    return Array.from({ length: count }, (_, i) => i + 1);
+  }, [tab.sqlText]);
+
+  const highlightedNodes = useMemo(() => renderHighlightedSql(tab.sqlText), [tab.sqlText]);
+
   const executeQuery = useCallback(async () => {
     const sql = tab.sqlText.trim();
     if (!sql) return;
@@ -51,6 +143,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     const redacted = redactSqlForHistory(sql);
     if (!beginTaskStart(tab.id)) return;
     setTabError(tab.id, null);
+    setSubTab('results');
+    const t0 = performance.now();
 
     const finalizeEvent = (event: import('../ipc/query_v1').QueryStreamEventV1) => {
       if (event.event === 'chunk') {
@@ -63,6 +157,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           ackSeq: event.seq,
         }).catch(() => {});
       } else if (event.event === 'terminal') {
+        setElapsedMs(Math.max(1, Math.round(performance.now() - t0)));
         recordHistory({
           connId: tab.connId,
           generation: event.connGeneration,
@@ -114,7 +209,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         }
       }
     } catch (err) {
-      const msg = typeof err === 'object' && err && 'message' in err ? String((err as { message: unknown }).message) : String(err);
+      const msg = formatIpcError(err);
+      setElapsedMs(Math.max(1, Math.round(performance.now() - t0)));
       setTabError(tab.id, msg);
       recordHistory({
         connId: tab.connId,
@@ -152,13 +248,30 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         ownerId: activeTask.ownerId,
         reason: 'cancelled by SQL console user',
       });
+      toast.warn('已发送 SQL 查询取消信号');
     } catch (err) {
-      setTabError(tab.id, String(err));
+      setTabError(tab.id, formatIpcError(err));
     }
   }, [activeTask, setTabError, tab.id]);
 
   const handlePageSizeChange = (size: PageSize) => {
     setPageState((prev) => ({ ...prev, limit: size }));
+  };
+
+  const handleResizeMouseDown = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startHeight = editorHeight;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.min(440, Math.max(100, startHeight + (ev.clientY - startY)));
+      setEditorHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
   };
 
   const lastExecSignalRef = React.useRef(executeSignal);
@@ -179,52 +292,145 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             type="button"
             className="btn btn-primary"
             disabled={isRunning}
+            title="运行 SQL 查询 (Ctrl+Enter)"
             onClick={() => void executeQuery()}
           >
-            运行 (Ctrl+Enter)
+            <IconPlay size={12} />
+            <span>运行</span>
           </button>
+          {isRunning && (
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => void cancelRunning()}
+            >
+              <IconSquare size={11} />
+              <span>取消</span>
+            </button>
+          )}
           <button
             type="button"
-            className="btn btn-danger"
-            disabled={!isRunning}
-            onClick={() => void cancelRunning()}
+            className="btn"
+            onClick={() => {
+              updateTabSql(tab.id, formatBasicSql(tab.sqlText));
+              toast.info('已格式化 SQL');
+            }}
+            title="格式化 SQL"
           >
-            取消
+            <IconFileCode size={13} />
+            <span>格式化</span>
           </button>
-          <span className="rv-muted mono">
-            {readOnly ? '只读保护已启用 (Rust SQL Guard)' : '读写会话'} · Gen #{generation}
-          </span>
+          <CustomSelect
+            style={{ width: 136 }}
+            ariaLabel="快捷 SQL 模板"
+            value=""
+            placeholder="快捷模板"
+            options={[
+              {
+                value:
+                  'SELECT id, snowflake_id, amount_val, payload\nFROM spike_records\nORDER BY id ASC\nLIMIT 100;',
+                label: '雪花 ID 精确查询 (100 行)',
+              },
+              {
+                value:
+                  'SELECT COUNT(*) AS total_rows,\n       MIN(id) AS min_id,\n       MAX(id) AS max_id\nFROM spike_records;',
+                label: '行数与主键边界统计',
+              },
+              {
+                value:
+                  'EXPLAIN QUERY PLAN\nSELECT id, snowflake_id, amount_val\nFROM spike_records\nWHERE id > 50000\nORDER BY id ASC\nLIMIT 50;',
+                label: 'EXPLAIN QUERY PLAN 执行计划',
+              },
+            ]}
+            onChange={(tpl) => {
+              if (!tpl) return;
+              updateTabSql(tab.id, tpl);
+            }}
+          />
         </div>
 
-        <div className="rv-grid-toolbar-group">
-          <button
-            type="button"
-            className={`btn ${subTab === 'results' ? 'btn-active' : ''}`}
-            onClick={() => setSubTab('results')}
+        <span className="rv-muted mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          {readOnly ? <IconLock size={12} /> : <IconUnlock size={12} />}
+          <span>{readOnly ? 'Rust SQL Guard 只读' : '读写会话'}</span>
+          {elapsedMs !== null && <span>· {elapsedMs} ms</span>}
+        </span>
+      </div>
+
+      <div className="rv-sql-editor-shell" style={{ height: editorHeight }}>
+        <div ref={gutterRef} className="rv-sql-gutter mono">
+          {lineNumbers.map((n) => (
+            <div key={n}>{n}</div>
+          ))}
+        </div>
+        <div className="rv-sql-editor-layer">
+          <pre
+            ref={highlightRef}
+            className="rv-sql-highlight"
+            aria-hidden="true"
           >
-            结果集 ({tab.result.totalRows.toLocaleString()})
-          </button>
-          <button
-            type="button"
-            className={`btn ${subTab === 'history' ? 'btn-active' : ''}`}
-            onClick={() => setSubTab('history')}
-          >
-            脱敏历史 ({history.length})
-          </button>
+            {highlightedNodes}
+          </pre>
+          <textarea
+            className="rv-sql-textarea"
+            data-rivet-sql-editor="true"
+            value={tab.sqlText}
+            onChange={(e) => updateTabSql(tab.id, e.target.value)}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              if (gutterRef.current) {
+                gutterRef.current.scrollTop = el.scrollTop;
+              }
+              if (highlightRef.current) {
+                highlightRef.current.scrollTop = el.scrollTop;
+                highlightRef.current.scrollLeft = el.scrollLeft;
+              }
+            }}
+            spellCheck={false}
+            wrap="off"
+            placeholder="输入 SQL 查询（如 SELECT id, snowflake_id, amount_val FROM spike_records LIMIT 100）..."
+          />
         </div>
       </div>
 
-      <textarea
-        className="rv-sql-editor mono"
-        data-rivet-sql-editor="true"
-        value={tab.sqlText}
-        onChange={(e) => updateTabSql(tab.id, e.target.value)}
-        spellCheck={false}
-        placeholder="输入只读 SQL（如 SELECT id, snowflake_id, amount_val FROM spike_records LIMIT 500）..."
+      <div
+        className="rv-split-handle"
+        onMouseDown={handleResizeMouseDown}
+        title="拖拽调整 SQL 编辑器高度"
       />
 
+      <div className="rv-sql-result-bar">
+        <div className="rv-segmented">
+          <button
+            type="button"
+            className={`rv-seg-btn ${subTab === 'results' ? 'is-active' : ''}`}
+            onClick={() => setSubTab('results')}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <IconTable size={12} />
+              结果集 ({tab.result.totalRows.toLocaleString()})
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`rv-seg-btn ${subTab === 'history' ? 'is-active' : ''}`}
+            onClick={() => setSubTab('history')}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <IconHistory size={12} />
+              脱敏历史 ({history.length})
+            </span>
+          </button>
+        </div>
+        <span className="rv-muted mono" style={{ fontSize: 11 }}>
+          快捷键：Ctrl+Enter 运行
+        </span>
+      </div>
+
       {tab.result.lastError && (
-        <div className="rv-error-banner mono">Error: {tab.result.lastError}</div>
+        <div className="rv-error-banner mono">
+          <IconZap size={13} />
+          <span>{tab.result.lastError}</span>
+        </div>
       )}
 
       <div className="rv-sql-output">
@@ -244,7 +450,15 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               <div className="rv-grid-empty">尚无执行历史（历史仅保存脱敏语句与哈希）</div>
             ) : (
               history.map((item) => (
-                <div key={item.id} className="rv-history-item">
+                <div
+                  key={item.id}
+                  className="rv-history-item is-clickable"
+                  title="点击回填到当前 SQL 编辑器"
+                  onClick={() => {
+                    updateTabSql(tab.id, item.sqlRedacted);
+                    toast.info('已将脱敏 SQL 回填到编辑器');
+                  }}
+                >
                   <div className="rv-history-meta mono">
                     <span className={`rv-status-pill rv-status-${item.status}`}>{item.status}</span>
                     <span>{item.statementHash}</span>

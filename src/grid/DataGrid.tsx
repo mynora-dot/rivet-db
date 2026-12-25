@@ -1,7 +1,21 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useTable } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import type { ValueEnvelopeV2 } from '../ipc/query_v1';
+import {
+  IconArrowDown,
+  IconArrowUp,
+  IconChevronLeft,
+  IconChevronRight,
+  IconCopy,
+  IconKey,
+  IconPanelRight,
+  IconRefresh,
+  IconSearch,
+  IconTrash,
+} from '../components/Icons';
+import { CustomSelect } from '../components/Select';
+import { toast } from '../components/Toast';
+import type { SchemaColumnDto, ValueEnvelopeV2 } from '../ipc/query_v1';
 import { buildGridColumns, GRID_FEATURES, type GridFeatures, type GridRowRecord } from './columns';
 import {
   ALLOWED_PAGE_SIZES,
@@ -13,10 +27,20 @@ import { formatEnvelopeForGrid } from './masking';
 
 export interface DataGridProps {
   columns: string[];
+  columnMeta?: SchemaColumnDto[];
   rows: ValueEnvelopeV2[][];
   totalRows: number;
   pageState: KeysetPageState;
   isLoading: boolean;
+  editable?: boolean;
+  stagedEdits?: Record<string, ValueEnvelopeV2>;
+  stagedDeletes?: Set<number>;
+  selectedRowIndex?: number | null;
+  inspectorOpen?: boolean;
+  onToggleInspector?: () => void;
+  onSelectRow?: (rowIndex: number) => void;
+  onStageCellEdit?: (rowIndex: number, colIndex: number, nextRaw: string, isNull: boolean) => void;
+  onToggleStageDelete?: (rowIndex: number) => void;
   onChangePageSize: (size: PageSize) => void;
   onSortChange?: (column: string, direction: SortDirection) => void;
   onPrevPage?: () => void;
@@ -24,15 +48,35 @@ export interface DataGridProps {
   onRefresh?: () => void;
 }
 
-const ROW_HEIGHT = 30;
-const COL_MIN_WIDTH = 160;
+const ROW_HEIGHT = 31;
+const COL_MIN_WIDTH = 152;
+
+function compactTypeName(dataType: string): string {
+  const up = dataType.trim().toUpperCase();
+  if (!up) return '';
+  if (up.startsWith('INTEGER') || up === 'INT' || up === 'BIGINT') return up.slice(0, 6);
+  if (up.startsWith('CHARACTER VARYING') || up.startsWith('VARCHAR')) return 'VARCHAR';
+  if (up.startsWith('TIMESTAMP')) return 'TIMESTMP';
+  if (up.startsWith('NUMERIC') || up.startsWith('DECIMAL')) return 'DECIMAL';
+  return up.slice(0, 8);
+}
 
 export const DataGrid: React.FC<DataGridProps> = ({
   columns,
+  columnMeta,
   rows,
   totalRows,
   pageState,
   isLoading,
+  editable = false,
+  stagedEdits,
+  stagedDeletes,
+  selectedRowIndex = null,
+  inspectorOpen = false,
+  onToggleInspector,
+  onSelectRow,
+  onStageCellEdit,
+  onToggleStageDelete,
   onChangePageSize,
   onSortChange,
   onPrevPage,
@@ -40,11 +84,41 @@ export const DataGrid: React.FC<DataGridProps> = ({
   onRefresh,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [filterText, setFilterText] = useState('');
+  const [editingCell, setEditingCell] = useState<{
+    rowIndex: number;
+    colIndex: number;
+    draft: string;
+  } | null>(null);
 
-  const records = useMemo<GridRowRecord[]>(
-    () => rows.map((cells, rowIndex) => ({ rowIndex, cells })),
-    [rows],
-  );
+  const metaByName = useMemo(() => {
+    const map = new Map<string, SchemaColumnDto>();
+    for (const c of columnMeta ?? []) {
+      map.set(c.name, c);
+    }
+    return map;
+  }, [columnMeta]);
+
+  const records = useMemo<GridRowRecord[]>(() => {
+    const q = filterText.trim().toLowerCase();
+    const out: GridRowRecord[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const cells = rows[i]!;
+      if (!q) {
+        out.push({ rowIndex: i, cells });
+        continue;
+      }
+      const matched = cells.some((cell, cIdx) => {
+        const effective = stagedEdits?.[`${i}:${cIdx}`] ?? cell;
+        const formatted = formatEnvelopeForGrid(effective);
+        return formatted.text.toLowerCase().includes(q);
+      });
+      if (matched) {
+        out.push({ rowIndex: i, cells });
+      }
+    }
+    return out;
+  }, [filterText, rows, stagedEdits]);
 
   const columnDefs = useMemo(() => buildGridColumns(columns), [columns]);
 
@@ -67,7 +141,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const totalHeight = rowVirtualizer.getTotalSize();
   const gridTemplateColumns = useMemo(() => {
     const colCount = Math.max(columns.length, 1);
-    return `56px repeat(${colCount}, minmax(${COL_MIN_WIDTH}px, 1fr))`;
+    return `62px repeat(${colCount}, minmax(${COL_MIN_WIDTH}px, 1fr))`;
   }, [columns.length]);
 
   const handleHeaderClick = (colName: string) => {
@@ -77,27 +151,43 @@ export const DataGrid: React.FC<DataGridProps> = ({
     onSortChange(colName, nextDir);
   };
 
+  const commitInlineEdit = (asNull = false) => {
+    if (!editingCell || !onStageCellEdit) return;
+    onStageCellEdit(editingCell.rowIndex, editingCell.colIndex, editingCell.draft, asNull);
+    setEditingCell(null);
+  };
+
   return (
     <div className="rv-grid-shell">
       <div className="rv-grid-toolbar">
         <div className="rv-grid-toolbar-group">
+          <div className="rv-search-box" style={{ width: 170 }}>
+            <IconSearch size={12} />
+            <input
+              className="rv-search-input"
+              placeholder="筛选当前页..."
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+            />
+          </div>
           <span className="rv-muted mono">
-            已加载 {rows.length.toLocaleString()} / {totalRows.toLocaleString()} 行
+            {filterText.trim()
+              ? `${records.length} / ${rows.length} 行`
+              : `${rows.length.toLocaleString()} / ${totalRows.toLocaleString()} 行`}
           </span>
           <label className="rv-inline-label">
             <span>页大小</span>
-            <select
-              className="rv-select mono"
-              value={pageState.limit}
-              onChange={(e) => onChangePageSize(Number(e.target.value) as PageSize)}
-              aria-label="页大小"
-            >
-              {ALLOWED_PAGE_SIZES.map((sz) => (
-                <option key={sz} value={sz}>
-                  {sz}
-                </option>
-              ))}
-            </select>
+            <CustomSelect
+              className="mono"
+              style={{ width: 76 }}
+              ariaLabel="页大小"
+              value={String(pageState.limit)}
+              options={ALLOWED_PAGE_SIZES.map((sz) => ({
+                value: String(sz),
+                label: String(sz),
+              }))}
+              onChange={(v) => onChangePageSize(Number(v) as PageSize)}
+            />
           </label>
         </div>
 
@@ -107,20 +197,35 @@ export const DataGrid: React.FC<DataGridProps> = ({
             className="btn"
             disabled={isLoading || pageState.prevCursors.length === 0}
             onClick={onPrevPage}
+            title="上一页"
           >
-            上一页
+            <IconChevronLeft size={13} />
+            <span>上一页</span>
           </button>
           <button
             type="button"
             className="btn"
             disabled={isLoading || !pageState.nextCursor}
             onClick={onNextPage}
+            title="下一页"
           >
-            下一页
+            <span>下一页</span>
+            <IconChevronRight size={13} />
           </button>
           {onRefresh && (
             <button type="button" className="btn" disabled={isLoading} onClick={onRefresh}>
-              {isLoading ? '加载中...' : '刷新'}
+              <IconRefresh size={12} />
+              <span>{isLoading ? '加载中' : '刷新'}</span>
+            </button>
+          )}
+          {onToggleInspector && (
+            <button
+              type="button"
+              className={`rv-icon-btn ${inspectorOpen ? 'is-active' : ''}`}
+              onClick={onToggleInspector}
+              title={inspectorOpen ? '收起行详情抽屉' : '展开行详情抽屉'}
+            >
+              <IconPanelRight size={14} />
             </button>
           )}
         </div>
@@ -130,15 +235,17 @@ export const DataGrid: React.FC<DataGridProps> = ({
       <div ref={scrollRef} className="rv-grid-viewport" role="grid" aria-rowcount={tableRows.length}>
         <div
           className="rv-grid-inner"
-          style={{ minWidth: `${56 + Math.max(columns.length, 1) * COL_MIN_WIDTH}px` }}
+          style={{ minWidth: `${62 + Math.max(columns.length, 1) * COL_MIN_WIDTH}px` }}
         >
           <div className="rv-grid-header" style={{ gridTemplateColumns }} role="row">
             <div className="rv-grid-th rv-grid-rownum mono" role="columnheader">
-              #
+              <span>#</span>
             </div>
             {table.getHeaderGroups()[0]?.headers.map((header, idx) => {
               const colName = columns[idx] ?? header.id;
               const isSorted = pageState.sortColumn === colName;
+              const meta = metaByName.get(colName);
+              const shortType = meta?.dataType ? compactTypeName(meta.dataType) : '';
               return (
                 <button
                   key={header.id}
@@ -146,13 +253,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   className="rv-grid-th rv-grid-th-btn mono"
                   onClick={() => handleHeaderClick(colName)}
                   role="columnheader"
+                  title={`${colName}${meta?.dataType ? ` (${meta.dataType})` : ''}${meta?.isPrimaryKey ? ' · PRIMARY KEY' : ''}`}
                 >
-                  <span className="rv-truncate">{colName}</span>
-                  {isSorted && (
-                    <span className="rv-sort-indicator">
-                      {pageState.sortDirection === 'asc' ? 'ASC' : 'DESC'}
-                    </span>
-                  )}
+                  <span className="rv-th-left">
+                    {meta?.isPrimaryKey && <IconKey size={11} className="rv-th-pk-icon" />}
+                    <span className="rv-truncate">{colName}</span>
+                  </span>
+                  <span className="rv-th-left" style={{ gap: 4 }}>
+                    {shortType && <span className="rv-th-type">{shortType}</span>}
+                    {isSorted && (
+                      <span className="rv-sort-indicator">
+                        {pageState.sortDirection === 'asc' ? (
+                          <IconArrowUp size={11} />
+                        ) : (
+                          <IconArrowDown size={11} />
+                        )}
+                      </span>
+                    )}
+                  </span>
                 </button>
               );
             })}
@@ -160,18 +278,30 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
           {tableRows.length === 0 ? (
             <div className="rv-grid-empty">
-              {isLoading ? '正在通过 query_v1 流式读取数据...' : '暂无结果行'}
+              <span>
+                {isLoading
+                  ? '正在通过 query_v1 流式读取数据...'
+                  : filterText.trim()
+                    ? '当前页没有匹配筛选条件的行'
+                    : '暂无结果行'}
+              </span>
             </div>
           ) : (
             <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
               {virtualItems.map((vRow) => {
                 const row = tableRows[vRow.index];
                 if (!row) return null;
+                const origRowIdx = row.original.rowIndex;
+                const isSelected = selectedRowIndex === origRowIdx;
+                const isDeleted = Boolean(stagedDeletes?.has(origRowIdx));
                 return (
                   <div
                     key={row.id}
-                    className="rv-grid-row"
+                    className={`rv-grid-row ${isSelected ? 'is-selected' : ''} ${
+                      isDeleted ? 'is-staged-delete' : ''
+                    }`}
                     role="row"
+                    onClick={() => onSelectRow?.(origRowIdx)}
                     style={{
                       gridTemplateColumns,
                       height: `${vRow.size}px`,
@@ -179,21 +309,131 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     }}
                   >
                     <div className="rv-grid-td rv-grid-rownum mono" role="gridcell">
-                      {vRow.index + 1}
+                      <span>{origRowIdx + 1}</span>
+                      {editable && onToggleStageDelete && (
+                        <button
+                          type="button"
+                          className="rv-icon-btn-xs"
+                          title={isDeleted ? '撤销删除标记' : '标记删除此行'}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleStageDelete(origRowIdx);
+                          }}
+                        >
+                          <IconTrash size={11} />
+                        </button>
+                      )}
                     </div>
                     {row.original.cells.map((rawVal, colIdx) => {
-                      const formatted = formatEnvelopeForGrid(rawVal);
+                      const colName = columns[colIdx] ?? '';
+                      const meta = metaByName.get(colName);
+                      const stagedKey = `${origRowIdx}:${colIdx}`;
+                      const stagedVal = stagedEdits?.[stagedKey];
+                      const effectiveVal = stagedVal ?? rawVal;
+                      const isDirty = Boolean(stagedVal);
+                      const formatted = formatEnvelopeForGrid(effectiveVal);
+                      const cellEditable = editable && !isDeleted && !meta?.isPrimaryKey;
+                      const isEditing =
+                        editingCell?.rowIndex === origRowIdx && editingCell?.colIndex === colIdx;
+
                       return (
                         <div
                           key={colIdx}
                           className={`rv-grid-td mono ${formatted.isNull ? 'rv-cell-null' : ''} ${
                             formatted.isNumeric ? 'rv-cell-num' : ''
-                          } ${formatted.precisionUnknown ? 'rv-cell-warn' : ''}`}
-                          title={formatted.text}
+                          } ${formatted.precisionUnknown ? 'rv-cell-warn' : ''} ${
+                            cellEditable ? 'is-editable' : ''
+                          } ${isDirty ? 'is-dirty' : ''}`}
+                          title={
+                            cellEditable
+                              ? `${formatted.text}（双击原地编辑，右键复制）`
+                              : `${formatted.text}（右键复制）`
+                          }
                           role="gridcell"
+                          onDoubleClick={() => {
+                            if (!cellEditable || !onStageCellEdit) return;
+                            const initDraft = formatted.isNull
+                              ? ''
+                              : formatted.isEmptyString
+                                ? ''
+                                : formatted.text;
+                            setEditingCell({
+                              rowIndex: origRowIdx,
+                              colIndex: colIdx,
+                              draft: initDraft,
+                            });
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            const textToCopy = formatted.isNull
+                              ? 'NULL'
+                              : formatted.isEmptyString
+                                ? ''
+                                : formatted.text;
+                            void navigator.clipboard
+                              ?.writeText(textToCopy)
+                              .then(() => toast.success(`已复制 ${colName || '单元格'}`))
+                              .catch(() => toast.warn('无法访问系统剪贴板'));
+                          }}
                         >
-                          <span className="rv-truncate">{formatted.text}</span>
-                          {formatted.badge && <span className="rv-cell-badge">{formatted.badge}</span>}
+                          {isEditing ? (
+                            <div
+                              className="rv-inline-cell-editor"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                autoFocus
+                                className="rv-inline-cell-input mono"
+                                value={editingCell.draft}
+                                onChange={(e) =>
+                                  setEditingCell({ ...editingCell, draft: e.target.value })
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    commitInlineEdit(false);
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    setEditingCell(null);
+                                  }
+                                }}
+                                onBlur={() => commitInlineEdit(false)}
+                              />
+                              <button
+                                type="button"
+                                className="rv-cell-badge"
+                                title="设为 SQL NULL"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  commitInlineEdit(true);
+                                }}
+                              >
+                                NULL
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <span className="rv-truncate">{formatted.text}</span>
+                              {formatted.badge && (
+                                <span className="rv-cell-badge">{formatted.badge}</span>
+                              )}
+                              {!formatted.badge && isSelected && !formatted.isNull && (
+                                <button
+                                  type="button"
+                                  className="rv-icon-btn-xs"
+                                  title="复制"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void navigator.clipboard
+                                      ?.writeText(formatted.isEmptyString ? '' : formatted.text)
+                                      .then(() => toast.success(`已复制 ${colName}`));
+                                  }}
+                                >
+                                  <IconCopy size={10} />
+                                </button>
+                              )}
+                            </>
+                          )}
                         </div>
                       );
                     })}

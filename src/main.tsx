@@ -1,17 +1,56 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
+import { CommandPalette } from './components/CommandPalette';
+import {
+  IconActivity,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconColumns,
+  IconDatabase,
+  IconEdit,
+  IconFileCode,
+  IconHistory,
+  IconLock,
+  IconMoon,
+  IconPlay,
+  IconPlug,
+  IconPlus,
+  IconRefresh,
+  IconRivetMark,
+  IconRotateCcw,
+  IconSearch,
+  IconSquare,
+  IconSun,
+  IconTable,
+  IconTerminal,
+  IconTransfer,
+  IconUnlock,
+  IconX,
+} from './components/Icons';
+import { toast, ToastContainer } from './components/Toast';
+import { NewConnectionModal } from './connection/NewConnectionModal';
+import { UnlockProdModal } from './connection/UnlockProdModal';
+import { DataGrid } from './grid/DataGrid';
+import {
+  advanceKeysetCursor,
+  buildKeysetPageRequest,
+  createInitialKeysetState,
+  rewindKeysetCursor,
+  type PageSize,
+  type SortDirection,
+} from './grid/keyset';
+import { RowInspector } from './grid/RowInspector';
 import { DatasetInfo, getSpikeDatasetInfo } from './ipc';
 import {
   ackQueryV1,
   cancelTransferTask,
   closeConnection,
   commitGridTx,
-  createConnection,
   executeDdlMigration,
   fetchSchemaSnapshot,
   formatIpcError,
   listConnections,
-  parseConnectionUri,
   pingConnection,
   planDdlMigration,
   QUERY_PROTOCOL_VERSION,
@@ -25,21 +64,20 @@ import {
   type MigrationPlanDto,
   type SchemaSnapshotDto,
   type SchemaTableDto,
+  type ValueEnvelopeV2,
 } from './ipc/query_v1';
-import { UnlockProdModal } from './connection/UnlockProdModal';
-import { DataGrid } from './grid/DataGrid';
-import {
-  advanceKeysetCursor,
-  buildKeysetPageRequest,
-  createInitialKeysetState,
-  rewindKeysetCursor,
-  type PageSize,
-  type SortDirection,
-} from './grid/keyset';
+
+interface RowChangeDto {
+  primaryKey: Array<{ column: string; value: ValueEnvelopeV2 }>;
+  versionColumn?: string | null;
+  expectedVersion?: ValueEnvelopeV2 | null;
+  expectedValues: Array<{ column: string; value: ValueEnvelopeV2 }>;
+  edits: Array<{ column: string; value: ValueEnvelopeV2 }>;
+  delete: boolean;
+}
 import { SchemaDesigner } from './schema/SchemaDesigner';
 import { SqlConsole } from './sql/SqlConsole';
 import { resolveShortcutAction } from './sql/shortcuts';
-import { SpikeStreamSession, StreamMetrics } from './stream';
 import {
   selectActiveTab,
   selectActiveTabConnection,
@@ -47,6 +85,7 @@ import {
   selectActiveTabTask,
 } from './store/selectors';
 import { useWorkspaceStore, type TabView } from './store/workspace';
+import { SpikeStreamSession, StreamMetrics } from './stream';
 import { TransferWizard } from './transfer/TransferWizard';
 import type { ImportRowError } from './transfer/types';
 import './styles.css';
@@ -119,7 +158,8 @@ function Spike1CompatPanel({ dataset }: { dataset: DatasetInfo | null }) {
           onClick={() => void handleStart()}
           disabled={!dataset || metrics.status === 'Running'}
         >
-          开始 100,000 行流式传输 (Spike 1)
+          <IconPlay size={12} />
+          <span>开始 100,000 行流式传输 (Spike 1)</span>
         </button>
         <button className="btn" type="button" onClick={() => setAckPaused((p) => !p)}>
           {ackPaused ? '恢复 ACK（解除背压）' : '暂停 ACK（测试背压）'}
@@ -130,7 +170,8 @@ function Spike1CompatPanel({ dataset }: { dataset: DatasetInfo | null }) {
           onClick={() => void sessionRef.current?.cancel('cancelled from Spike 1 UI')}
           disabled={metrics.status !== 'Running'}
         >
-          取消任务
+          <IconSquare size={11} />
+          <span>取消任务</span>
         </button>
         <button
           className="btn"
@@ -145,7 +186,7 @@ function Spike1CompatPanel({ dataset }: { dataset: DatasetInfo | null }) {
         </button>
       </div>
 
-      {error && <div className="rv-error-banner mono">Error: {error}</div>}
+      {error && <div className="rv-error-banner mono" style={{ borderRadius: 6 }}>Error: {error}</div>}
 
       <div className="rv-metrics-grid">
         <div className="cell">
@@ -185,26 +226,66 @@ function Spike1CompatPanel({ dataset }: { dataset: DatasetInfo | null }) {
   );
 }
 
+function buildTypedEnvelope(
+  rawText: string,
+  isNull: boolean,
+  originalCell: ValueEnvelopeV2 | undefined,
+  colDataType: string | undefined,
+): ValueEnvelopeV2 {
+  if (isNull) {
+    return { kind: 'null', nullable: true };
+  }
+  const trimmed = rawText.trim();
+  const isIntCol =
+    originalCell?.kind === 'int64' ||
+    originalCell?.kind === 'uInt64' ||
+    Boolean(colDataType && /INT/i.test(colDataType));
+  if (isIntCol && /^-?\d+$/.test(trimmed)) {
+    return { kind: 'int64', text: trimmed, signed: true };
+  }
+  const isDecCol =
+    originalCell?.kind === 'decimal' || Boolean(colDataType && /(DEC|NUM)/i.test(colDataType));
+  if (isDecCol && /^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    return { kind: 'decimal', text: trimmed, precision: null, scale: null };
+  }
+  return { kind: 'text', text: rawText };
+}
+
+function envelopesEqual(a: ValueEnvelopeV2 | undefined, b: ValueEnvelopeV2): boolean {
+  if (!a) return false;
+  if (a.kind === 'null' && b.kind === 'null') return true;
+  if (a.kind !== b.kind) return false;
+  if ('text' in a && 'text' in b) return a.text === b.text;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 function GridTabPane({
   tab,
   generation,
+  readOnly,
   tableMeta,
   capability,
   commitSignal,
+  onDirtyCountChange,
 }: {
   tab: TabView;
   generation: number;
+  readOnly: boolean;
   tableMeta?: SchemaTableDto;
   capability?: import('./store/security').CapabilityView;
   commitSignal: number;
+  onDirtyCountChange?: (tabId: string, count: number) => void;
 }) {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
   const [pageIndex, setPageIndex] = useState(0);
-  const [editPkValue, setEditPkValue] = useState('');
-  const [editColName, setEditColName] = useState('');
-  const [editNewValue, setEditNewValue] = useState('');
-  const [editExpectedValue, setEditExpectedValue] = useState('');
-  const [commitMsg, setCommitMsg] = useState<string | null>(null);
+  const [selectedRowIndex, setSelectedRowIndex] = useState<number | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [stagedEdits, setStagedEdits] = useState<Record<string, ValueEnvelopeV2>>({});
+  const [stagedDeletes, setStagedDeletes] = useState<Set<number>>(() => new Set());
+  const [showSqlPreview, setShowSqlPreview] = useState(false);
+  const [committing, setCommitting] = useState(false);
+  const didAutoLoadRef = useRef(false);
+
   const beginTaskStart = useWorkspaceStore((s) => s.beginTaskStart);
   const endTaskStart = useWorkspaceStore((s) => s.endTaskStart);
   const registerTask = useWorkspaceStore((s) => s.registerTask);
@@ -215,12 +296,12 @@ function GridTabPane({
   );
   const isLoading = activeTask?.status === 'Running' || activeTask?.status === 'Cancelling';
 
-  const pkCols = React.useMemo(() => {
+  const pkCols = useMemo(() => {
     const pks = tableMeta?.columns.filter((c) => c.isPrimaryKey).map((c) => c.name) ?? [];
     return pks.length > 0 ? pks : ['id'];
   }, [tableMeta]);
 
-  const isSingleIntegerPk = React.useMemo(() => {
+  const isSingleIntegerPk = useMemo(() => {
     if (pkCols.length !== 1) return false;
     const pkCol = pkCols[0]!;
     const meta = tableMeta?.columns.find((c) => c.name === pkCol);
@@ -228,10 +309,37 @@ function GridTabPane({
     return /INT/i.test(meta.dataType);
   }, [pkCols, tableMeta]);
 
-  const selectColumnsSql = React.useMemo(() => {
+  const selectColumnsSql = useMemo(() => {
     if (!tableMeta || tableMeta.columns.length === 0) return '*';
     return tableMeta.columns.map((c) => `"${c.name.replace(/"/g, '""')}"`).join(', ');
   }, [tableMeta]);
+
+  const pkColIndex = useMemo(() => {
+    const pkCol = pkCols[0] ?? 'id';
+    const idx = tab.result.columns.findIndex((c) => c === pkCol);
+    return idx >= 0 ? idx : 0;
+  }, [pkCols, tab.result.columns]);
+
+  // P1-3: Verify actual loaded PK cell runtime kinds before using integer keyset cursor
+  const allLoadedPksAreInteger = useMemo(() => {
+    if (!isSingleIntegerPk) return false;
+    if (tab.result.rows.length === 0) return true;
+    return tab.result.rows.every((row) => {
+      const cell = row[pkColIndex];
+      return (
+        cell != null &&
+        (cell.kind === 'int64' || cell.kind === 'uInt64') &&
+        /^-?\d+$/.test(cell.text)
+      );
+    });
+  }, [isSingleIntegerPk, pkColIndex, tab.result.rows]);
+
+  const stagedChangeCount = Object.keys(stagedEdits).length + stagedDeletes.size;
+
+  useEffect(() => {
+    onDirtyCountChange?.(tab.id, stagedChangeCount);
+    return () => onDirtyCountChange?.(tab.id, 0);
+  }, [onDirtyCountChange, stagedChangeCount, tab.id]);
 
   const ackChunkEvent = useCallback(
     (ev: import('./ipc/query_v1').QueryStreamEventV1) => {
@@ -248,28 +356,6 @@ function GridTabPane({
     },
     [tab.id],
   );
-
-  // Derive keyset nextCursor from last row's PK cell when page is full
-  const pkColIndex = React.useMemo(() => {
-    const pkCol = pkCols[0] ?? 'id';
-    const idx = tab.result.columns.findIndex((c) => c === pkCol);
-    return idx >= 0 ? idx : 0;
-  }, [pkCols, tab.result.columns]);
-
-  // P1-3: In SQLite dynamic typing, an INT-declared PK column can still hold TEXT values.
-  // Verify actual loaded PK cell runtime kinds before using integer keyset cursor!
-  const allLoadedPksAreInteger = React.useMemo(() => {
-    if (!isSingleIntegerPk) return false;
-    if (tab.result.rows.length === 0) return true;
-    return tab.result.rows.every((row) => {
-      const cell = row[pkColIndex];
-      return (
-        cell != null &&
-        (cell.kind === 'int64' || cell.kind === 'uInt64') &&
-        /^-?\d+$/.test(cell.text)
-      );
-    });
-  }, [isSingleIntegerPk, pkColIndex, tab.result.rows]);
 
   const loadPage = useCallback(
     async (
@@ -290,9 +376,6 @@ function GridTabPane({
         (!sortCol || sortCol === pkCol) &&
         (offsetIndex === 0 || (afterCursor !== null && /^-?\d+$/.test(afterCursor)));
 
-      // Use exact integer keyset cursor ONLY for verified integer single-PK sort;
-      // use deterministic full-PK tie-breaker OFFSET for text PKs, INT-declared PKs storing text,
-      // composite PKs, and non-PK sorts so page 2 NEVER duplicates page 1 or drops rows!
       let sql: string;
       if (useIntegerKeyset) {
         const dir = sortCol ? sortDir.toUpperCase() : 'ASC';
@@ -379,7 +462,15 @@ function GridTabPane({
     ],
   );
 
-  const lastRowId = React.useMemo(() => {
+  // Auto-load page 1 when opening a fresh table tab
+  useEffect(() => {
+    if (!didAutoLoadRef.current && tab.result.rows.length === 0 && !tab.result.lastError) {
+      didAutoLoadRef.current = true;
+      void loadPage(pageState.limit, null, 'asc', null, 0, true);
+    }
+  }, [loadPage, pageState.limit, tab.result.lastError, tab.result.rows.length]);
+
+  const lastRowId = useMemo(() => {
     const last = tab.result.rows[tab.result.rows.length - 1];
     const pkCell = last?.[pkColIndex];
     if (!pkCell) return null;
@@ -389,12 +480,12 @@ function GridTabPane({
     return null;
   }, [pkColIndex, tab.result.rows]);
 
-  const effectiveUseIntegerKeyset = React.useMemo(() => {
+  const effectiveUseIntegerKeyset = useMemo(() => {
     const pkCol = pkCols[0] ?? 'id';
     return allLoadedPksAreInteger && (!pageState.sortColumn || pageState.sortColumn === pkCol);
   }, [allLoadedPksAreInteger, pageState.sortColumn, pkCols]);
 
-  const effectivePageState = React.useMemo(() => {
+  const effectivePageState = useMemo(() => {
     const hasMore = tab.result.rows.length >= pageState.limit;
     return {
       ...pageState,
@@ -405,7 +496,14 @@ function GridTabPane({
     };
   }, [effectiveUseIntegerKeyset, lastRowId, pageIndex, pageState, tab.result.rows.length]);
 
+  const clearStaging = useCallback(() => {
+    setStagedEdits({});
+    setStagedDeletes(new Set());
+    setShowSqlPreview(false);
+  }, []);
+
   const handlePageSize = (size: PageSize) => {
+    clearStaging();
     setPageIndex(0);
     setPageState((prev) => ({
       ...prev,
@@ -418,6 +516,7 @@ function GridTabPane({
   };
 
   const handleSort = (column: string, direction: SortDirection) => {
+    clearStaging();
     setPageIndex(0);
     setPageState((prev) => ({
       ...prev,
@@ -432,6 +531,7 @@ function GridTabPane({
 
   const handleNextPage = () => {
     if (!effectivePageState.nextCursor) return;
+    clearStaging();
     const nextIdx = pageIndex + 1;
     setPageIndex(nextIdx);
     const next = advanceKeysetCursor(effectivePageState);
@@ -448,6 +548,7 @@ function GridTabPane({
 
   const handlePrevPage = () => {
     if (pageIndex === 0 && pageState.prevCursors.length === 0) return;
+    clearStaging();
     const prevIdx = Math.max(0, pageIndex - 1);
     setPageIndex(prevIdx);
     const prev = rewindKeysetCursor(effectivePageState);
@@ -462,50 +563,160 @@ function GridTabPane({
     );
   };
 
-  const handleGridCommit = useCallback(async () => {
+  const handleStageCellEdit = useCallback(
+    (rowIndex: number, colIndex: number, nextRaw: string, isNull: boolean) => {
+      const origRow = tab.result.rows[rowIndex];
+      const origCell = origRow?.[colIndex];
+      const colName = tab.result.columns[colIndex];
+      const meta = tableMeta?.columns.find((c) => c.name === colName);
+      const nextVal = buildTypedEnvelope(nextRaw, isNull, origCell, meta?.dataType);
+      const key = `${rowIndex}:${colIndex}`;
+      setStagedEdits((prev) => {
+        const next = { ...prev };
+        if (envelopesEqual(origCell, nextVal)) {
+          delete next[key];
+        } else {
+          next[key] = nextVal;
+        }
+        return next;
+      });
+    },
+    [tab.result.columns, tab.result.rows, tableMeta?.columns],
+  );
+
+  const handleToggleStageDelete = useCallback((rowIndex: number) => {
+    setStagedDeletes((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowIndex)) {
+        next.delete(rowIndex);
+      } else {
+        next.add(rowIndex);
+      }
+      return next;
+    });
+  }, []);
+
+  // Build exact optimistic-lock RowChangeDto[] from staged edits & deletes
+  const buildStagedRowChanges = useCallback((): RowChangeDto[] => {
+    const editsByRow = new Map<number, Map<number, ValueEnvelopeV2>>();
+    for (const [k, val] of Object.entries(stagedEdits)) {
+      const [rStr, cStr] = k.split(':');
+      const rIdx = Number(rStr);
+      const cIdx = Number(cStr);
+      if (stagedDeletes.has(rIdx)) continue;
+      if (!editsByRow.has(rIdx)) editsByRow.set(rIdx, new Map());
+      editsByRow.get(rIdx)!.set(cIdx, val);
+    }
+
+    const versionColIdx = tab.result.columns.findIndex((c) => c.toLowerCase() === 'version');
+    const affectedRows = new Set<number>([...editsByRow.keys(), ...stagedDeletes]);
+    const changes: RowChangeDto[] = [];
+
+    for (const rIdx of Array.from(affectedRows).sort((a, b) => a - b)) {
+      const row = tab.result.rows[rIdx];
+      if (!row) continue;
+
+      const primaryKey = pkCols
+        .map((pkName) => {
+          const idx = tab.result.columns.findIndex((c) => c === pkName);
+          const cell = idx >= 0 ? row[idx] : undefined;
+          return cell ? { column: pkName, value: cell } : null;
+        })
+        .filter((x): x is { column: string; value: ValueEnvelopeV2 } => x !== null);
+
+      const verCell = versionColIdx >= 0 ? row[versionColIdx] : undefined;
+      const useVersionLock =
+        verCell && (verCell.kind === 'int64' || verCell.kind === 'uInt64');
+
+      if (stagedDeletes.has(rIdx)) {
+        const expectedValues = useVersionLock
+          ? []
+          : tab.result.columns
+              .map((cName, cIdx) => {
+                if (pkCols.includes(cName)) return null;
+                const val = row[cIdx];
+                return val ? { column: cName, value: val } : null;
+              })
+              .filter((x): x is { column: string; value: ValueEnvelopeV2 } => x !== null);
+        changes.push({
+          primaryKey,
+          versionColumn: useVersionLock ? tab.result.columns[versionColIdx] : null,
+          expectedVersion: useVersionLock ? verCell : null,
+          expectedValues,
+          edits: [],
+          delete: true,
+        });
+      } else {
+        const colEdits = editsByRow.get(rIdx);
+        if (!colEdits || colEdits.size === 0) continue;
+        const edits: Array<{ column: string; value: ValueEnvelopeV2 }> = [];
+        const expectedValues: Array<{ column: string; value: ValueEnvelopeV2 }> = [];
+        for (const [cIdx, newVal] of colEdits.entries()) {
+          const colName = tab.result.columns[cIdx];
+          const origVal = row[cIdx];
+          if (!colName) continue;
+          edits.push({ column: colName, value: newVal });
+          if (!useVersionLock && origVal) {
+            expectedValues.push({ column: colName, value: origVal });
+          }
+        }
+        changes.push({
+          primaryKey,
+          versionColumn: useVersionLock ? tab.result.columns[versionColIdx] : null,
+          expectedVersion: useVersionLock ? verCell : null,
+          expectedValues,
+          edits,
+          delete: false,
+        });
+      }
+    }
+    return changes;
+  }, [pkCols, stagedDeletes, stagedEdits, tab.result.columns, tab.result.rows]);
+
+  const stagedSqlPreviewLines = useMemo(() => {
     const table = tab.tableName ?? 'spike_records';
-    const pkCol = pkCols[0] ?? 'id';
-    const targetCol = editColName.trim() || tab.result.columns.find((c) => c !== pkCol) || '';
-    if (!editPkValue.trim() || !targetCol) {
-      setCommitMsg('请先填写主键值与待修改列名后再提交变更');
+    const changes = buildStagedRowChanges();
+    return changes.map((ch) => {
+      const pkCond = ch.primaryKey
+        .map((k) => `"${k.column}" = ${'text' in k.value ? `'${k.value.text}'` : 'NULL'}`)
+        .join(' AND ');
+      if (ch.delete) {
+        return `DELETE FROM "${table}" WHERE ${pkCond};`;
+      }
+      const setClause = ch.edits
+        .map((e) => `"${e.column}" = ${e.value.kind === 'null' ? 'NULL' : `'${'text' in e.value ? e.value.text : ''}'`}`)
+        .join(', ');
+      return `UPDATE "${table}" SET ${setClause} WHERE ${pkCond};`;
+    });
+  }, [buildStagedRowChanges, tab.tableName]);
+
+  const handleCommitStaged = useCallback(async () => {
+    if (committing) return;
+    const changes = buildStagedRowChanges();
+    if (changes.length === 0) {
+      toast.info('当前表没有待提交的暂存变更（双击任意单元格可原地编辑）');
       return;
     }
-    setCommitMsg(null);
+    setCommitting(true);
+    const table = tab.tableName ?? 'spike_records';
     try {
-      const pkVal = /^-?\d+$/.test(editPkValue.trim())
-        ? { kind: 'int64', text: editPkValue.trim(), signed: true }
-        : { kind: 'text', text: editPkValue.trim() };
       const res = await commitGridTx({
         connId: tab.connId,
         generation,
         ownerId: tab.id,
-        table: { schema: null, name: table },
+        table: { schema: tableMeta?.schema ?? null, name: table },
         primaryKeyColumns: pkCols,
-        changes: [
-          {
-            primaryKey: [{ column: pkCol, value: pkVal }],
-            expectedValues: [
-              {
-                column: targetCol,
-                value: { kind: 'text', text: editExpectedValue },
-              },
-            ],
-            edits: [
-              {
-                column: targetCol,
-                value: { kind: 'text', text: editNewValue },
-              },
-            ],
-            delete: false,
-          },
-        ],
+        changes,
         atomic: true,
         writeCapability: capability?.token ?? '',
       });
       const committed = Number(res.committed ?? 0);
       const conflicts = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
-      setCommitMsg(`grid_commit_tx 完成：committed=${committed}, conflicts=${conflicts}`);
-      if (committed > 0) {
+      if (conflicts > 0) {
+        toast.warn(`提交触发乐观锁冲突：committed=${committed}, conflicts=${conflicts}，已自动回滚`);
+      } else {
+        toast.success(`已原子提交 ${committed} 行变更（审计 ${String(res.auditId ?? '').slice(0, 8)}）`);
+        clearStaging();
         void loadPage(
           pageState.limit,
           pageState.sortColumn,
@@ -516,14 +727,15 @@ function GridTabPane({
         );
       }
     } catch (err) {
-      setCommitMsg(`提交失败: ${formatIpcError(err)}`);
+      toast.error(`提交失败: ${formatIpcError(err)}`);
+    } finally {
+      setCommitting(false);
     }
   }, [
+    buildStagedRowChanges,
     capability?.token,
-    editColName,
-    editExpectedValue,
-    editNewValue,
-    editPkValue,
+    clearStaging,
+    committing,
     effectiveUseIntegerKeyset,
     generation,
     loadPage,
@@ -535,83 +747,134 @@ function GridTabPane({
     pkCols,
     tab.connId,
     tab.id,
-    tab.result.columns,
     tab.tableName,
+    tableMeta?.schema,
   ]);
 
   const lastCommitSignalRef = useRef(commitSignal);
   useEffect(() => {
     if (commitSignal > lastCommitSignalRef.current) {
       lastCommitSignalRef.current = commitSignal;
-      void handleGridCommit();
+      void handleCommitStaged();
     } else {
       lastCommitSignalRef.current = commitSignal;
     }
-  }, [commitSignal, handleGridCommit]);
+  }, [commitSignal, handleCommitStaged]);
+
+  const inspectedRow =
+    selectedRowIndex !== null ? tab.result.rows[selectedRowIndex] ?? null : null;
 
   return (
     <div className="rv-grid-tab">
       {tab.result.lastError && (
         <div className="rv-error-banner mono">Error: {tab.result.lastError}</div>
       )}
-      {commitMsg && <div className="rv-muted mono" style={{ padding: '4px 12px' }}>{commitMsg}</div>}
-      <DataGrid
-        columns={tab.result.columns}
-        rows={tab.result.rows}
-        totalRows={tab.result.totalRows}
-        pageState={effectivePageState}
-        isLoading={isLoading}
-        onChangePageSize={handlePageSize}
-        onSortChange={handleSort}
-        onPrevPage={handlePrevPage}
-        onNextPage={handleNextPage}
-        onRefresh={() =>
-          void loadPage(
-            pageState.limit,
-            pageState.sortColumn,
-            pageState.sortDirection,
-            effectiveUseIntegerKeyset ? pageState.cursor : null,
-            pageIndex,
-            effectiveUseIntegerKeyset,
-          )
-        }
-      />
-      <div className="rv-grid-toolbar" style={{ borderTop: '1px solid var(--border-subtle)' }}>
-        <div className="rv-grid-toolbar-group">
-          <span className="rv-muted">乐观锁行提交 ({pkCols[0]})</span>
-          <input
-            className="rv-input mono"
-            style={{ width: 92 }}
-            placeholder="主键值"
-            value={editPkValue}
-            onChange={(e) => setEditPkValue(e.target.value)}
+
+      <div className="rv-grid-main-split">
+        <DataGrid
+          columns={tab.result.columns}
+          columnMeta={tableMeta?.columns}
+          rows={tab.result.rows}
+          totalRows={tab.result.totalRows}
+          pageState={effectivePageState}
+          isLoading={isLoading}
+          editable={!readOnly}
+          stagedEdits={stagedEdits}
+          stagedDeletes={stagedDeletes}
+          selectedRowIndex={selectedRowIndex}
+          inspectorOpen={inspectorOpen}
+          onToggleInspector={() => setInspectorOpen((o) => !o)}
+          onSelectRow={(idx) => setSelectedRowIndex(idx)}
+          onStageCellEdit={handleStageCellEdit}
+          onToggleStageDelete={handleToggleStageDelete}
+          onChangePageSize={handlePageSize}
+          onSortChange={handleSort}
+          onPrevPage={handlePrevPage}
+          onNextPage={handleNextPage}
+          onRefresh={() =>
+            void loadPage(
+              pageState.limit,
+              pageState.sortColumn,
+              pageState.sortDirection,
+              effectiveUseIntegerKeyset ? pageState.cursor : null,
+              pageIndex,
+              effectiveUseIntegerKeyset,
+            )
+          }
+        />
+
+        {inspectorOpen && inspectedRow && selectedRowIndex !== null && (
+          <RowInspector
+            rowIndex={selectedRowIndex}
+            columns={tab.result.columns}
+            columnMeta={tableMeta?.columns}
+            row={inspectedRow}
+            stagedEdits={stagedEdits}
+            onClose={() => setInspectorOpen(false)}
           />
-          <input
-            className="rv-input mono"
-            style={{ width: 96 }}
-            placeholder="列名"
-            value={editColName}
-            onChange={(e) => setEditColName(e.target.value)}
-          />
-          <input
-            className="rv-input mono"
-            style={{ width: 110 }}
-            placeholder="期望原值"
-            value={editExpectedValue}
-            onChange={(e) => setEditExpectedValue(e.target.value)}
-          />
-          <input
-            className="rv-input mono"
-            style={{ width: 110 }}
-            placeholder="新值"
-            value={editNewValue}
-            onChange={(e) => setEditNewValue(e.target.value)}
-          />
-          <button type="button" className="btn btn-primary" onClick={() => void handleGridCommit()}>
-            提交变更 (Ctrl+S)
+        )}
+      </div>
+
+      {/* Floating Frosted-Glass Staging Bar (PRD Staging Mode) */}
+      {stagedChangeCount > 0 && (
+        <div className="rv-staging-bar">
+          <span className="rv-staging-badge">
+            <IconEdit size={13} />
+            <span>
+              {Object.keys(stagedEdits).length > 0 && `${Object.keys(stagedEdits).length} 处修改`}
+              {Object.keys(stagedEdits).length > 0 && stagedDeletes.size > 0 && ' · '}
+              {stagedDeletes.size > 0 && `${stagedDeletes.size} 行待删除`}
+            </span>
+          </span>
+
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => setShowSqlPreview((s) => !s)}
+          >
+            <IconFileCode size={12} />
+            <span>{showSqlPreview ? '隐藏 SQL' : '预览 SQL'}</span>
+          </button>
+
+          <button type="button" className="btn btn-ghost" onClick={clearStaging} disabled={committing}>
+            <IconRotateCcw size={12} />
+            <span>全部撤销</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={committing}
+            onClick={() => void handleCommitStaged()}
+          >
+            <IconCheck size={12} />
+            <span>{committing ? '提交中...' : '提交变更 (Ctrl+S)'}</span>
           </button>
         </div>
-      </div>
+      )}
+
+      {showSqlPreview && stagedSqlPreviewLines.length > 0 && (
+        <div
+          className="rv-ddl-block"
+          style={{
+            position: 'absolute',
+            left: 16,
+            right: 16,
+            bottom: 62,
+            zIndex: 19,
+            maxHeight: 160,
+            overflowY: 'auto',
+            boxShadow: 'var(--shadow-float)',
+          }}
+        >
+          <div className="rv-history-meta mono">
+            <span>待提交乐观锁 SQL 预览（执行时由 Rust 参数化绑定并核验原值/版本）</span>
+          </div>
+          <pre className="rv-history-sql mono" style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
+            {stagedSqlPreviewLines.join('\n')}
+          </pre>
+        </div>
+      )}
     </div>
   );
 }
@@ -636,7 +899,7 @@ function SchemaTabPane({
   onSchemaChanged: () => void;
 }) {
   const tableName = tab.tableName ?? tableMeta?.name ?? 'spike_records';
-  const baselineColumns = React.useMemo<ColumnDraftDto[]>(() => {
+  const baselineColumns = useMemo<ColumnDraftDto[]>(() => {
     if (tableMeta && tableMeta.columns.length > 0) {
       return tableMeta.columns.map((c) => ({
         name: c.name,
@@ -651,7 +914,7 @@ function SchemaTabPane({
 
   const [columns, setColumns] = useState<ColumnDraftDto[]>(baselineColumns);
   const [plan, setPlan] = useState<MigrationPlanDto | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const draftVersionRef = useRef(0);
 
   useEffect(() => {
@@ -660,8 +923,6 @@ function SchemaTabPane({
     setPlan(null);
   }, [baselineColumns]);
 
-  // P0-B / R2-04: ANY draft column mutation increments `draftVersionRef` and immediately
-  // invalidates both existing previews AND any in-flight `ddl_plan` promise!
   const handleChangeColumns = (nextCols: ColumnDraftDto[]) => {
     draftVersionRef.current += 1;
     setColumns(nextCols);
@@ -685,16 +946,14 @@ function SchemaTabPane({
           allowDestructiveDrop: false,
         },
       });
-      // Discard stale preview response if the user edited columns while `ddl_plan` was in flight!
-      if (reqDraftVersion !== draftVersionRef.current) {
-        return;
-      }
+      if (reqDraftVersion !== draftVersionRef.current) return;
       setPlan(next);
+      toast.info(`已生成迁移计划 ${next.planId.slice(0, 8)}（${next.statements.length} 条语句）`);
     } catch (err) {
-      if (reqDraftVersion !== draftVersionRef.current) {
-        return;
-      }
-      setStatusMsg(`Dry-Run 失败: ${formatIpcError(err)}`);
+      if (reqDraftVersion !== draftVersionRef.current) return;
+      const text = `Dry-Run 失败: ${formatIpcError(err)}`;
+      setStatusMsg({ kind: 'err', text });
+      toast.error(text);
     }
   };
 
@@ -711,16 +970,24 @@ function SchemaTabPane({
         confirmedTableName: tableName,
       });
       setPlan(null);
-      setStatusMsg(`已执行 ${res.executedStatements} 条 DDL（审计 ${res.auditId.slice(0, 8)}）`);
+      const text = `已执行 ${res.executedStatements} 条 DDL（审计 ${res.auditId.slice(0, 8)}）`;
+      setStatusMsg({ kind: 'ok', text });
+      toast.success(text);
       onSchemaChanged();
     } catch (err) {
-      setStatusMsg(`DDL 执行被拒绝: ${formatIpcError(err)}`);
+      const text = `DDL 执行被拒绝: ${formatIpcError(err)}`;
+      setStatusMsg({ kind: 'err', text });
+      toast.error(text);
     }
   };
 
   return (
     <div className="rv-grid-tab">
-      {statusMsg && <div className="rv-error-banner mono">{statusMsg}</div>}
+      {statusMsg && (
+        <div className={statusMsg.kind === 'ok' ? 'rv-info-banner mono' : 'rv-error-banner mono'}>
+          {statusMsg.text}
+        </div>
+      )}
       <SchemaDesigner
         connId={tab.connId}
         generation={generation}
@@ -738,187 +1005,12 @@ function SchemaTabPane({
   );
 }
 
-function NewConnectionModal({
-  onCreated,
-  onClose,
-}: {
-  onCreated: (conn: import('./store/connection').ConnectionView, generation: number) => void;
-  onClose: () => void;
-}) {
-  const [rawUri, setRawUri] = useState('');
-  const [name, setName] = useState('');
-  const [engine, setEngine] = useState<'sqlite' | 'postgres' | 'mysql'>('sqlite');
-  const [environment, setEnvironment] = useState<'DEV' | 'STAGING' | 'PROD'>('DEV');
-  const [host, setHost] = useState('127.0.0.1');
-  const [port, setPort] = useState('5432');
-  const [database, setDatabase] = useState('');
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [useTls, setUseTls] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-
-  const handleParseUri = async () => {
-    if (!rawUri.trim()) return;
-    setError(null);
-    try {
-      const parsed = await parseConnectionUri({ rawUri });
-      setEngine(parsed.engine);
-      if (parsed.host) setHost(parsed.host);
-      if (parsed.port) setPort(String(parsed.port));
-      setDatabase(parsed.database);
-      if (parsed.username) setUsername(parsed.username);
-      setUseTls(parsed.useTls);
-    } catch (err) {
-      setError(`URI 解析失败: ${formatIpcError(err)}`);
-    }
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setSubmitting(true);
-    try {
-      const summary = await createConnection({
-        name: name.trim() || `${engine}:${database}`,
-        engine,
-        environment,
-        host: engine === 'sqlite' ? null : host.trim() || null,
-        port: engine === 'sqlite' ? null : Number.parseInt(port, 10) || null,
-        database: database.trim(),
-        username: engine === 'sqlite' ? null : username.trim() || null,
-        password: password || null,
-        readOnly: environment === 'PROD',
-        useTls,
-      });
-      onCreated(
-        {
-          id: summary.connId,
-          name: name.trim() || summary.database,
-          engine: summary.engine,
-          environment,
-          database: summary.database,
-          readOnly: summary.readOnly,
-        },
-        summary.generation,
-      );
-      onClose();
-    } catch (err) {
-      setError(`连接创建失败: ${formatIpcError(err)}`);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <div className="rv-modal-backdrop" onClick={onClose}>
-      <div className="rv-command-palette" onClick={(e) => e.stopPropagation()}>
-        <div className="rv-palette-header">
-          <span>新建数据库连接（凭证经 OS Keyring 保管）</span>
-          <button type="button" className="btn" onClick={onClose}>
-            关闭
-          </button>
-        </div>
-        <form className="rv-modal-form" onSubmit={(e) => void handleSubmit(e)}>
-          <div className="rv-grid-toolbar-group">
-            <input
-              className="rv-input"
-              placeholder="可选：粘贴连接 URI 自动解析 (postgres:// / mysql:// / sqlite://)"
-              value={rawUri}
-              onChange={(e) => setRawUri(e.target.value)}
-            />
-            <button type="button" className="btn" onClick={() => void handleParseUri()}>
-              解析 URI
-            </button>
-          </div>
-          <div className="rv-grid-toolbar-group">
-            <select
-              className="rv-select"
-              value={engine}
-              onChange={(e) => {
-                const next = e.target.value as 'sqlite' | 'postgres' | 'mysql';
-                setEngine(next);
-                if (next === 'postgres') setPort('5432');
-                if (next === 'mysql') setPort('3306');
-              }}
-            >
-              <option value="sqlite">SQLite</option>
-              <option value="postgres">PostgreSQL</option>
-              <option value="mysql">MySQL</option>
-            </select>
-            <select
-              className="rv-select"
-              value={environment}
-              onChange={(e) => setEnvironment(e.target.value as 'DEV' | 'STAGING' | 'PROD')}
-            >
-              <option value="DEV">DEV</option>
-              <option value="STAGING">STAGING</option>
-              <option value="PROD">PROD（强制只读锁）</option>
-            </select>
-          </div>
-          <input
-            className="rv-input"
-            placeholder="连接名称"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-          />
-          {engine !== 'sqlite' && (
-            <div className="rv-grid-toolbar-group">
-              <input
-                className="rv-input"
-                placeholder="Host"
-                value={host}
-                onChange={(e) => setHost(e.target.value)}
-              />
-              <input
-                className="rv-input"
-                placeholder="Port"
-                value={port}
-                onChange={(e) => setPort(e.target.value)}
-              />
-            </div>
-          )}
-          <input
-            className="rv-input"
-            placeholder={engine === 'sqlite' ? 'SQLite 文件路径' : '数据库名'}
-            value={database}
-            onChange={(e) => setDatabase(e.target.value)}
-            required
-          />
-          {engine !== 'sqlite' && (
-            <div className="rv-grid-toolbar-group">
-              <input
-                className="rv-input"
-                placeholder="用户名"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-              />
-              <input
-                className="rv-input"
-                type="password"
-                placeholder="密码（仅写入 OS Keyring）"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-              />
-            </div>
-          )}
-          {error && <div className="rv-error-banner mono">{error}</div>}
-          <div className="rv-grid-toolbar-group">
-            <button type="submit" className="btn btn-primary" disabled={submitting}>
-              {submitting ? '正在连接...' : '连接并保存'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
-}
-
 function App() {
   const [dataset, setDataset] = useState<DatasetInfo | null>(null);
-  const [executeSignal, setExecuteSignal] = useState(0);
-  const [commitSignal, setCommitSignal] = useState(0);
-  const [schemasByConnId, setSchemasByConnId] = useState<Record<string, SchemaSnapshotDto>>({});
+  const [railPanel, setRailPanel] = useState<'explorer' | 'history'>('explorer');
+  const [treeSearch, setTreeSearch] = useState('');
+  const [collapsedConns, setCollapsedConns] = useState<Record<string, boolean>>({});
+  const [dirtyTabs, setDirtyTabs] = useState<Record<string, number>>({});
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       return window.localStorage.getItem('rivet.theme') === 'light' ? 'light' : 'dark';
@@ -926,12 +1018,19 @@ function App() {
       return 'dark';
     }
   });
-  const connectionsById = useWorkspaceStore((s) => s.connections.byId);
-  const tabs = useWorkspaceStore((s) => s.tabs.tabs);
+  const [executeSignal, setExecuteSignal] = useState(0);
+  const [commitSignal, setCommitSignal] = useState(0);
+  const [schemasByConnId, setSchemasByConnId] = useState<Record<string, SchemaSnapshotDto>>({});
+  const [schemaErrorsByConnId, setSchemaErrorsByConnId] = useState<Record<string, string>>({});
+
   const activeTab = useWorkspaceStore(selectActiveTab);
   const activeConn = useWorkspaceStore(selectActiveTabConnection);
   const activeGen = useWorkspaceStore(selectActiveTabGeneration);
   const activeTask = useWorkspaceStore(selectActiveTabTask);
+  const tabs = useWorkspaceStore((s) => s.tabs.tabs);
+  const connectionsById = useWorkspaceStore((s) => s.connections.byId);
+  const generationById = useWorkspaceStore((s) => s.connections.generationById);
+  const history = useWorkspaceStore((s) => s.history);
   const modalStack = useWorkspaceStore((s) => s.security.modalStack);
   const aiEnabled = useWorkspaceStore((s) => s.security.aiEnabled);
   const capabilityByConnId = useWorkspaceStore((s) => s.security.capabilityByConnId);
@@ -959,6 +1058,13 @@ function App() {
   const revokeConnectionCapability = useWorkspaceStore((s) => s.revokeConnectionCapability);
   const setSecurityNotice = useWorkspaceStore((s) => s.setSecurityNotice);
 
+  const handleDirtyCountChange = useCallback((tabId: string, count: number) => {
+    setDirtyTabs((prev) => {
+      if ((prev[tabId] ?? 0) === count) return prev;
+      return { ...prev, [tabId]: count };
+    });
+  }, []);
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     try {
@@ -969,12 +1075,23 @@ function App() {
   }, [theme]);
 
   const refreshSchemaForConn = useCallback(
-    async (connId: string, gen: number) => {
+    async (connId: string, gen: number, silent = true) => {
+      setSchemaErrorsByConnId((prev) => {
+        if (!prev[connId]) return prev;
+        const next = { ...prev };
+        delete next[connId];
+        return next;
+      });
       try {
         const snap = await fetchSchemaSnapshot({ connId, generation: gen });
         setSchemasByConnId((prev) => ({ ...prev, [connId]: snap }));
+        if (!silent) toast.success(`已刷新结构（${snap.tables.length} 张表）`);
       } catch (err) {
-        setSecurityNotice(`读取表结构失败: ${formatIpcError(err)}`);
+        const errText = formatIpcError(err);
+        const msg = `读取表结构失败: ${errText}`;
+        setSchemaErrorsByConnId((prev) => ({ ...prev, [connId]: errText }));
+        setSecurityNotice(msg);
+        if (!silent) toast.error(msg);
       }
     },
     [setSecurityNotice],
@@ -983,14 +1100,19 @@ function App() {
   useEffect(() => {
     getSpikeDatasetInfo()
       .then(setDataset)
-      .catch(() => {});
+      .catch((err) => {
+        setSchemaErrorsByConnId((prev) => ({
+          ...prev,
+          'sqlite-default': formatIpcError(err),
+        }));
+      });
     listConnections()
       .then((list) => {
         for (const item of list) {
           registerConnection(
             {
               id: item.connId,
-              name: item.connId === 'sqlite-default' ? 'sample_ecommerce.db (Spike 100k)' : item.database,
+              name: item.connId === 'sqlite-default' ? 'sample_ecommerce.db' : item.database,
               engine: item.engine,
               environment: item.environment,
               database: item.database,
@@ -998,10 +1120,15 @@ function App() {
             },
             item.generation,
           );
-          void refreshSchemaForConn(item.connId, item.generation);
+          void refreshSchemaForConn(item.connId, item.generation, true);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        setSchemaErrorsByConnId((prev) => ({
+          ...prev,
+          'sqlite-default': formatIpcError(err),
+        }));
+      });
   }, [refreshSchemaForConn, registerConnection]);
 
   // Global shortcut dispatcher strictly routed through ShortcutScope resolver
@@ -1045,13 +1172,13 @@ function App() {
           kind: 'sql',
           title: '新建 SQL',
           connId,
-          sqlText: 'SELECT id, snowflake_id, amount_val FROM spike_records ORDER BY id ASC LIMIT 100',
+          sqlText: 'SELECT id, snowflake_id, amount_val\nFROM spike_records\nORDER BY id ASC\nLIMIT 100;',
         });
       } else if (action === 'SAVE_OR_COMMIT') {
         if (activeTab?.kind === 'grid') {
           setCommitSignal((n) => n + 1);
         } else {
-          setSecurityNotice(
+          toast.info(
             activeTab?.kind === 'schema'
               ? '请在表结构设计器中先执行 Dry-Run 迁移计划'
               : '当前工作区无待提交暂存变更',
@@ -1072,7 +1199,6 @@ function App() {
     closeTopModal,
     modalStack,
     openTab,
-    setSecurityNotice,
     toggleCommandPalette,
   ]);
 
@@ -1082,8 +1208,6 @@ function App() {
   const showTransferModal = modalStack[modalStack.length - 1] === 'export';
 
   // R4-02 & R4-03: Unified transfer modal lifecycle cleanup across ALL close/switch paths
-  // (Esc key, backdrop click, close button, tab/table/connection change) so handles & late async
-  // stage responses can NEVER leak across wizard sessions or overwrite another table's export!
   useEffect(() => {
     transferSessionIdRef.current += 1;
     transferStageSeqRef.current += 1;
@@ -1097,6 +1221,7 @@ function App() {
       setTransferSessionKey((k) => k + 1);
     }
   }, [showTransferModal, activeTab?.id, activeTab?.tableName, activeConn?.id]);
+
   const envClass = activeConn ? `rv-env-${activeConn.environment.toLowerCase()}` : 'rv-env-dev';
   const activeCap = activeConn ? capabilityByConnId[activeConn.id] : undefined;
   const isProdUnlocked = Boolean(
@@ -1112,226 +1237,457 @@ function App() {
       : activeConn.readOnly
     : true;
 
+  const activeConnTables = useMemo(
+    () => (activeConn ? schemasByConnId[activeConn.id]?.tables.map((t) => t.name) ?? [] : []),
+    [activeConn, schemasByConnId],
+  );
+
+  const handleRelockProd = useCallback(() => {
+    if (!activeConn) return;
+    void relockProdConnection({ connId: activeConn.id, generation: activeGen })
+      .then(() => {
+        revokeConnectionCapability(activeConn.id, '已在 Rust 后端复锁生产连接');
+        toast.info('PROD 连接已立即复锁为只读模式');
+      })
+      .catch((err) => toast.error(`复锁失败: ${formatIpcError(err)}`));
+  }, [activeConn, activeGen, revokeConnectionCapability]);
+
+  const openNewSqlTab = useCallback(() => {
+    const connId = activeConn?.id ?? 'sqlite-default';
+    openTab({
+      kind: 'sql',
+      title: 'SQL 查询',
+      connId,
+      sqlText: 'SELECT id, snowflake_id, amount_val\nFROM spike_records\nORDER BY id ASC\nLIMIT 100;',
+    });
+  }, [activeConn?.id, openTab]);
+
   return (
     <div className="rv-app">
-      {/* Titlebar: subscribes exclusively to selectActiveTabConnection */}
+      {/* Titlebar (44px) */}
       <header className="rv-titlebar">
         <div className="rv-titlebar-left">
-          <span className="rv-brand">Rivet</span>
+          <span className="rv-brand-wrap">
+            <IconRivetMark size={18} />
+            <span className="rv-brand">Rivet</span>
+          </span>
+          <span className="rv-title-divider" />
           {activeConn && (
             <div className="rv-conn-breadcrumb">
               <span className={`rv-env-dot ${envClass}`} />
-              <span className="rv-truncate">{activeConn.name}</span>
+              <span className="rv-truncate" title={activeConn.database}>
+                {activeConn.name}
+              </span>
               <span className={`rv-env-tag mono ${envClass}`}>{activeConn.environment}</span>
-              {effectiveReadOnly ? (
-                <span className="rv-ro-pill mono">RO</span>
-              ) : (
-                <span className="rv-unlocked-pill mono">UNLOCKED</span>
-              )}
-              {activeConn.environment === 'PROD' &&
-                (isProdUnlocked ? (
+              {activeConn.environment === 'PROD' ? (
+                isProdUnlocked ? (
                   <button
                     type="button"
-                    className="btn"
-                    onClick={() => {
-                      void relockProdConnection({ connId: activeConn.id, generation: activeGen })
-                        .then(() => revokeConnectionCapability(activeConn.id, '已在 Rust 后端复锁生产连接'))
-                        .catch((err) => setSecurityNotice(`复锁失败: ${formatIpcError(err)}`));
-                    }}
+                    className="rv-lock-chip is-unlocked is-clickable mono"
+                    onClick={handleRelockProd}
+                    title="点击立即复锁为只读"
                   >
-                    立即复锁
+                    <IconUnlock size={11} />
+                    <span>UNLOCKED · 复锁</span>
                   </button>
                 ) : (
                   <button
                     type="button"
-                    className="btn"
+                    className="rv-lock-chip is-ro is-clickable mono"
                     onClick={() => openModal('unlockProd')}
+                    title="生产只读保护已启用；点击申请临时解锁"
                   >
-                    临时解锁
+                    <IconLock size={11} />
+                    <span>RO · 解锁</span>
                   </button>
-                ))}
+                )
+              ) : (
+                <span className={`rv-lock-chip mono ${effectiveReadOnly ? 'is-ro' : 'is-unlocked'}`}>
+                  {effectiveReadOnly ? <IconLock size={11} /> : <IconUnlock size={11} />}
+                  <span>{effectiveReadOnly ? 'RO' : 'RW'}</span>
+                </span>
+              )}
             </div>
           )}
         </div>
 
         <button type="button" className="rv-cmd-trigger" onClick={toggleCommandPalette}>
-          <span>搜索表、查询或命令...</span>
+          <span className="rv-cmd-trigger-left">
+            <IconSearch size={13} />
+            <span className="rv-truncate">搜索表、连接或命令...</span>
+          </span>
           <kbd className="mono">Ctrl+K</kbd>
         </button>
 
         <div className="rv-titlebar-right">
-          <button type="button" className="btn" onClick={() => openModal('connection')}>
-            新建连接
+          <button type="button" className="btn" onClick={openNewSqlTab} title="新建 SQL 查询 (Ctrl+T)">
+            <IconTerminal size={13} />
+            <span className="rv-btn-label-hide-sm">新建查询</span>
           </button>
-          <button type="button" className="btn" onClick={() => openModal('export')}>
-            导入/导出
+          <button type="button" className="btn" onClick={() => openModal('export')} title="数据导入 / 导出">
+            <IconTransfer size={13} />
+            <span className="rv-btn-label-hide-sm">导入/导出</span>
           </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() =>
-              openTab({
-                kind: 'schema',
-                title: '表结构设计器',
-                connId: activeConn?.id ?? 'sqlite-default',
-                tableName: activeTab?.tableName ?? 'spike_records',
-              })
-            }
-          >
-            表结构
+          <button type="button" className="btn" onClick={() => openModal('connection')} title="新建数据库连接">
+            <IconPlus size={13} />
+            <span className="rv-btn-label-hide-sm">新建连接</span>
           </button>
           <button
             type="button"
-            className="btn"
+            className="rv-icon-btn"
+            style={{ color: 'var(--text-primary)' }}
             onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+            aria-label="切换主题"
           >
-            {theme === 'dark' ? '浅色主题' : '深色主题'}
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() =>
-              openTab({
-                kind: 'sql',
-                title: 'SQL 查询',
-                connId: activeConn?.id ?? 'sqlite-default',
-                sqlText: 'SELECT id, snowflake_id, amount_val FROM spike_records LIMIT 100',
-              })
-            }
-          >
-            新建查询
+            {theme === 'dark' ? <IconSun size={15} /> : <IconMoon size={15} />}
           </button>
         </div>
       </header>
 
       <div className="rv-body">
+        {/* 44px Activity Rail */}
+        <nav className="rv-rail" aria-label="主导航">
+          <button
+            type="button"
+            className={`rv-rail-btn ${railPanel === 'explorer' ? 'is-active' : ''}`}
+            onClick={() => setRailPanel('explorer')}
+            title="对象资源管理器"
+          >
+            <IconDatabase size={16} />
+          </button>
+          <button
+            type="button"
+            className={`rv-rail-btn ${railPanel === 'history' ? 'is-active' : ''}`}
+            onClick={() => setRailPanel('history')}
+            title="脱敏执行历史"
+          >
+            <IconHistory size={16} />
+          </button>
+          <button
+            type="button"
+            className="rv-rail-btn"
+            onClick={() =>
+              openTab({
+                kind: 'schema',
+                title: `结构 · ${activeTab?.tableName ?? activeConnTables[0] ?? 'spike_records'}`,
+                connId: activeConn?.id ?? 'sqlite-default',
+                tableName: activeTab?.tableName ?? activeConnTables[0] ?? 'spike_records',
+              })
+            }
+            title="表结构设计器"
+          >
+            <IconColumns size={16} />
+          </button>
+          <div className="rv-rail-spacer" />
+          <button
+            type="button"
+            className={`rv-rail-btn ${activeTab?.kind === 'spike1' ? 'is-active' : ''}`}
+            onClick={() =>
+              openTab({
+                kind: 'spike1',
+                title: 'Spike 1 流式诊断',
+                connId: 'sqlite-default',
+              })
+            }
+            title="Spike 1 100k 流式背压诊断"
+          >
+            <IconActivity size={16} />
+          </button>
+        </nav>
+
+        {/* Left Secondary Panel (Explorer or History) */}
         <aside className="rv-sidebar">
-          <div className="rv-sidebar-section">
-            <div className="rv-sidebar-heading">对象资源管理器</div>
-            {Object.values(connectionsById).map((conn) => {
-              const connGen = useWorkspaceStore.getState().connections.generationById[conn.id] ?? 1;
-              const snap = schemasByConnId[conn.id];
-              const connTables = snap?.tables ?? [];
-              return (
-                <div key={conn.id} className="rv-tree-group">
+          {railPanel === 'explorer' ? (
+            <>
+              <div className="rv-sidebar-top">
+                <div className="rv-sidebar-header">
+                  <span className="rv-sidebar-heading">对象资源管理器</span>
                   <button
                     type="button"
-                    className={`rv-tree-item ${activeConn?.id === conn.id ? 'is-active' : ''}`}
-                    onClick={() => {
-                      selectConnection(conn.id);
-                      if (!snap) void refreshSchemaForConn(conn.id, connGen);
-                    }}
+                    className="rv-icon-btn-xs"
+                    title="新建连接"
+                    onClick={() => openModal('connection')}
                   >
-                    <span className={`rv-env-dot rv-env-${conn.environment.toLowerCase()}`} />
-                    <span className="rv-truncate">{conn.name}</span>
+                    <IconPlus size={13} />
                   </button>
-                  <div className="rv-grid-toolbar-group" style={{ padding: '2px 8px' }}>
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ height: 22, fontSize: 11, padding: '0 6px' }}
-                      onClick={() => {
-                        void pingConnection({ connId: conn.id, generation: connGen })
-                          .then((p) => setSecurityNotice(`Ping ${conn.name}: ${p.serverVersion} (${p.latencyMs}ms)`))
-                          .catch((err) => setSecurityNotice(`Ping 失败: ${formatIpcError(err)}`));
-                      }}
-                    >
-                      Ping
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ height: 22, fontSize: 11, padding: '0 6px' }}
-                      onClick={() => void refreshSchemaForConn(conn.id, connGen)}
-                    >
-                      刷新
-                    </button>
-                    {conn.id !== 'sqlite-default' && (
-                      <button
-                        type="button"
-                        className="btn"
-                        style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+                </div>
+                <div className="rv-search-box">
+                  <IconSearch size={12} />
+                  <input
+                    className="rv-search-input"
+                    placeholder="筛选表或连接..."
+                    value={treeSearch}
+                    onChange={(e) => setTreeSearch(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="rv-sidebar-scroll">
+                {Object.values(connectionsById).map((conn) => {
+                  const connGen = generationById[conn.id] ?? 1;
+                  const snap = schemasByConnId[conn.id];
+                  const q = treeSearch.trim().toLowerCase();
+                  const connMatches = !q || conn.name.toLowerCase().includes(q);
+                  const connTables = (snap?.tables ?? []).filter(
+                    (t) => connMatches || t.name.toLowerCase().includes(q),
+                  );
+                  if (!connMatches && connTables.length === 0) return null;
+                  const isCollapsed = Boolean(collapsedConns[conn.id]) && !q;
+
+                  return (
+                    <div key={conn.id} className="rv-tree-group">
+                      <div
+                        className={`rv-tree-conn-row ${activeConn?.id === conn.id ? 'is-active' : ''}`}
                         onClick={() => {
-                          void closeConnection({ connId: conn.id, generation: connGen })
-                            .then(() => {
-                              setSecurityNotice(`已断开连接 ${conn.name} 并吊销租约`);
-                            })
-                            .catch((err) => setSecurityNotice(`断开失败: ${formatIpcError(err)}`));
+                          selectConnection(conn.id);
+                          setCollapsedConns((prev) => ({ ...prev, [conn.id]: !prev[conn.id] }));
+                          if (!snap) void refreshSchemaForConn(conn.id, connGen, true);
                         }}
                       >
-                        断开
-                      </button>
-                    )}
-                  </div>
-                  {connTables.length > 0 ? (
-                    connTables.map((tbl) => (
-                      <button
-                        key={`${conn.id}:${tbl.schema ?? ''}:${tbl.name}`}
-                        type="button"
-                        className="rv-tree-child mono"
-                        onClick={() =>
-                          openTab({
-                            kind: 'grid',
-                            title: tbl.name,
-                            connId: conn.id,
-                            tableName: tbl.name,
+                        <span style={{ color: 'var(--text-muted)', display: 'inline-flex' }}>
+                          {isCollapsed ? <IconChevronRight size={12} /> : <IconChevronDown size={12} />}
+                        </span>
+                        <span className={`rv-env-dot rv-env-${conn.environment.toLowerCase()}`} />
+                        <span className="rv-truncate" title={conn.database}>
+                          {conn.name}
+                        </span>
+                        <span className="rv-tree-conn-actions" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="rv-icon-btn-xs"
+                            title="Ping 检测延迟"
+                            onClick={() => {
+                              void pingConnection({ connId: conn.id, generation: connGen })
+                                .then((p) => {
+                                  const msg = `Ping ${conn.name}: ${p.serverVersion} (${p.latencyMs}ms)`;
+                                  setSecurityNotice(msg);
+                                  toast.success(msg);
+                                })
+                                .catch((err) => toast.error(`Ping 失败: ${formatIpcError(err)}`));
+                            }}
+                          >
+                            <IconPlug size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="rv-icon-btn-xs"
+                            title="刷新表结构"
+                            onClick={() => void refreshSchemaForConn(conn.id, connGen, false)}
+                          >
+                            <IconRefresh size={11} />
+                          </button>
+                          {conn.id !== 'sqlite-default' && (
+                            <button
+                              type="button"
+                              className="rv-icon-btn-xs"
+                              title="关闭连接"
+                              onClick={() => {
+                                void closeConnection({ connId: conn.id, generation: connGen })
+                                  .then(() => {
+                                    revokeConnectionCapability(conn.id, '连接已关闭');
+                                    toast.info(`已关闭连接 ${conn.name}`);
+                                  })
+                                  .catch((err) => toast.error(`关闭失败: ${formatIpcError(err)}`));
+                              }}
+                            >
+                              <IconX size={11} />
+                            </button>
+                          )}
+                        </span>
+                      </div>
+
+                      {!isCollapsed &&
+                        (connTables.length === 0 ? (
+                          schemaErrorsByConnId[conn.id] ? (
+                            <div
+                              className="rv-muted"
+                              style={{
+                                padding: '6px 12px 6px 24px',
+                                fontSize: 11,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 6,
+                              }}
+                            >
+                              <span className="warn">未连接桌面后端</span>
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                                onClick={() => void refreshSchemaForConn(conn.id, connGen, false)}
+                              >
+                                重试
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="rv-muted" style={{ padding: '4px 24px', fontSize: 11 }}>
+                              {snap ? '暂无匹配数据表' : '正在加载结构...'}
+                            </div>
+                          )
+                        ) : (
+                          connTables.map((tbl) => {
+                            const isActiveTbl =
+                              activeTab?.kind === 'grid' &&
+                              activeTab.connId === conn.id &&
+                              activeTab.tableName === tbl.name;
+                            return (
+                              <div
+                                key={`${conn.id}-${tbl.name}`}
+                                className={`rv-tree-table-row ${isActiveTbl ? 'is-active' : ''}`}
+                                onClick={() =>
+                                  openTab({
+                                    kind: 'grid',
+                                    title: tbl.name,
+                                    connId: conn.id,
+                                    tableName: tbl.name,
+                                  })
+                                }
+                              >
+                                <IconTable size={12} />
+                                <span className="rv-truncate mono">{tbl.name}</span>
+                                <span className="rv-tree-table-meta">
+                                  <span className="rv-tree-col-count mono">{tbl.columns.length}c</span>
+                                  <button
+                                    type="button"
+                                    className="rv-icon-btn-xs rv-tree-hover-btn"
+                                    title={`设计 ${tbl.name} 表结构`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openTab({
+                                        kind: 'schema',
+                                        title: `结构 · ${tbl.name}`,
+                                        connId: conn.id,
+                                        tableName: tbl.name,
+                                      });
+                                    }}
+                                  >
+                                    <IconColumns size={11} />
+                                  </button>
+                                </span>
+                              </div>
+                            );
                           })
-                        }
-                      >
-                        <span className="rv-truncate">{tbl.name}</span>
-                        <span className="rv-muted">{tbl.columns.length} cols</span>
-                      </button>
-                    ))
-                  ) : (
-                    <div className="rv-muted mono" style={{ padding: '4px 12px', fontSize: 11 }}>
-                      点击「刷新」加载真实表列表
+                        ))}
                     </div>
-                  )}
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="rv-sidebar-top">
+                <div className="rv-sidebar-header">
+                  <span className="rv-sidebar-heading">脱敏执行历史</span>
+                  <span className="rv-muted mono">{history.length}</span>
+                </div>
+              </div>
+              <div className="rv-sidebar-scroll">
+                {history.length === 0 ? (
+                  <div className="rv-grid-empty" style={{ padding: '24px 8px', fontSize: 12 }}>
+                    尚无 SQL 执行历史
+                  </div>
+                ) : (
+                  history.map((item) => (
+                    <div
+                      key={item.id}
+                      className="rv-history-item is-clickable"
+                      onClick={() =>
+                        openTab({
+                          kind: 'sql',
+                          title: '历史 SQL',
+                          connId: item.connId,
+                          sqlText: item.sqlRedacted,
+                        })
+                      }
+                    >
+                      <div className="rv-history-meta mono">
+                        <span className={`rv-status-pill rv-status-${item.status}`}>{item.status}</span>
+                        <span>{item.rowsReturned} rows</span>
+                      </div>
+                      <div className="rv-history-sql mono rv-truncate" title={item.sqlRedacted}>
+                        {item.sqlRedacted}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+        </aside>
+
+        {/* Main Workspace */}
+        <main className="rv-workspace">
+          <div className="rv-tabbar" role="tablist">
+            {tabs.map((tab) => {
+              const isActive = activeTab?.id === tab.id;
+              const isDirty = (dirtyTabs[tab.id] ?? 0) > 0;
+              return (
+                <div
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={isActive}
+                  className={`rv-tab ${isActive ? 'is-active' : ''}`}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  <span style={{ color: 'var(--text-muted)', display: 'inline-flex', flexShrink: 0 }}>
+                    {tab.kind === 'grid' ? (
+                      <IconTable size={12} />
+                    ) : tab.kind === 'sql' ? (
+                      <IconTerminal size={12} />
+                    ) : tab.kind === 'schema' ? (
+                      <IconColumns size={12} />
+                    ) : (
+                      <IconActivity size={12} />
+                    )}
+                  </span>
+                  <span className="rv-truncate">{tab.title}</span>
+                  {isDirty && <span className="rv-tab-dirty-dot" title="存在未提交暂存变更" />}
+                  <button
+                    type="button"
+                    className="rv-tab-close"
+                    aria-label={`关闭 ${tab.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void closeTab(tab.id);
+                    }}
+                  >
+                    <IconX size={11} />
+                  </button>
                 </div>
               );
             })}
           </div>
-        </aside>
-
-        <main className="rv-workspace">
-          <div className="rv-tabbar" role="tablist">
-            {tabs.map((tab) => (
-              <div
-                key={tab.id}
-                role="tab"
-                aria-selected={activeTab?.id === tab.id}
-                className={`rv-tab ${activeTab?.id === tab.id ? 'is-active' : ''}`}
-                onClick={() => setActiveTab(tab.id)}
-              >
-                <span className="rv-truncate">{tab.title}</span>
-                <button
-                  type="button"
-                  className="rv-tab-close"
-                  aria-label={`关闭 ${tab.title}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void closeTab(tab.id);
-                  }}
-                >
-                  ×
-                </button>
-              </div>
-            ))}
-          </div>
 
           <div className="rv-pane">
             {!activeTab ? (
-              <div className="rv-grid-empty">按 Ctrl+T 新建 SQL 查询或从左侧打开数据表</div>
+              <div className="rv-grid-empty">
+                <IconDatabase size={26} />
+                <span>从左侧选择数据表，或按 Ctrl+T 新建 SQL 查询</span>
+                <div className="rv-grid-toolbar-group" style={{ marginTop: 6 }}>
+                  <button type="button" className="btn btn-primary" onClick={openNewSqlTab}>
+                    <IconTerminal size={13} />
+                    <span>新建 SQL 查询</span>
+                  </button>
+                  <button type="button" className="btn" onClick={toggleCommandPalette}>
+                    <IconSearch size={13} />
+                    <span>打开命令面板 (Ctrl+K)</span>
+                  </button>
+                </div>
+              </div>
             ) : activeTab.kind === 'grid' ? (
               <GridTabPane
                 key={activeTab.id}
                 tab={activeTab}
                 generation={activeGen}
+                readOnly={effectiveReadOnly}
                 tableMeta={schemasByConnId[activeTab.connId]?.tables.find(
                   (t) => t.name === (activeTab.tableName ?? 'spike_records'),
                 )}
                 capability={activeCap}
                 commitSignal={commitSignal}
+                onDirtyCountChange={handleDirtyCountChange}
               />
             ) : activeTab.kind === 'sql' ? (
               <SqlConsole
@@ -1354,7 +1710,7 @@ function App() {
                 capability={activeCap}
                 onRequestUnlockProd={() => openModal('unlockProd')}
                 onSchemaChanged={() => {
-                  if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen);
+                  if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, true);
                 }}
               />
             ) : (
@@ -1364,13 +1720,14 @@ function App() {
         </main>
       </div>
 
+      {/* Statusbar (24px) */}
       <footer className="rv-statusbar mono">
-        <span>
+        <span className="rv-truncate">
           {activeConn ? `${activeConn.engine.toUpperCase()} · ${activeConn.database}` : '无活动连接'}
           {lastSecurityNotice ? ` · ${lastSecurityNotice}` : ''}
         </span>
-        <span>
-          Gen #{activeGen} · {effectiveReadOnly ? 'ReadOnly' : 'TempWrite'} ·{' '}
+        <span style={{ flexShrink: 0 }}>
+          Gen #{activeGen} · {effectiveReadOnly ? 'ReadOnly' : 'Writable'} ·{' '}
           {activeTask ? `Task ${activeTask.status}` : 'Idle'}
         </span>
       </footer>
@@ -1390,7 +1747,8 @@ function App() {
           onCreated={(conn, gen) => {
             registerConnection(conn, gen);
             selectConnection(conn.id);
-            void refreshSchemaForConn(conn.id, gen);
+            toast.success(`已创建连接 ${conn.name} (${conn.environment})`);
+            void refreshSchemaForConn(conn.id, gen, true);
           }}
           onClose={closeTopModal}
         />
@@ -1509,24 +1867,25 @@ function App() {
                   if (transferSessionIdRef.current !== reqSession) return;
                   setTransferErrors(res.errors);
                   if (res.cancelled) {
-                    setTransferProgress(
-                      `导入已取消: 已提交 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`,
-                    );
+                    const msg = `导入已取消: 已提交 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`;
+                    setTransferProgress(msg);
+                    toast.warn(msg);
                   } else {
-                    setTransferProgress(
-                      `导入完成: 新增 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`,
-                    );
+                    const msg = `导入完成: 新增 ${res.imported} / 更新 ${res.updated} / 跳过 ${res.skipped} / 失败 ${res.failed}`;
+                    setTransferProgress(msg);
+                    toast.success(msg);
                   }
                 })
                 .catch((err) => {
                   if (transferSessionIdRef.current !== reqSession) return;
-                  setTransferProgress(`导入被拦截: ${formatIpcError(err)}`);
+                  const msg = `导入被拦截: ${formatIpcError(err)}`;
+                  setTransferProgress(msg);
+                  toast.error(msg);
                 })
                 .finally(() => setTransferRunning(false));
             }}
             onStartExport={(opts) => {
               const reqSession = transferSessionIdRef.current;
-              // Single-use export destination consumption (R4-03): clear immediately before invoking
               setExportDestHandle(null);
               setTransferRunning(true);
               void startExport({
@@ -1544,28 +1903,30 @@ function App() {
                 .then((res) => {
                   if (transferSessionIdRef.current !== reqSession) return;
                   if (res.cancelled) {
-                    setTransferProgress(
-                      `导出已取消（未生成目标文件，已处理 ${res.rowsWritten} 行）`,
-                    );
+                    const msg = `导出已取消（未生成目标文件，已处理 ${res.rowsWritten} 行）`;
+                    setTransferProgress(msg);
+                    toast.warn(msg);
                   } else {
-                    setTransferProgress(
-                      `原子导出完成: ${res.rowsWritten} 行 / ${res.bytesWritten} B`,
-                    );
+                    const msg = `原子导出完成: ${res.rowsWritten} 行 / ${res.bytesWritten} B`;
+                    setTransferProgress(msg);
+                    toast.success(msg);
                   }
                 })
                 .catch((err) => {
                   if (transferSessionIdRef.current !== reqSession) return;
-                  setTransferProgress(`导出失败: ${formatIpcError(err)}`);
+                  const msg = `导出失败: ${formatIpcError(err)}`;
+                  setTransferProgress(msg);
+                  toast.error(msg);
                 })
                 .finally(() => setTransferRunning(false));
             }}
             onCancelTask={() => {
               void cancelTransferTask()
-                .then((cancelled) =>
-                  setTransferProgress(
-                    cancelled ? '已向 Rust 后端发送传输取消信号' : '当前无运行中的传输任务',
-                  ),
-                )
+                .then((cancelled) => {
+                  const msg = cancelled ? '已向 Rust 后端发送传输取消信号' : '当前无运行中的传输任务';
+                  setTransferProgress(msg);
+                  toast.info(msg);
+                })
                 .catch((err) => setTransferProgress(`取消失败: ${formatIpcError(err)}`));
             }}
             onClose={closeTopModal}
@@ -1574,47 +1935,64 @@ function App() {
       })()}
 
       {showCommandPalette && (
-        <div className="rv-modal-backdrop" onClick={closeTopModal}>
-          <div className="rv-command-palette" onClick={(e) => e.stopPropagation()}>
-            <div className="rv-palette-header">
-              <span>命令面板</span>
-              <kbd className="mono">Esc</kbd>
-            </div>
-            <div className="rv-palette-list">
-              <button
-                type="button"
-                className="rv-palette-item"
-                onClick={() => {
-                  openTab({
-                    kind: 'sql',
-                    title: 'SQL 查询',
-                    connId: activeConn?.id ?? 'sqlite-default',
-                    sqlText: 'SELECT id, snowflake_id, amount_val FROM spike_records LIMIT 500',
-                  });
-                  closeTopModal();
-                }}
-              >
-                新建 SQL 控制台 (Ctrl+T)
-              </button>
-              <button
-                type="button"
-                className="rv-palette-item"
-                onClick={() => {
-                  openTab({
-                    kind: 'grid',
-                    title: 'spike_records',
-                    connId: activeConn?.id ?? 'sqlite-default',
-                    tableName: 'spike_records',
-                  });
-                  closeTopModal();
-                }}
-              >
-                打开数据表：spike_records
-              </button>
-            </div>
-          </div>
-        </div>
+        <CommandPalette
+          connections={Object.values(connectionsById).map((c) => ({
+            id: c.id,
+            name: c.name,
+            environment: c.environment,
+          }))}
+          activeConnId={activeConn?.id ?? null}
+          activeConnIsProd={activeConn?.environment === 'PROD'}
+          isProdUnlocked={isProdUnlocked}
+          tables={activeConnTables}
+          theme={theme}
+          onOpenTable={(tbl) =>
+            openTab({
+              kind: 'grid',
+              title: tbl,
+              connId: activeConn?.id ?? 'sqlite-default',
+              tableName: tbl,
+            })
+          }
+          onOpenTableSchema={(tbl) =>
+            openTab({
+              kind: 'schema',
+              title: `结构 · ${tbl}`,
+              connId: activeConn?.id ?? 'sqlite-default',
+              tableName: tbl,
+            })
+          }
+          onSelectConnection={(connId) => {
+            selectConnection(connId);
+            const g = generationById[connId] ?? 1;
+            if (!schemasByConnId[connId]) void refreshSchemaForConn(connId, g, true);
+          }}
+          onNewSqlTab={openNewSqlTab}
+          onNewConnection={() => openModal('connection')}
+          onOpenTransfer={() => openModal('export')}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onUnlockOrRelockProd={() => {
+            if (isProdUnlocked) {
+              handleRelockProd();
+            } else {
+              openModal('unlockProd');
+            }
+          }}
+          onRefreshSchema={() => {
+            if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, false);
+          }}
+          onOpenSpikePanel={() =>
+            openTab({
+              kind: 'spike1',
+              title: 'Spike 1 流式诊断',
+              connId: 'sqlite-default',
+            })
+          }
+          onClose={closeTopModal}
+        />
       )}
+
+      <ToastContainer />
     </div>
   );
 }
