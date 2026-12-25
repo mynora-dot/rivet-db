@@ -23,6 +23,7 @@ fn main() {
         "export_start",
         "ddl_plan",
         "ddl_execute",
+        "schema_diff",
         "saved_query_list",
         "saved_query_save",
         "saved_query_delete",

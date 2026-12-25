@@ -12,6 +12,7 @@ import {
   IconEdit,
   IconFileCode,
   IconFilter,
+  IconGitCompare,
   IconHistory,
   IconLock,
   IconMoon,
@@ -86,6 +87,7 @@ interface RowChangeDto {
   delete: boolean;
 }
 import { SchemaDesigner } from './schema/SchemaDesigner';
+import { SchemaDiffView } from './schema/SchemaDiffView';
 import { SqlConsole } from './sql/SqlConsole';
 import { resolveShortcutAction } from './sql/shortcuts';
 import {
@@ -1516,6 +1518,20 @@ function App() {
           </button>
           <button
             type="button"
+            className={`rv-rail-btn ${activeTab?.kind === 'diff' ? 'is-active' : ''}`}
+            onClick={() =>
+              openTab({
+                kind: 'diff',
+                title: '结构比对',
+                connId: activeConn?.id ?? 'sqlite-default',
+              })
+            }
+            title="结构比对 (Schema Diff)"
+          >
+            <IconGitCompare size={16} />
+          </button>
+          <button
+            type="button"
             className="rv-rail-btn"
             onClick={() =>
               openTab({
@@ -1849,6 +1865,8 @@ function App() {
                       <IconColumns size={12} />
                     ) : tab.kind === 'er' ? (
                       <IconShare2 size={12} />
+                    ) : tab.kind === 'diff' ? (
+                      <IconGitCompare size={12} />
                     ) : (
                       <IconActivity size={12} />
                     )}
@@ -1948,6 +1966,21 @@ function App() {
                     title: tbl,
                     connId: activeTab.connId,
                     tableName: tbl,
+                  })
+                }
+              />
+            ) : activeTab.kind === 'diff' ? (
+              <SchemaDiffView
+                key={activeTab.id}
+                connections={Object.values(connectionsById)}
+                generationById={generationById}
+                defaultSourceId={activeConn?.id ?? 'sqlite-default'}
+                onLoadSqlInTarget={(targetConnId, sql) =>
+                  openTab({
+                    kind: 'sql',
+                    title: 'Schema Diff 迁移脚本',
+                    connId: targetConnId,
+                    sqlText: sql,
                   })
                 }
               />
@@ -2223,6 +2256,13 @@ function App() {
             openTab({
               kind: 'er',
               title: `ER 图 · ${activeConn?.name ?? 'SQLite'}`,
+              connId: activeConn?.id ?? 'sqlite-default',
+            })
+          }
+          onOpenSchemaDiff={() =>
+            openTab({
+              kind: 'diff',
+              title: '结构比对',
               connId: activeConn?.id ?? 'sqlite-default',
             })
           }

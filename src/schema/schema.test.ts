@@ -170,6 +170,7 @@ describe('SchemaDesigner Execution Gate (T3-07)', () => {
       'allow-export-start',
       'allow-ddl-plan',
       'allow-ddl-execute',
+      'allow-schema-diff',
       'allow-saved-query-list',
       'allow-saved-query-save',
       'allow-saved-query-delete',

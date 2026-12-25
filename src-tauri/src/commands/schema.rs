@@ -424,3 +424,47 @@ pub fn ddl_execute(
         request,
     )
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffRequest {
+    pub source_conn_id: String,
+    pub source_generation: u64,
+    pub target_conn_id: String,
+    pub target_generation: u64,
+}
+
+/// Live connection-to-connection Schema Diff (T4-02):
+/// - Same-engine generates dialect-safe migration SQL (destructive DROPs commented out by default).
+/// - Cross-engine returns `ReportOnlyCrossEngine` with `executable = false` and zero SQL statements.
+#[tauri::command]
+pub async fn schema_diff(
+    registry: State<'_, Arc<ConnectionRegistry>>,
+    request: SchemaDiffRequest,
+) -> Result<crate::schema::diff::SchemaDiffReport, ApiError> {
+    let src_lease = ConnectionLease {
+        conn_id: request.source_conn_id.clone(),
+        generation: ConnectionGeneration(request.source_generation),
+    };
+    let tgt_lease = ConnectionLease {
+        conn_id: request.target_conn_id.clone(),
+        generation: ConnectionGeneration(request.target_generation),
+    };
+    let src_cfg = registry.get_config(&src_lease.conn_id)?;
+    let tgt_cfg = registry.get_config(&tgt_lease.conn_id)?;
+    let src_driver = registry.driver_for_lease(&src_lease)?;
+    let tgt_driver = registry.driver_for_lease(&tgt_lease)?;
+
+    let src_snap = src_driver
+        .as_driver()
+        .schema_snapshot(src_lease)
+        .await
+        .map_err(ApiError::from)?;
+    let tgt_snap = tgt_driver
+        .as_driver()
+        .schema_snapshot(tgt_lease)
+        .await
+        .map_err(ApiError::from)?;
+
+    crate::schema::diff::diff_schema_snapshots(src_cfg.engine, tgt_cfg.engine, &src_snap, &tgt_snap)
+}

@@ -484,3 +484,51 @@ export async function saveErLayout(
 ): Promise<void> {
   return invoke<void>('er_layout_save', { request: { connId, schemaHash, layoutJson } });
 }
+
+export interface ColumnDiffEntryDto {
+  columnName: string;
+  kind: 'added' | 'removed' | 'typeChanged' | 'nullabilityChanged' | 'primaryKeyChanged';
+  sourceDetail?: string | null;
+  targetDetail?: string | null;
+}
+
+export interface ForeignKeyDiffEntryDto {
+  kind: 'added' | 'removed';
+  fromColumn: string;
+  toTable: string;
+  toColumn: string;
+}
+
+export interface TableDiffEntryDto {
+  tableName: string;
+  kind: 'added' | 'removed' | 'modified' | 'unchanged';
+  columnDiffs: ColumnDiffEntryDto[];
+  fkDiffs: ForeignKeyDiffEntryDto[];
+}
+
+export interface SchemaDiffReportDto {
+  sourceEngine: 'sqlite' | 'mysql' | 'postgres';
+  targetEngine: 'sqlite' | 'mysql' | 'postgres';
+  sourceSchemaHash: string;
+  targetSchemaHash: string;
+  mode: 'executableSameEngine' | 'reportOnlyCrossEngine';
+  executable: boolean;
+  summary: {
+    addedTables: number;
+    removedTables: number;
+    modifiedTables: number;
+    unchangedTables: number;
+  };
+  tableDiffs: TableDiffEntryDto[];
+  statements: PlannedStatementDto[];
+  warnings: MigrationWarningDto[];
+}
+
+export async function runSchemaDiff(request: {
+  sourceConnId: string;
+  sourceGeneration: number;
+  targetConnId: string;
+  targetGeneration: number;
+}): Promise<SchemaDiffReportDto> {
+  return invoke<SchemaDiffReportDto>('schema_diff', { request });
+}

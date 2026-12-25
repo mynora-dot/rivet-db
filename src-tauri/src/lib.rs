@@ -211,9 +211,10 @@ pub fn run() {
             commands::transfer::transfer_cancel,
             commands::transfer::import_start,
             commands::transfer::export_start,
-            // Three-engine DDL Migration Planner and plan-bound execution
+            // Three-engine DDL Migration Planner, plan-bound execution, and Schema Diff (T4-02)
             commands::schema::ddl_plan,
             commands::schema::ddl_execute,
+            commands::schema::schema_diff,
             // Workspace saved queries & schema-hash-keyed ER diagram layouts (T4-01)
             commands::workspace::saved_query_list,
             commands::workspace::saved_query_save,

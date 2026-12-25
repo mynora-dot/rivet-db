@@ -335,3 +335,153 @@ fn ddl_planner_detects_default_changes_and_marks_sqlite_rebuild_non_executable()
         .iter()
         .any(|w| w.code == "SQLITE_TABLE_REBUILD_REQUIRED"));
 }
+
+#[test]
+fn t4_02_schema_diff_same_engine_vs_cross_engine_report_only() {
+    use rivet_db_lib::drivers::{ColumnMeta, ForeignKeyMeta, SchemaSnapshot, TableMeta};
+    use rivet_db_lib::schema::diff::{diff_schema_snapshots, SchemaDiffMode, TableDiffKind};
+
+    let source_snap = SchemaSnapshot {
+        conn_id: "src-1".into(),
+        generation: 1,
+        schema_hash: "src-hash".into(),
+        tables: vec![
+            TableMeta {
+                schema: None,
+                name: "users".into(),
+                columns: vec![
+                    ColumnMeta {
+                        name: "id".into(),
+                        data_type: "INTEGER".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                    },
+                    ColumnMeta {
+                        name: "email".into(),
+                        data_type: "TEXT".into(),
+                        nullable: false,
+                        is_primary_key: false,
+                    },
+                    ColumnMeta {
+                        name: "tier".into(),
+                        data_type: "TEXT".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                    },
+                ],
+                foreign_keys: vec![],
+            },
+            TableMeta {
+                schema: None,
+                name: "orders".into(),
+                columns: vec![
+                    ColumnMeta {
+                        name: "id".into(),
+                        data_type: "INTEGER".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                    },
+                    ColumnMeta {
+                        name: "user_id".into(),
+                        data_type: "INTEGER".into(),
+                        nullable: false,
+                        is_primary_key: false,
+                    },
+                ],
+                foreign_keys: vec![ForeignKeyMeta {
+                    from_column: "user_id".into(),
+                    to_table: "users".into(),
+                    to_column: "id".into(),
+                }],
+            },
+        ],
+    };
+
+    let target_snap = SchemaSnapshot {
+        conn_id: "tgt-1".into(),
+        generation: 1,
+        schema_hash: "tgt-hash".into(),
+        tables: vec![
+            TableMeta {
+                schema: None,
+                name: "users".into(),
+                columns: vec![
+                    ColumnMeta {
+                        name: "id".into(),
+                        data_type: "INTEGER".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                    },
+                    ColumnMeta {
+                        name: "email".into(),
+                        data_type: "TEXT".into(),
+                        nullable: false,
+                        is_primary_key: false,
+                    },
+                ],
+                foreign_keys: vec![],
+            },
+            TableMeta {
+                schema: None,
+                name: "legacy_logs".into(),
+                columns: vec![ColumnMeta {
+                    name: "id".into(),
+                    data_type: "INTEGER".into(),
+                    nullable: false,
+                    is_primary_key: true,
+                }],
+                foreign_keys: vec![],
+            },
+        ],
+    };
+
+    // 1. Same-engine SQLite -> SQLite produces executable CREATE + ALTER + commented DROP TABLE
+    let same = diff_schema_snapshots(
+        EngineKind::Sqlite,
+        EngineKind::Sqlite,
+        &source_snap,
+        &target_snap,
+    )
+    .expect("same-engine schema diff should succeed");
+    assert_eq!(same.mode, SchemaDiffMode::ExecutableSameEngine);
+    assert!(same.executable);
+    assert_eq!(same.summary.added_tables, 1); // orders
+    assert_eq!(same.summary.modified_tables, 1); // users (+tier)
+    assert_eq!(same.summary.removed_tables, 1); // legacy_logs
+    assert!(same
+        .statements
+        .iter()
+        .any(|s| s.sql.contains("CREATE TABLE") && s.sql.contains("orders")));
+    assert!(same.statements.iter().any(|s| s.sql.contains("ALTER TABLE")
+        && s.sql.contains("ADD COLUMN")
+        && s.sql.contains("tier")));
+    let drop_stmt = same
+        .statements
+        .iter()
+        .find(|s| s.sql.contains("DROP TABLE") && s.sql.contains("legacy_logs"))
+        .expect("removed table generates commented DROP TABLE");
+    assert!(drop_stmt.destructive && drop_stmt.commented_out && drop_stmt.requires_confirmation);
+
+    // 2. Cross-engine SQLite -> Postgres strictly returns ReportOnlyCrossEngine with ZERO SQL statements!
+    let cross = diff_schema_snapshots(
+        EngineKind::Sqlite,
+        EngineKind::Postgres,
+        &source_snap,
+        &target_snap,
+    )
+    .expect("cross-engine diff returns structured report");
+    assert_eq!(cross.mode, SchemaDiffMode::ReportOnlyCrossEngine);
+    assert!(!cross.executable);
+    assert!(
+        cross.statements.is_empty(),
+        "cross-engine diff MUST emit zero executable SQL statements"
+    );
+    assert!(cross
+        .warnings
+        .iter()
+        .any(|w| w.code == "CROSS_ENGINE_REPORT_ONLY"));
+    assert!(cross
+        .table_diffs
+        .iter()
+        .any(|t| t.table_name == "orders" && t.kind == TableDiffKind::Added));
+}

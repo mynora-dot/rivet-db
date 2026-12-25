@@ -3,6 +3,7 @@ import {
   IconActivity,
   IconColumns,
   IconDatabase,
+  IconGitCompare,
   IconLock,
   IconMoon,
   IconPlus,
@@ -43,6 +44,7 @@ export interface CommandPaletteProps {
   onUnlockOrRelockProd: () => void;
   onRefreshSchema: () => void;
   onOpenErDiagram: () => void;
+  onOpenSchemaDiff: () => void;
   onOpenSpikePanel: () => void;
   onClose: () => void;
 }
@@ -64,6 +66,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onUnlockOrRelockProd,
   onRefreshSchema,
   onOpenErDiagram,
+  onOpenSchemaDiff,
   onOpenSpikePanel,
   onClose,
 }) => {
@@ -105,6 +108,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <IconShare2 size={14} />,
         keywords: 'er diagram relation foreign key 关系图 外键',
         onSelect: onOpenErDiagram,
+      },
+      {
+        id: 'cmd-schema-diff',
+        group: '常用操作',
+        label: '打开结构比对 (Schema Diff)',
+        hint: 'Diff',
+        icon: <IconGitCompare size={14} />,
+        keywords: 'schema diff compare migration 结构 比对 差异',
+        onSelect: onOpenSchemaDiff,
       },
       {
         id: 'cmd-refresh-schema',
@@ -185,6 +197,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onNewConnection,
     onNewSqlTab,
     onOpenErDiagram,
+    onOpenSchemaDiff,
     onOpenSpikePanel,
     onOpenTable,
     onOpenTableSchema,

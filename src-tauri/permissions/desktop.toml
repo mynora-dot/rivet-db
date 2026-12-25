@@ -79,3 +79,8 @@ commands.allow = ["ddl_plan"]
 identifier = "allow-ddl-execute"
 description = "Allow executing a validated, capability-gated DDL migration plan"
 commands.allow = ["ddl_execute"]
+
+[[permission]]
+identifier = "allow-schema-diff"
+description = "Allow comparing two connection schema snapshots (same-engine DDL or cross-engine report-only)"
+commands.allow = ["schema_diff"]
