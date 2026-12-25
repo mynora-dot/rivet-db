@@ -176,6 +176,9 @@ describe('SchemaDesigner Execution Gate (T3-07)', () => {
       'allow-saved-query-delete',
       'allow-er-layout-get',
       'allow-er-layout-save',
+      'allow-ai-config-get',
+      'allow-ai-config-save',
+      'allow-ai-generate-sql',
     ]) {
       expect(mainCap.permissions).toContain(perm);
     }

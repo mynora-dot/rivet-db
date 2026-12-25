@@ -10,6 +10,7 @@ import {
   IconRefresh,
   IconSearch,
   IconShare2,
+  IconSparkles,
   IconSun,
   IconTable,
   IconTerminal,
@@ -45,6 +46,7 @@ export interface CommandPaletteProps {
   onRefreshSchema: () => void;
   onOpenErDiagram: () => void;
   onOpenSchemaDiff: () => void;
+  onOpenAiAssistant: () => void;
   onOpenSpikePanel: () => void;
   onClose: () => void;
 }
@@ -67,6 +69,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onRefreshSchema,
   onOpenErDiagram,
   onOpenSchemaDiff,
+  onOpenAiAssistant,
   onOpenSpikePanel,
   onClose,
 }) => {
@@ -99,6 +102,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <IconTransfer size={14} />,
         keywords: 'csv json sql import export 导入 导出',
         onSelect: onOpenTransfer,
+      },
+      {
+        id: 'cmd-ai-sql',
+        group: '常用操作',
+        label: '打开 AI SQL 助手（Schema-Only）',
+        hint: 'AI',
+        icon: <IconSparkles size={14} />,
+        keywords: 'ai ollama byok sql generate 助手 生成',
+        onSelect: onOpenAiAssistant,
       },
       {
         id: 'cmd-er-diagram',
@@ -196,6 +208,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     isProdUnlocked,
     onNewConnection,
     onNewSqlTab,
+    onOpenAiAssistant,
     onOpenErDiagram,
     onOpenSchemaDiff,
     onOpenSpikePanel,

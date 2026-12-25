@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod api;
 pub mod commands;
 pub mod drivers;
@@ -8,6 +9,7 @@ pub mod sqlite;
 pub mod storage;
 pub mod tasks;
 
+use crate::ai::AiConfigStore;
 use crate::commands::schema::DdlPlanStore;
 use crate::commands::transfer::{RuntimeExportRoot, TransferTaskRegistry};
 use crate::drivers::lease::ConnectionRegistry;
@@ -65,6 +67,7 @@ pub fn run() {
             let scoped_files = Arc::new(ScopedFileRegistry::new());
             let ddl_plans = Arc::new(DdlPlanStore::new());
             let transfers = Arc::new(TransferTaskRegistry::new());
+            let ai_store = Arc::new(AiConfigStore::new());
 
             // R2-17: Idempotently persist built-in `sqlite-default` in `rivet_meta.db::connections`
             // so `audit_records.connection_id` FK constraints never fail on the default database.
@@ -166,6 +169,7 @@ pub fn run() {
             app.manage(export_root);
             app.manage(ddl_plans);
             app.manage(transfers);
+            app.manage(ai_store);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -221,6 +225,10 @@ pub fn run() {
             commands::workspace::saved_query_delete,
             commands::workspace::er_layout_get,
             commands::workspace::er_layout_save,
+            // BYOK / Ollama Schema-Only AI SQL Assistant (T4-03)
+            commands::ai::ai_config_get,
+            commands::ai::ai_config_save,
+            commands::ai::ai_generate_sql,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rivet Tauri application");

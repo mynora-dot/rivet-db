@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
+import { AiAssistantModal } from './ai/AiAssistantModal';
 import { CommandPalette } from './components/CommandPalette';
 import {
   IconActivity,
@@ -24,6 +25,7 @@ import {
   IconRotateCcw,
   IconSearch,
   IconShare2,
+  IconSparkles,
   IconSquare,
   IconSun,
   IconTable,
@@ -1224,6 +1226,14 @@ function App() {
   }, []);
 
   useEffect(() => {
+    // Scrub any legacy plaintext AI API keys from localStorage on startup (T4-03 / R2-P1-5)
+    try {
+      for (const legacyKey of ['rivet.aiConfig', 'rivet.aiApiKey', 'aiApiKey']) {
+        window.localStorage.removeItem(legacyKey);
+      }
+    } catch {
+      // Ignore restricted storage environments
+    }
     void refreshSavedQueries();
     getSpikeDatasetInfo()
       .then(setDataset)
@@ -1333,6 +1343,7 @@ function App() {
   const showUnlockModal = modalStack[modalStack.length - 1] === 'unlockProd';
   const showConnectionModal = modalStack[modalStack.length - 1] === 'connection';
   const showTransferModal = modalStack[modalStack.length - 1] === 'export';
+  const showAiModal = modalStack[modalStack.length - 1] === 'ai';
 
   // R4-02 & R4-03: Unified transfer modal lifecycle cleanup across ALL close/switch paths
   useEffect(() => {
@@ -1544,6 +1555,14 @@ function App() {
             title="表结构设计器"
           >
             <IconColumns size={16} />
+          </button>
+          <button
+            type="button"
+            className="rv-rail-btn"
+            onClick={() => openModal('ai')}
+            title="AI SQL 助手（Schema-Only）"
+          >
+            <IconSparkles size={16} />
           </button>
           <div className="rv-rail-spacer" />
           <button
@@ -1938,6 +1957,7 @@ function App() {
                     toast.error(`保存失败: ${formatIpcError(err)}`);
                   }
                 }}
+                onOpenAiAssistant={() => openModal('ai')}
               />
             ) : activeTab.kind === 'schema' ? (
               <SchemaTabPane
@@ -2205,6 +2225,24 @@ function App() {
         );
       })()}
 
+      {showAiModal && activeConn && (
+        <AiAssistantModal
+          connId={activeConn.id}
+          connName={activeConn.name}
+          generation={activeGen}
+          availableTables={activeConnTables}
+          onInsertSql={(sql) =>
+            openTab({
+              kind: 'sql',
+              title: 'AI 生成 SQL',
+              connId: activeConn.id,
+              sqlText: sql,
+            })
+          }
+          onClose={closeTopModal}
+        />
+      )}
+
       {showCommandPalette && (
         <CommandPalette
           connections={Object.values(connectionsById).map((c) => ({
@@ -2266,6 +2304,7 @@ function App() {
               connId: activeConn?.id ?? 'sqlite-default',
             })
           }
+          onOpenAiAssistant={() => openModal('ai')}
           onOpenSpikePanel={() =>
             openTab({
               kind: 'spike1',

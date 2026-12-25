@@ -532,3 +532,65 @@ export async function runSchemaDiff(request: {
 }): Promise<SchemaDiffReportDto> {
   return invoke<SchemaDiffReportDto>('schema_diff', { request });
 }
+
+export type AiProviderDto = 'localOffline' | 'ollama' | 'openAiCompatible';
+
+export interface AiConfigViewDto {
+  enabled: boolean;
+  provider: AiProviderDto;
+  endpointUrl: string;
+  model: string;
+  schemaOnly: boolean;
+  hasApiKey: boolean;
+  credentialRef?: string | null;
+}
+
+export interface AiConfigSaveRequestDto {
+  enabled: boolean;
+  provider: AiProviderDto;
+  endpointUrl: string;
+  model: string;
+  apiKey?: string | null;
+  clearApiKey?: boolean;
+}
+
+export interface PromptAuditSummaryDto {
+  provider: AiProviderDto;
+  endpointHost: string;
+  schemaOnly: boolean;
+  includedTables: string[];
+  totalColumns: number;
+  redactedUserInput: boolean;
+  promptPreview: string;
+}
+
+export type AiSqlGuardVerdictDto =
+  | 'readOnlySafe'
+  | 'writeRequiresUnlock'
+  | 'dangerousBlocked';
+
+export interface AiGenerateSqlResponseDto {
+  generatedSql: string;
+  explanation: string;
+  guardVerdict: AiSqlGuardVerdictDto;
+  guardWarnings: string[];
+  promptAudit: PromptAuditSummaryDto;
+  providerUsed: AiProviderDto;
+}
+
+export async function getAiConfig(): Promise<AiConfigViewDto> {
+  return invoke<AiConfigViewDto>('ai_config_get');
+}
+
+export async function saveAiConfig(request: AiConfigSaveRequestDto): Promise<AiConfigViewDto> {
+  return invoke<AiConfigViewDto>('ai_config_save', { request });
+}
+
+export async function generateAiSql(request: {
+  connId: string;
+  generation: number;
+  question: string;
+  selectedTables?: string[];
+}): Promise<AiGenerateSqlResponseDto> {
+  return invoke<AiGenerateSqlResponseDto>('ai_generate_sql', { request });
+}

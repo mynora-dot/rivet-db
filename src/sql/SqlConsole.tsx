@@ -5,6 +5,7 @@ import {
   IconLock,
   IconPlay,
   IconSave,
+  IconSparkles,
   IconSquare,
   IconTable,
   IconUnlock,
@@ -34,6 +35,7 @@ export interface SqlConsoleProps {
   readOnly: boolean;
   executeSignal?: number;
   onSaveQuery?: (title: string, sqlText: string) => Promise<void>;
+  onOpenAiAssistant?: () => void;
 }
 
 const SQL_KEYWORDS = new Set([
@@ -110,6 +112,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   readOnly,
   executeSignal = 0,
   onSaveQuery,
+  onOpenAiAssistant,
 }) => {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
   const [subTab, setSubTab] = useState<'results' | 'history'>('results');
@@ -338,6 +341,17 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             >
               <IconSave size={13} />
               <span>保存</span>
+            </button>
+          )}
+          {onOpenAiAssistant && (
+            <button
+              type="button"
+              className="btn"
+              onClick={onOpenAiAssistant}
+              title="打开 Schema-Only AI SQL 助手"
+            >
+              <IconSparkles size={13} />
+              <span>AI 助手</span>
             </button>
           )}
           <CustomSelect

@@ -29,6 +29,9 @@ fn main() {
         "saved_query_delete",
         "er_layout_get",
         "er_layout_save",
+        "ai_config_get",
+        "ai_config_save",
+        "ai_generate_sql",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to run tauri-build");

@@ -1,0 +1,16 @@
+"$schema" = "schemas/schema.json"
+
+[[permission]]
+identifier = "allow-ai-config-get"
+description = "Allow reading redacted AI assistant configuration (never returns raw API keys)"
+commands.allow = ["ai_config_get"]
+
+[[permission]]
+identifier = "allow-ai-config-save"
+description = "Allow saving AI provider settings and storing API keys strictly in OS Keyring"
+commands.allow = ["ai_config_save"]
+
+[[permission]]
+identifier = "allow-ai-generate-sql"
+description = "Allow generating SQL via Schema-Only prompt allowlist with mandatory Rust SQL Guard verification"
+commands.allow = ["ai_generate_sql"]
