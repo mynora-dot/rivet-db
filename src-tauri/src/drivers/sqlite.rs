@@ -417,11 +417,15 @@ impl RivetDriver for SqliteDriver {
                     .map_err(|e| DriverError::Internal(e.to_string()))?;
                 let cols: Vec<ColumnMeta> = cstmt
                     .query_map([], |r| {
+                        let is_primary_key = r.get::<_, i64>(5)? > 0;
+                        // SQLite `INTEGER PRIMARY KEY` reports `notnull = 0` in PRAGMA table_info
+                        // even though PK columns are non-nullable in DDL drafts.
+                        let nullable = (r.get::<_, i64>(3)? == 0) && !is_primary_key;
                         Ok(ColumnMeta {
                             name: r.get(1)?,
                             data_type: r.get(2)?,
-                            nullable: r.get::<_, i64>(3)? == 0,
-                            is_primary_key: r.get::<_, i64>(5)? > 0,
+                            nullable,
+                            is_primary_key,
                         })
                     })
                     .map_err(|e| DriverError::Internal(e.to_string()))?

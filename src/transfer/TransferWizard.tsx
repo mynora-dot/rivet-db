@@ -10,12 +10,14 @@ import {
 export interface TransferWizardProps {
   tableName: string;
   tableColumns: string[];
-  scopedFileHandle: string | null;
+  importSourceHandle: string | null;
+  exportDestHandle: string | null;
   isRunning: boolean;
   progressText: string | null;
   errors: ImportRowError[];
-  onSelectScopedFile: (format: ExportFormat) => void;
+  onSelectExportTarget: (format: ExportFormat) => void;
   onStageImportFile: (fileName: string, content: string) => void;
+  onInvalidateImportHandle: () => void;
   onStartImport: (opts: {
     conflict: ConflictMode;
     literalNullAsSqlNull: boolean;
@@ -34,12 +36,14 @@ export interface TransferWizardProps {
 export const TransferWizard: React.FC<TransferWizardProps> = ({
   tableName,
   tableColumns,
-  scopedFileHandle,
+  importSourceHandle,
+  exportDestHandle,
   isRunning,
   progressText,
   errors,
-  onSelectScopedFile,
+  onSelectExportTarget,
   onStageImportFile,
+  onInvalidateImportHandle,
   onStartImport,
   onStartExport,
   onCancelTask,
@@ -51,6 +55,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
   const [exportFormat, setExportFormat] = useState<ExportFormat>('csv');
   const [maskMode, setMaskMode] = useState<ExportMaskMode>('masked');
   const [sampleCsv, setSampleCsv] = useState('');
+  const [stagedCsvSnapshot, setStagedCsvSnapshot] = useState<string | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const preview = useMemo(
@@ -61,6 +66,26 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
       }),
     [literalNullAsSqlNull, sampleCsv, tableColumns],
   );
+
+  // P0-C invariant: preview text MUST match the exact staged CSV bytes before import can start.
+  const isImportStale =
+    Boolean(sampleCsv.trim()) && (stagedCsvSnapshot === null || sampleCsv !== stagedCsvSnapshot);
+  const canStartImport =
+    !isRunning && Boolean(importSourceHandle) && !isImportStale && !preview.parseError;
+  const canStartExport = !isRunning && Boolean(exportDestHandle);
+
+  const handleSampleChange = (nextText: string) => {
+    setSampleCsv(nextText);
+    if (stagedCsvSnapshot !== null && nextText !== stagedCsvSnapshot) {
+      setStagedCsvSnapshot(null);
+      onInvalidateImportHandle();
+    }
+  };
+
+  const handleStage = (fileName: string, content: string) => {
+    setStagedCsvSnapshot(content);
+    onStageImportFile(fileName, content);
+  };
 
   return (
     <div className="rv-modal-backdrop" onClick={onClose}>
@@ -89,12 +114,14 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
           <div className="rv-field">
             <span>
               {mode === 'import'
-                ? '已暂存导入 CSV 受控句柄（从本地文件选择或直接暂存下方 CSV 内容）'
-                : '已授权 Scoped 导出目标句柄（由后端受控目录签发，禁止手填任意路径）'}
+                ? '已暂存导入 CSV 受控句柄（独立于导出目标；编辑预览会立即作废旧句柄）'
+                : '已授权 Scoped 导出目标句柄（独立于导入源文件，禁止覆盖导入副本）'}
             </span>
             <div className="rv-grid-toolbar-group">
               <span className="rv-muted mono rv-truncate">
-                {scopedFileHandle ?? '尚未选择授权文件'}
+                {mode === 'import'
+                  ? importSourceHandle ?? '尚未暂存导入 CSV'
+                  : exportDestHandle ?? '尚未分配导出目标'}
               </span>
               {mode === 'import' ? (
                 <>
@@ -108,7 +135,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                       if (!file) return;
                       void file.text().then((text) => {
                         setSampleCsv(text);
-                        onStageImportFile(file.name, text);
+                        handleStage(file.name, text);
                       });
                     }}
                   />
@@ -123,7 +150,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => onStageImportFile(`${tableName}.csv`, sampleCsv)}
+                    onClick={() => handleStage(`${tableName}.csv`, sampleCsv)}
                     disabled={isRunning || !sampleCsv.trim() || Boolean(preview.parseError)}
                   >
                     暂存下方 CSV
@@ -133,7 +160,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => onSelectScopedFile(exportFormat)}
+                  onClick={() => onSelectExportTarget(exportFormat)}
                   disabled={isRunning}
                 >
                   分配导出目标句柄
@@ -174,10 +201,16 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
                   className="rv-sql-editor mono"
                   style={{ height: 76 }}
                   value={sampleCsv}
-                  onChange={(e) => setSampleCsv(e.target.value)}
+                  onChange={(e) => handleSampleChange(e.target.value)}
                   placeholder="可粘贴前几行 CSV 预览 Missing / NULL / Empty / Value 四态映射..."
                 />
               </label>
+
+              {isImportStale && (
+                <div className="rv-error-banner mono">
+                  预览内容已修改，旧导入句柄已作废；请点击「暂存下方 CSV」后再执行导入
+                </div>
+              )}
 
               {preview.parseError && (
                 <div className="rv-error-banner mono">{preview.parseError}</div>
@@ -239,14 +272,14 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={isRunning || !scopedFileHandle || Boolean(preview.parseError)}
+                disabled={!canStartImport}
                 onClick={() =>
-                  scopedFileHandle &&
+                  importSourceHandle &&
                   onStartImport({
                     conflict,
                     literalNullAsSqlNull,
                     nullTokens: ['\\N'],
-                    scopedHandle: scopedFileHandle,
+                    scopedHandle: importSourceHandle,
                   })
                 }
               >
@@ -256,13 +289,13 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={isRunning || !scopedFileHandle}
+                disabled={!canStartExport}
                 onClick={() =>
-                  scopedFileHandle &&
+                  exportDestHandle &&
                   onStartExport({
                     format: exportFormat,
                     maskMode,
-                    scopedHandle: scopedFileHandle,
+                    scopedHandle: exportDestHandle,
                   })
                 }
               >

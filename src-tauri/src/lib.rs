@@ -86,11 +86,11 @@ pub fn run() {
                 },
             );
 
-            // Register the real default local SQLite connection (`sqlite-default`) into ConnectionRegistry
+            // Register the real default local SQLite connection (`sqlite-default`) with explicit DEV environment
             let default_sqlite_driver = SqliteDriver::new();
             default_sqlite_driver.register_local_path("sqlite-default", db_path.clone());
             registry
-                .register(
+                .register_with_environment(
                     DriverConnectionConfig {
                         conn_id: "sqlite-default".into(),
                         engine: EngineKind::Sqlite,
@@ -102,11 +102,12 @@ pub fn run() {
                         ephemeral_uri: None,
                         read_only: true,
                     },
+                    Environment::Dev,
                     Arc::new(EngineDriver::Sqlite(default_sqlite_driver)),
                 )
                 .expect("failed to register default sqlite connection");
 
-            // R2-06: Restore persisted local SQLite connections from `rivet_meta.db` across restarts
+            // R2-06: Restore persisted local SQLite connections with their true Environment across restarts
             if let Ok(saved_conns) = meta_store.list_connections() {
                 for rec in saved_conns {
                     if rec.id == "sqlite-default" || rec.engine != EngineKind::Sqlite {
@@ -116,7 +117,7 @@ pub fn run() {
                     if path.exists() {
                         let drv = SqliteDriver::new();
                         drv.register_local_path(&rec.id, path);
-                        let _ = registry.register(
+                        let _ = registry.register_with_environment(
                             DriverConnectionConfig {
                                 conn_id: rec.id,
                                 engine: EngineKind::Sqlite,
@@ -129,6 +130,7 @@ pub fn run() {
                                 read_only: rec.readonly_default
                                     || rec.environment == Environment::Prod,
                             },
+                            rec.environment,
                             Arc::new(EngineDriver::Sqlite(drv)),
                         );
                     }

@@ -922,3 +922,269 @@ fn r2_01_stale_pk_never_modifies_multiple_rows_and_r2_02_two_threads_auto_advanc
         "backend MUST automatically increment integer version_column to 2"
     );
 }
+
+#[test]
+fn p0_a_rejects_text_version_bypass_and_allows_dev_writable_commit() {
+    use rivet_db_lib::commands::mutation::{execute_grid_commit_with_policy, SqliteGridTxBackend};
+    use rivet_db_lib::storage::audit_store::SqliteAuditStore;
+    use rivet_db_lib::storage::meta::{Environment, MetaStore, NewConnectionRecord};
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let data_db = dir.path().join("p0a_grid.db");
+    let meta_db = dir.path().join("p0a_meta.db");
+
+    {
+        let conn = Connection::open(&data_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                version INTEGER NOT NULL
+            );
+            INSERT INTO users VALUES (1, 'Initial', 1);",
+        )
+        .unwrap();
+    }
+
+    let meta = MetaStore::open(&meta_db).unwrap();
+    let saved_id = meta
+        .ensure_connection_with_id(
+            "p0a-dev-sqlite",
+            NewConnectionRecord {
+                name: "P0-A DEV".into(),
+                engine: rivet_db_lib::drivers::EngineKind::Sqlite,
+                environment: Environment::Dev,
+                group_name: None,
+                host: None,
+                port: None,
+                database_name: data_db.to_string_lossy().into_owned(),
+                username: None,
+                credential_ref: None,
+                tls_config_json: "{}".into(),
+                ssh_config_json: "{}".into(),
+                readonly_default: false,
+            },
+        )
+        .unwrap()
+        .id;
+
+    let cap_store = InMemoryCapabilityStore::new();
+    let audit_store = SqliteAuditStore::open(&meta_db, 30).unwrap();
+    let backend = SqliteGridTxBackend::new(&data_db);
+
+    // P0-A: Explicit Text("1") on integer version_column MUST be rejected (cannot exploit SQLite INTEGER affinity to hold version at 1)
+    let text_bypass_err = execute_grid_commit_with_policy(
+        "main",
+        false,
+        &cap_store,
+        &audit_store,
+        &backend,
+        GridCommitRequest {
+            conn_id: saved_id.clone(),
+            generation: 1,
+            owner_id: "tab-dev".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "users".into(),
+            },
+            primary_key_columns: vec!["id".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "id".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Int64 {
+                    text: "1".into(),
+                    signed: true,
+                }),
+                expected_values: vec![],
+                edits: vec![
+                    ColumnEdit {
+                        column: "name".into(),
+                        value: ValueEnvelopeV2::Text {
+                            text: "Alice".into(),
+                        },
+                    },
+                    ColumnEdit {
+                        column: "version".into(),
+                        value: ValueEnvelopeV2::Text { text: "1".into() },
+                    },
+                ],
+                delete: false,
+            }],
+            atomic: true,
+            write_capability: String::new(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(text_bypass_err.code, ErrorCode::InvalidRequest);
+
+    // Also reject non-advancing integer version edit (1 -> 1)
+    let non_advance_err = execute_grid_commit_with_policy(
+        "main",
+        false,
+        &cap_store,
+        &audit_store,
+        &backend,
+        GridCommitRequest {
+            conn_id: saved_id.clone(),
+            generation: 1,
+            owner_id: "tab-dev".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "users".into(),
+            },
+            primary_key_columns: vec!["id".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "id".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Int64 {
+                    text: "1".into(),
+                    signed: true,
+                }),
+                expected_values: vec![],
+                edits: vec![
+                    ColumnEdit {
+                        column: "name".into(),
+                        value: ValueEnvelopeV2::Text {
+                            text: "Alice".into(),
+                        },
+                    },
+                    ColumnEdit {
+                        column: "version".into(),
+                        value: ValueEnvelopeV2::Int64 {
+                            text: "1".into(),
+                            signed: true,
+                        },
+                    },
+                ],
+                delete: false,
+            }],
+            atomic: true,
+            write_capability: String::new(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(non_advance_err.code, ErrorCode::InvalidRequest);
+
+    // Confirm row untouched after rejected attempts
+    {
+        let conn = Connection::open(&data_db).unwrap();
+        let (name, ver): (String, i64) = conn
+            .query_row("SELECT name, version FROM users WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(name, "Initial");
+        assert_eq!(ver, 1);
+    }
+
+    // DEV writable connection (require_capability = false) succeeds WITHOUT capability token,
+    // automatically advances version 1 -> 2, and writes committed AEAD audit record!
+    let dev_ok = execute_grid_commit_with_policy(
+        "main",
+        false,
+        &cap_store,
+        &audit_store,
+        &backend,
+        GridCommitRequest {
+            conn_id: saved_id.clone(),
+            generation: 1,
+            owner_id: "tab-dev".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "users".into(),
+            },
+            primary_key_columns: vec!["id".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "id".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Int64 {
+                    text: "1".into(),
+                    signed: true,
+                }),
+                expected_values: vec![],
+                edits: vec![ColumnEdit {
+                    column: "name".into(),
+                    value: ValueEnvelopeV2::Text {
+                        text: "Alice".into(),
+                    },
+                }],
+                delete: false,
+            }],
+            atomic: true,
+            write_capability: String::new(),
+        },
+    )
+    .expect("DEV writable commit without capability token should succeed");
+    assert_eq!(dev_ok.committed, 1);
+    assert_eq!(
+        audit_store
+            .record_status(&dev_ok.audit_id)
+            .unwrap()
+            .as_deref(),
+        Some("committed")
+    );
+
+    // Second writer with stale expected_version=1 MUST conflict (no lost update!)
+    let second = execute_grid_commit_with_policy(
+        "main",
+        false,
+        &cap_store,
+        &audit_store,
+        &backend,
+        GridCommitRequest {
+            conn_id: saved_id,
+            generation: 1,
+            owner_id: "tab-dev".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "users".into(),
+            },
+            primary_key_columns: vec!["id".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "id".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Int64 {
+                    text: "1".into(),
+                    signed: true,
+                }),
+                expected_values: vec![],
+                edits: vec![ColumnEdit {
+                    column: "name".into(),
+                    value: ValueEnvelopeV2::Text { text: "Bob".into() },
+                }],
+                delete: false,
+            }],
+            atomic: true,
+            write_capability: String::new(),
+        },
+    )
+    .expect("stale second writer returns structured conflict");
+    assert_eq!(second.committed, 0);
+    assert_eq!(second.conflicts.len(), 1);
+}

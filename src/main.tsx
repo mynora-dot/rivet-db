@@ -220,6 +220,14 @@ function GridTabPane({
     return pks.length > 0 ? pks : ['id'];
   }, [tableMeta]);
 
+  const isSingleIntegerPk = React.useMemo(() => {
+    if (pkCols.length !== 1) return false;
+    const pkCol = pkCols[0]!;
+    const meta = tableMeta?.columns.find((c) => c.name === pkCol);
+    if (!meta) return pkCol === 'id';
+    return /INT/i.test(meta.dataType);
+  }, [pkCols, tableMeta]);
+
   const selectColumnsSql = React.useMemo(() => {
     if (!tableMeta || tableMeta.columns.length === 0) return '*';
     return tableMeta.columns.map((c) => `"${c.name.replace(/"/g, '""')}"`).join(', ');
@@ -253,13 +261,13 @@ function GridTabPane({
       const table = tab.tableName ?? 'spike_records';
       const pkCol = pkCols[0] ?? 'id';
       const quotedPk = `"${pkCol.replace(/"/g, '""')}"`;
-      const isPkSort = !sortCol || sortCol === pkCol;
+      const useIntegerKeyset = isSingleIntegerPk && (!sortCol || sortCol === pkCol);
 
-      // R2-12: Use exact PK keyset cursor when sorted by PK; use deterministic tie-breaker
-      // ORDER BY "sortCol" DIR, "pk" ASC LIMIT N OFFSET (pageIndex * limit) when sorted by non-PK
-      // so page 2 NEVER duplicates page 1 or drops equal-sort-key rows!
+      // Use exact integer keyset cursor ONLY for single integer PK sort;
+      // use deterministic full-PK tie-breaker OFFSET for text PKs, composite PKs, and non-PK sorts
+      // so page 2 NEVER duplicates page 1 or drops rows!
       let sql: string;
-      if (isPkSort) {
+      if (useIntegerKeyset) {
         const dir = sortCol ? sortDir.toUpperCase() : 'ASC';
         const whereClause =
           afterCursor && /^-?\d+$/.test(afterCursor)
@@ -269,9 +277,17 @@ function GridTabPane({
             : '';
         sql = `SELECT ${selectColumnsSql} FROM "${table.replace(/"/g, '""')}" ${whereClause} ORDER BY ${quotedPk} ${dir} LIMIT ${limit}`;
       } else {
-        const quotedSort = `"${sortCol.replace(/"/g, '""')}"`;
+        const orderTerms: string[] = [];
+        if (sortCol) {
+          orderTerms.push(`"${sortCol.replace(/"/g, '""')}" ${sortDir.toUpperCase()}`);
+        }
+        for (const p of pkCols) {
+          if (!sortCol || p !== sortCol) {
+            orderTerms.push(`"${p.replace(/"/g, '""')}" ASC`);
+          }
+        }
         const offset = Math.max(0, offsetIndex) * limit;
-        sql = `SELECT ${selectColumnsSql} FROM "${table.replace(/"/g, '""')}" ORDER BY ${quotedSort} ${sortDir.toUpperCase()}, ${quotedPk} ASC LIMIT ${limit} OFFSET ${offset}`;
+        sql = `SELECT ${selectColumnsSql} FROM "${table.replace(/"/g, '""')}" ORDER BY ${orderTerms.join(', ')} LIMIT ${limit} OFFSET ${offset}`;
       }
       setTabError(tab.id, null);
 
@@ -286,7 +302,7 @@ function GridTabPane({
             page: buildKeysetPageRequest({
               ...pageState,
               limit,
-              cursor: isPkSort ? afterCursor : String(offsetIndex),
+              cursor: useIntegerKeyset ? afterCursor : String(offsetIndex),
             }),
             readOnly: true,
             ackTimeoutMs: 15_000,
@@ -324,6 +340,7 @@ function GridTabPane({
       endTaskStart,
       generation,
       handleStreamEvent,
+      isSingleIntegerPk,
       pageState,
       pkCols,
       registerTask,
@@ -354,16 +371,16 @@ function GridTabPane({
 
   const effectivePageState = React.useMemo(() => {
     const pkCol = pkCols[0] ?? 'id';
-    const isPkSort = !pageState.sortColumn || pageState.sortColumn === pkCol;
+    const useIntegerKeyset = isSingleIntegerPk && (!pageState.sortColumn || pageState.sortColumn === pkCol);
     const hasMore = tab.result.rows.length >= pageState.limit;
     return {
       ...pageState,
-      prevCursors: isPkSort
+      prevCursors: useIntegerKeyset
         ? pageState.prevCursors
         : Array.from({ length: pageIndex }, (_, i) => String(i)),
-      nextCursor: hasMore ? (isPkSort ? lastRowId : String(pageIndex + 1)) : null,
+      nextCursor: hasMore ? (useIntegerKeyset ? lastRowId : String(pageIndex + 1)) : null,
     };
-  }, [lastRowId, pageIndex, pageState, pkCols, tab.result.rows.length]);
+  }, [isSingleIntegerPk, lastRowId, pageIndex, pageState, pkCols, tab.result.rows.length]);
 
   const handlePageSize = (size: PageSize) => {
     setPageIndex(0);
@@ -595,19 +612,24 @@ function SchemaTabPane({
   const [columns, setColumns] = useState<ColumnDraftDto[]>(baselineColumns);
   const [plan, setPlan] = useState<MigrationPlanDto | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const draftVersionRef = useRef(0);
 
   useEffect(() => {
+    draftVersionRef.current += 1;
     setColumns(baselineColumns);
     setPlan(null);
   }, [baselineColumns]);
 
-  // R2-04: ANY draft column mutation IMMEDIATELY invalidates any previous preview plan!
+  // P0-B / R2-04: ANY draft column mutation increments `draftVersionRef` and immediately
+  // invalidates both existing previews AND any in-flight `ddl_plan` promise!
   const handleChangeColumns = (nextCols: ColumnDraftDto[]) => {
+    draftVersionRef.current += 1;
     setColumns(nextCols);
     setPlan(null);
   };
 
   const handleDryRun = async () => {
+    const reqDraftVersion = draftVersionRef.current;
     setStatusMsg(null);
     try {
       const next = await planDdlMigration({
@@ -623,8 +645,15 @@ function SchemaTabPane({
           allowDestructiveDrop: false,
         },
       });
+      // Discard stale preview response if the user edited columns while `ddl_plan` was in flight!
+      if (reqDraftVersion !== draftVersionRef.current) {
+        return;
+      }
       setPlan(next);
     } catch (err) {
+      if (reqDraftVersion !== draftVersionRef.current) {
+        return;
+      }
       setStatusMsg(`Dry-Run 失败: ${formatIpcError(err)}`);
     }
   };
@@ -868,7 +897,8 @@ function App() {
   const capabilityByConnId = useWorkspaceStore((s) => s.security.capabilityByConnId);
   const lastSecurityNotice = useWorkspaceStore((s) => s.security.lastSecurityNotice);
 
-  const [scopedTransferHandle, setScopedTransferHandle] = useState<string | null>(null);
+  const [importSourceHandle, setImportSourceHandle] = useState<string | null>(null);
+  const [exportDestHandle, setExportDestHandle] = useState<string | null>(null);
   const [transferRunning, setTransferRunning] = useState(false);
   const [transferProgress, setTransferProgress] = useState<string | null>(null);
   const [transferErrors, setTransferErrors] = useState<ImportRowError[]>([]);
@@ -917,7 +947,7 @@ function App() {
               id: item.connId,
               name: item.connId === 'sqlite-default' ? 'sample_ecommerce.db (Spike 100k)' : item.database,
               engine: item.engine,
-              environment: item.readOnly ? 'PROD' : 'DEV',
+              environment: item.environment,
               database: item.database,
               readOnly: item.readOnly,
             },
@@ -1321,16 +1351,17 @@ function App() {
           <TransferWizard
             tableName={targetTableName}
             tableColumns={targetCols}
-            scopedFileHandle={scopedTransferHandle}
+            importSourceHandle={importSourceHandle}
+            exportDestHandle={exportDestHandle}
             isRunning={transferRunning}
             progressText={transferProgress}
             errors={transferErrors}
-            onSelectScopedFile={(fmt) => {
+            onSelectExportTarget={(fmt) => {
               const ext = fmt === 'json' ? 'json' : fmt === 'sql' ? 'sql' : 'csv';
               const fname = `${targetTableName}_${Date.now()}.${ext}`;
               void registerScopedTransferFile(fname)
                 .then((handle) => {
-                  setScopedTransferHandle(handle);
+                  setExportDestHandle(handle);
                   setTransferProgress(`已签发导出受控句柄: ${handle}`);
                 })
                 .catch((err) => setTransferProgress(`句柄申请失败: ${formatIpcError(err)}`));
@@ -1338,10 +1369,13 @@ function App() {
             onStageImportFile={(fileName, content) => {
               void stageImportCsvBytes(fileName, content)
                 .then((handle) => {
-                  setScopedTransferHandle(handle);
-                  setTransferProgress(`已将 ${fileName} 暂存为受控句柄: ${handle}`);
+                  setImportSourceHandle(handle);
+                  setTransferProgress(`已将 ${fileName} 暂存为导入句柄: ${handle}`);
                 })
                 .catch((err) => setTransferProgress(`文件暂存失败: ${formatIpcError(err)}`));
+            }}
+            onInvalidateImportHandle={() => {
+              setImportSourceHandle(null);
             }}
             onStartImport={(opts) => {
               setTransferRunning(true);
@@ -1403,7 +1437,11 @@ function App() {
                 )
                 .catch((err) => setTransferProgress(`取消失败: ${formatIpcError(err)}`));
             }}
-            onClose={closeTopModal}
+            onClose={() => {
+              setImportSourceHandle(null);
+              setExportDestHandle(null);
+              closeTopModal();
+            }}
           />
         );
       })()}

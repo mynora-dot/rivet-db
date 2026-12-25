@@ -521,13 +521,39 @@ pub trait ImportBackend: Send + Sync {
     fn begin_batch(&self, lease: &ConnectionLease) -> Result<Box<dyn ImportBatchTx>, ApiError>;
 }
 
-/// Executes a streaming RFC-4180 CSV import in transactional batches:
-/// - Re-verifies `WriteCapability` (`import` scope) at execution boundary
-/// - Honors `Missing / SqlNull / EmptyString / Value` four-state cells
-/// - Rolls back the active batch cleanly on cancel (zero half-transactions!)
+/// Executes a streaming RFC-4180 CSV import in transactional batches (always verifying `WriteCapability`).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_csv_import<R: Read>(
     window_label: &str,
+    engine: EngineKind,
+    table_columns: &[String],
+    capabilities: &dyn CapabilityStore,
+    backend: &dyn ImportBackend,
+    reader: R,
+    request: &ImportRequest,
+    cancel_flag: &AtomicBool,
+) -> Result<ImportResult, ApiError> {
+    execute_csv_import_with_policy(
+        window_label,
+        true,
+        engine,
+        table_columns,
+        capabilities,
+        backend,
+        reader,
+        request,
+        cancel_flag,
+    )
+}
+
+/// Policy-aware streaming RFC-4180 CSV import:
+/// - `require_capability = true` (ALL PROD and read-only connections): enforces `import` `WriteCapability`
+/// - `require_capability = false` (writable DEV/STAGING connections): allows direct import while
+///   retaining full RFC-4180 streaming, 4-state UPSERT, and batch-end cancel rollback.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_csv_import_with_policy<R: Read>(
+    window_label: &str,
+    require_capability: bool,
     engine: EngineKind,
     table_columns: &[String],
     capabilities: &dyn CapabilityStore,
@@ -540,18 +566,20 @@ pub fn execute_csv_import<R: Read>(
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),
     };
-    capabilities
-        .verify_token(
-            &request.write_capability,
-            &lease,
-            &request.owner_id,
-            window_label,
-            CapabilityScope {
-                import: true,
-                ..Default::default()
-            },
-        )
-        .map_err(ApiError::from)?;
+    if require_capability {
+        capabilities
+            .verify_token(
+                &request.write_capability,
+                &lease,
+                &request.owner_id,
+                window_label,
+                CapabilityScope {
+                    import: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(ApiError::from)?;
+    }
 
     if request.format != ImportFormat::Csv {
         return Err(ApiError::new(
@@ -1406,7 +1434,7 @@ pub fn transfer_cancel(
 }
 
 #[tauri::command]
-pub fn import_start(
+pub async fn import_start(
     window: tauri::WebviewWindow,
     registry: tauri::State<'_, Arc<crate::drivers::lease::ConnectionRegistry>>,
     capabilities: tauri::State<'_, Arc<dyn CapabilityStore>>,
@@ -1414,59 +1442,70 @@ pub fn import_start(
     transfers: tauri::State<'_, Arc<TransferTaskRegistry>>,
     request: ImportRequest,
 ) -> Result<ImportResult, ApiError> {
+    let window_label = window.label().to_string();
     let scoped_src = scoped_files.resolve_handle(&request.source_handle)?;
     let lease = ConnectionLease {
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),
     };
+    let cfg = registry.get_config(&lease.conn_id)?;
     let driver = registry.driver_for_lease(&lease)?;
     let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
 
-    let conn = rusqlite::Connection::open(&db_path)
-        .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-    let pragma = format!(
-        "PRAGMA table_info(\"{}\")",
-        request.table.name.replace('"', "\"\"")
-    );
-    let mut stmt = conn
-        .prepare(&pragma)
-        .map_err(|e| ApiError::new(ErrorCode::InvalidRequest, e.to_string()))?;
-    let table_cols: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
-        .filter_map(Result::ok)
-        .collect();
-    drop(stmt);
-    drop(conn);
-
-    if table_cols.is_empty() {
-        return Err(ApiError::new(
-            ErrorCode::InvalidRequest,
-            format!("target table '{}' not found", request.table.name),
-        ));
-    }
-
-    let file = std::fs::File::open(scoped_src.as_path()).map_err(|e| {
-        ApiError::new(
-            ErrorCode::ImportParseFailed,
-            format!("failed to open scoped import file: {e}"),
-        )
-    })?;
-    let backend = SqliteImportBackend::new(db_path);
+    let cap_store = Arc::clone(capabilities.inner());
+    let transfers_arc = Arc::clone(transfers.inner());
     let task_id = format!("import-{}", uuid::Uuid::new_v4());
-    let cancel_flag = transfers.register(task_id.clone());
-    let res = execute_csv_import(
-        window.label(),
-        EngineKind::Sqlite,
-        &table_cols,
-        capabilities.as_ref(),
-        &backend,
-        file,
-        &request,
-        &cancel_flag,
-    );
-    transfers.finish(&task_id);
-    res
+    let cancel_flag = transfers_arc.register(task_id.clone());
+
+    let join_res = tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(&db_path)
+            .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+        let pragma = format!(
+            "PRAGMA table_info(\"{}\")",
+            request.table.name.replace('"', "\"\"")
+        );
+        let mut stmt = conn
+            .prepare(&pragma)
+            .map_err(|e| ApiError::new(ErrorCode::InvalidRequest, e.to_string()))?;
+        let table_cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        drop(conn);
+
+        if table_cols.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("target table '{}' not found", request.table.name),
+            ));
+        }
+
+        let file = std::fs::File::open(scoped_src.as_path()).map_err(|e| {
+            ApiError::new(
+                ErrorCode::ImportParseFailed,
+                format!("failed to open scoped import file: {e}"),
+            )
+        })?;
+        let backend = SqliteImportBackend::new(db_path);
+        execute_csv_import_with_policy(
+            &window_label,
+            cfg.read_only,
+            EngineKind::Sqlite,
+            &table_cols,
+            cap_store.as_ref(),
+            &backend,
+            file,
+            &request,
+            &cancel_flag,
+        )
+    })
+    .await;
+
+    transfers_arc.finish(&task_id);
+    join_res
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("import worker panicked: {e}")))?
 }
 
 /// Executes a true row-by-row streaming SQLite export (R2-10 & P0-05):
@@ -1580,7 +1619,7 @@ pub fn stream_sqlite_export_to_atomic_file(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn export_start(
+pub async fn export_start(
     window: tauri::WebviewWindow,
     registry: tauri::State<'_, Arc<crate::drivers::lease::ConnectionRegistry>>,
     capabilities: tauri::State<'_, Arc<dyn CapabilityStore>>,
@@ -1590,6 +1629,7 @@ pub fn export_start(
     transfers: tauri::State<'_, Arc<TransferTaskRegistry>>,
     request: ExportRequest,
 ) -> Result<ExportResult, ApiError> {
+    let window_label = window.label().to_string();
     let scoped_dest = scoped_files.resolve_handle(&request.destination_handle)?;
     let lease = ConnectionLease {
         conn_id: request.conn_id.clone(),
@@ -1601,17 +1641,27 @@ pub fn export_start(
     let mut resolved_req = request;
     resolved_req.destination_handle = scoped_dest.as_path().to_string_lossy().into_owned();
 
+    let cap_store = Arc::clone(capabilities.inner());
+    let mask_policy = Arc::clone(masking.inner());
+    let root_path = export_root.0.clone();
+    let transfers_arc = Arc::clone(transfers.inner());
     let task_id = format!("export-{}", uuid::Uuid::new_v4());
-    let cancel_flag = transfers.register(task_id.clone());
-    let res = stream_sqlite_export_to_atomic_file(
-        window.label(),
-        &db_path,
-        &export_root.0,
-        capabilities.as_ref(),
-        masking.as_ref(),
-        &resolved_req,
-        &cancel_flag,
-    );
-    transfers.finish(&task_id);
-    res
+    let cancel_flag = transfers_arc.register(task_id.clone());
+
+    let join_res = tokio::task::spawn_blocking(move || {
+        stream_sqlite_export_to_atomic_file(
+            &window_label,
+            &db_path,
+            &root_path,
+            cap_store.as_ref(),
+            mask_policy.as_ref(),
+            &resolved_req,
+            &cancel_flag,
+        )
+    })
+    .await;
+
+    transfers_arc.finish(&task_id);
+    join_res
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("export worker panicked: {e}")))?
 }

@@ -3,6 +3,7 @@ use crate::drivers::{
     BackendIdentity, ConnectionGeneration, ConnectionLease, DriverConnectionConfig, EngineDriver,
     QueryLease,
 };
+use crate::storage::meta::Environment;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +40,7 @@ pub enum ConnectionState {
 pub struct ConnectionSummary {
     pub conn_id: String,
     pub engine: crate::drivers::EngineKind,
+    pub environment: Environment,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub database: String,
@@ -50,6 +52,7 @@ pub struct ConnectionSummary {
 
 pub struct ConnectionEntry {
     pub config: DriverConnectionConfig,
+    pub environment: Environment,
     pub generation: AtomicU64,
     pub state: ConnectionState,
     pub driver: Arc<EngineDriver>,
@@ -80,6 +83,21 @@ impl ConnectionRegistry {
         config: DriverConnectionConfig,
         driver: Arc<EngineDriver>,
     ) -> Result<ConnectionLease, ApiError> {
+        let env = if config.read_only {
+            Environment::Prod
+        } else {
+            Environment::Dev
+        };
+        self.register_with_environment(config, env, driver)
+    }
+
+    /// Registers a live connection entry with an explicit persisted `Environment` (`DEV`/`STAGING`/`PROD`).
+    pub fn register_with_environment(
+        &self,
+        config: DriverConnectionConfig,
+        environment: Environment,
+        driver: Arc<EngineDriver>,
+    ) -> Result<ConnectionLease, ApiError> {
         if config.conn_id.trim().is_empty() {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
@@ -89,6 +107,7 @@ impl ConnectionRegistry {
         let conn_id = config.conn_id.clone();
         let entry = ConnectionEntry {
             config,
+            environment,
             generation: AtomicU64::new(1),
             state: ConnectionState::Ready,
             driver,
@@ -107,6 +126,7 @@ impl ConnectionRegistry {
             .map(|e| ConnectionSummary {
                 conn_id: e.config.conn_id.clone(),
                 engine: e.config.engine,
+                environment: e.environment,
                 host: e.config.host.clone(),
                 port: e.config.port,
                 database: e.config.database.clone(),

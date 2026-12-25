@@ -8,11 +8,15 @@ use crate::drivers::{
     ConnectionGeneration, ConnectionLease, DriverConnectionConfig, EngineDriver, EngineKind,
     PingInfo, RivetDriver, SchemaSnapshot,
 };
+use crate::security::audit::{
+    hash_audit_field, redact_log_message, AuditAction, AuditRecordInput, AuditSink, AuditStatus,
+};
 use crate::security::capability::{
     CapabilityScope, CapabilityStore, ReauthToken, UnlockProdRequest, UnlockRequest,
     WriteCapabilityResponse, MAX_CAPABILITY_TTL,
 };
 use crate::security::keyring::{CredentialKind, CredentialRef, CredentialStore, SecretBytes};
+use crate::storage::audit_store::SqliteAuditStore;
 use crate::storage::meta::{Environment, MetaStore, NewConnectionRecord};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -250,11 +254,13 @@ pub async fn connection_create(
         ephemeral_uri: None,
         read_only: effective_read_only,
     };
-    let lease = registry.register(safe_cfg.clone(), driver)?;
+    let lease =
+        registry.register_with_environment(safe_cfg.clone(), request.environment, driver)?;
 
     Ok(ConnectionSummary {
         conn_id: lease.conn_id,
         engine: safe_cfg.engine,
+        environment: request.environment,
         host: safe_cfg.host,
         port: safe_cfg.port,
         database: safe_cfg.database,
@@ -371,19 +377,84 @@ pub fn unlock_prod_with_stores(
     })
 }
 
+/// Full PROD unlock flow that ALSO persists an AEAD-sealed `AuditAction::Unlock` record
+/// to `AuditSink` (`SqliteAuditStore`), revoking the capability fail-closed if audit fails.
+pub fn unlock_prod_with_audit(
+    window_label: &str,
+    registry: &ConnectionRegistry,
+    credentials: &dyn CredentialStore,
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    request: UnlockProdRequest,
+) -> Result<WriteCapabilityResponse, ApiError> {
+    let ticket_clean = redact_log_message(&request.ticket);
+    let reason_clean = redact_log_message(&request.reason);
+    let owner_id = request.owner_id.clone();
+
+    let resp = unlock_prod_with_stores(window_label, registry, credentials, capabilities, request)?;
+
+    let detail_bytes = serde_json::to_vec(&serde_json::json!({
+        "ticket": ticket_clean,
+        "reason": reason_clean,
+        "scopes": resp.scopes,
+        "expiresInSeconds": resp.expires_in_seconds,
+    }))
+    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+
+    let seal_and_append = (|| -> Result<(), ApiError> {
+        let sealed = audit_sink
+            .seal_payload(&detail_bytes)
+            .map_err(ApiError::from)?;
+        audit_sink
+            .append(AuditRecordInput {
+                audit_id: resp.audit_id.clone(),
+                conn_id: resp.conn_id.clone(),
+                generation: resp.generation,
+                owner_id_hash: hash_audit_field(&owner_id),
+                action: AuditAction::Unlock,
+                request_hash: hash_audit_field(&format!(
+                    "unlock:{}:{}:{}",
+                    resp.conn_id, resp.generation, ticket_clean
+                )),
+                target: None,
+                before: None,
+                after: Some(sealed),
+                metadata: serde_json::json!({
+                    "ticket": ticket_clean,
+                    "expiresInSeconds": resp.expires_in_seconds,
+                    "scopes": resp.scopes,
+                }),
+                status: AuditStatus::Committed,
+            })
+            .map_err(ApiError::from)?;
+        audit_sink.flush().map_err(ApiError::from)?;
+        Ok(())
+    })();
+
+    if let Err(err) = seal_and_append {
+        // Fail closed: if audit persistence fails, immediately revoke the issued capability!
+        capabilities.revoke(&resp.conn_id, ConnectionGeneration(resp.generation));
+        return Err(err);
+    }
+
+    Ok(resp)
+}
+
 #[tauri::command]
 pub fn conn_unlock_prod(
     window: WebviewWindow,
     registry: State<'_, Arc<ConnectionRegistry>>,
     credentials: State<'_, Arc<dyn CredentialStore>>,
     capabilities: State<'_, Arc<dyn CapabilityStore>>,
+    audit_store: State<'_, Arc<SqliteAuditStore>>,
     request: UnlockProdRequest,
 ) -> Result<WriteCapabilityResponse, ApiError> {
-    unlock_prod_with_stores(
+    unlock_prod_with_audit(
         window.label(),
         registry.as_ref(),
         credentials.as_ref(),
         capabilities.as_ref(),
+        audit_store.as_ref(),
         request,
     )
 }

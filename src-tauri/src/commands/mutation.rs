@@ -80,6 +80,7 @@ pub struct GridCommitRequest {
     pub changes: Vec<RowChange>,
     #[serde(default = "default_atomic_true")]
     pub atomic: bool,
+    #[serde(default)]
     pub write_capability: String,
 }
 
@@ -200,23 +201,17 @@ pub fn build_optimistic_row_sql_for_engine(
             sets.push(format!("{col} = {ph}"));
         }
 
-        // R2-02 invariant: when a version_column is used for optimistic concurrency,
-        // the SAME UPDATE statement MUST advance the version column atomically so two
-        // concurrent writers starting from the same version can NEVER both succeed.
+        // P0-A / R2-02 invariant: when a version_column is used for optimistic concurrency,
+        // the SAME UPDATE statement MUST advance the version column strictly and canonically.
+        // For integer version columns, explicit edits MUST also be Int64/UInt64 with strictly
+        // greater parsed value (rejecting e.g. Text("1") SQLite affinity coercion bypasses!).
         if let (Some(vcol), Some(vval)) = (&change.version_column, &change.expected_version) {
             if let Some(explicit_ver_edit) = change
                 .edits
                 .iter()
                 .find(|e| e.column.eq_ignore_ascii_case(vcol))
             {
-                if &explicit_ver_edit.value == vval {
-                    return Err(ApiError::new(
-                        ErrorCode::InvalidRequest,
-                        format!(
-                            "optimistic version edit on '{vcol}' must advance beyond expected_version"
-                        ),
-                    ));
-                }
+                validate_explicit_version_advance(vcol, vval, &explicit_ver_edit.value)?;
             } else {
                 match vval {
                     ValueEnvelopeV2::Int64 { .. } | ValueEnvelopeV2::UInt64 { .. } => {
@@ -281,10 +276,124 @@ pub fn build_optimistic_row_sql_for_engine(
     Ok((sql, params))
 }
 
-/// Validates composite primary key completeness, capability, audit intent, and executes
-/// staged row mutations with strict optimistic locking (`atomic=true` rolls back all on any conflict).
+/// Enforces strict type-safe, canonical version advancement (P0-A):
+/// - Integer `expected_version` (`Int64`/`UInt64`) rejects ANY non-integer edit (such as `Text("1")`
+///   which SQLite `INTEGER` affinity would coerce back to `1`) and requires `new_int > expected_int`.
+/// - Non-integer `expected_version` requires same-variant canonical inequality (never NULL).
+fn validate_explicit_version_advance(
+    vcol: &str,
+    expected: &ValueEnvelopeV2,
+    next: &ValueEnvelopeV2,
+) -> Result<(), ApiError> {
+    if matches!(next, ValueEnvelopeV2::Null { .. }) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("optimistic version edit on '{vcol}' cannot set NULL"),
+        ));
+    }
+    match expected {
+        ValueEnvelopeV2::Int64 { text: exp_txt, .. }
+        | ValueEnvelopeV2::UInt64 { text: exp_txt } => {
+            let exp_num: i128 = exp_txt.trim().parse().map_err(|_| {
+                ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid integer expected_version on '{vcol}'"),
+                )
+            })?;
+            let next_txt = match next {
+                ValueEnvelopeV2::Int64 { text, .. } | ValueEnvelopeV2::UInt64 { text } => text,
+                _ => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "integer version column '{vcol}' rejects non-integer explicit edit (use Int64/UInt64 or omit to auto-increment)"
+                        ),
+                    ));
+                }
+            };
+            let next_num: i128 = next_txt.trim().parse().map_err(|_| {
+                ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid integer version edit on '{vcol}'"),
+                )
+            })?;
+            if next_num <= exp_num {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "optimistic version edit on '{vcol}' must strictly advance ({next_num} <= {exp_num})"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        ValueEnvelopeV2::Text { text: exp_txt } => match next {
+            ValueEnvelopeV2::Text { text: next_txt } if next_txt.trim() != exp_txt.trim() => Ok(()),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("text version column '{vcol}' must advance to a distinct Text value"),
+            )),
+        },
+        ValueEnvelopeV2::Uuid { text: exp_txt } => match next {
+            ValueEnvelopeV2::Uuid { text: next_txt } if !next_txt.eq_ignore_ascii_case(exp_txt) => {
+                Ok(())
+            }
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("uuid version column '{vcol}' must advance to a distinct Uuid value"),
+            )),
+        },
+        ValueEnvelopeV2::Timestamp { text: exp_txt, .. } => match next {
+            ValueEnvelopeV2::Timestamp { text: next_txt, .. } if next_txt != exp_txt => Ok(()),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "timestamp version column '{vcol}' must advance to a distinct Timestamp value"
+                ),
+            )),
+        },
+        other => {
+            if std::mem::discriminant(other) != std::mem::discriminant(next) || other == next {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "optimistic version edit on '{vcol}' must preserve type and advance beyond expected_version"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validates composite primary key completeness, capability (always enforced), audit intent,
+/// and executes staged row mutations with strict optimistic locking.
 pub fn execute_grid_commit(
     window_label: &str,
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    backend: &dyn GridTxBackend,
+    request: GridCommitRequest,
+) -> Result<CommitResult, ApiError> {
+    execute_grid_commit_with_policy(
+        window_label,
+        true,
+        capabilities,
+        audit_sink,
+        backend,
+        request,
+    )
+}
+
+/// Policy-aware grid commit executor:
+/// - `require_capability = true` (ALL PROD connections and read-only DEV/STAGING connections):
+///   enforces verified `WriteCapability` (`grid_write: true`) at the execution boundary.
+/// - `require_capability = false` (explicitly writable non-PROD DEV/STAGING connections):
+///   permits direct commits while STILL enforcing authoritative PK verification, SAVEPOINT
+///   isolation, strict version advancement, and ChaCha20-Poly1305 AEAD audit logging.
+pub fn execute_grid_commit_with_policy(
+    window_label: &str,
+    require_capability: bool,
     capabilities: &dyn CapabilityStore,
     audit_sink: &dyn AuditSink,
     backend: &dyn GridTxBackend,
@@ -303,24 +412,26 @@ pub fn execute_grid_commit(
         ));
     }
 
-    // 1. Re-verify WriteCapability at the exact execution boundary
+    // 1. Re-verify WriteCapability when connection is read-only / PROD
     let lease = ConnectionLease {
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),
     };
-    let required_scope = CapabilityScope {
-        grid_write: true,
-        ..Default::default()
-    };
-    capabilities
-        .verify_token(
-            &request.write_capability,
-            &lease,
-            &request.owner_id,
-            window_label,
-            required_scope,
-        )
-        .map_err(ApiError::from)?;
+    if require_capability {
+        let required_scope = CapabilityScope {
+            grid_write: true,
+            ..Default::default()
+        };
+        capabilities
+            .verify_token(
+                &request.write_capability,
+                &lease,
+                &request.owner_id,
+                window_label,
+                required_scope,
+            )
+            .map_err(ApiError::from)?;
+    }
 
     // 2. Validate composite primary key completeness & precision_unknown guards before opening tx
     let required_pks: HashSet<&str> = request
@@ -977,13 +1088,15 @@ pub fn grid_commit_tx(
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),
     };
+    let cfg = registry.get_config(&lease.conn_id)?;
     let driver = registry.driver_for_lease(&lease)?;
     match driver.as_ref() {
         crate::drivers::EngineDriver::Sqlite(_) => {
             let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
             let backend = SqliteGridTxBackend::new(db_path);
-            execute_grid_commit(
+            execute_grid_commit_with_policy(
                 window.label(),
+                cfg.read_only,
                 capabilities.as_ref(),
                 audit_store.as_ref(),
                 &backend,

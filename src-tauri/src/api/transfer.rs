@@ -83,6 +83,7 @@ pub struct ImportRequest {
     pub primary_key_columns: Vec<String>,
     #[serde(default)]
     pub options: CsvImportOptions,
+    #[serde(default)]
     pub write_capability: String,
 }
 

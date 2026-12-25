@@ -494,3 +494,429 @@ fn r2_10_empty_table_streaming_export_preserves_csv_header_and_r2_11_sqlite_upse
         .unwrap();
     assert_eq!(note2, None, "\\N must round-trip back to SQL NULL");
 }
+
+#[test]
+fn p0_b_ddl_detects_concurrent_schema_drift_under_external_write_lock() {
+    let dir = tempdir().unwrap();
+    let data_db = dir.path().join("ddl_toctou.db");
+    let meta_db = dir.path().join("ddl_toctou_meta.db");
+
+    {
+        let conn = rusqlite::Connection::open(&data_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, amount_text TEXT NOT NULL);",
+        )
+        .unwrap();
+    }
+
+    let meta = MetaStore::open(&meta_db).unwrap();
+    let saved = meta
+        .insert_connection(NewConnectionRecord {
+            name: "DDL TOCTOU DB".into(),
+            engine: EngineKind::Sqlite,
+            environment: Environment::Prod,
+            group_name: None,
+            host: None,
+            port: None,
+            database_name: data_db.to_string_lossy().into_owned(),
+            username: None,
+            credential_ref: None,
+            tls_config_json: "{}".into(),
+            ssh_config_json: "{}".into(),
+            readonly_default: true,
+        })
+        .unwrap();
+
+    let registry = Arc::new(ConnectionRegistry::new());
+    let sqlite_drv = SqliteDriver::new();
+    sqlite_drv.register_local_path(&saved.id, data_db.clone());
+    registry
+        .register_with_environment(
+            DriverConnectionConfig {
+                conn_id: saved.id.clone(),
+                engine: EngineKind::Sqlite,
+                host: None,
+                port: None,
+                database: data_db.to_string_lossy().into_owned(),
+                username: None,
+                credential_ref: None,
+                ephemeral_uri: None,
+                read_only: true,
+            },
+            Environment::Prod,
+            Arc::new(EngineDriver::Sqlite(sqlite_drv)),
+        )
+        .unwrap();
+
+    let plans = Arc::new(DdlPlanStore::new());
+    let cap_store = Arc::new(InMemoryCapabilityStore::new());
+    let audit_store = Arc::new(SqliteAuditStore::open(&meta_db, 30).unwrap());
+
+    let ddl_cap = cap_store
+        .issue(UnlockRequest {
+            conn_id: saved.id.clone(),
+            generation: ConnectionGeneration(1),
+            owner_id: "tab-ddl".into(),
+            window_label: "main".into(),
+            scope: CapabilityScope {
+                ddl: true,
+                ..Default::default()
+            },
+            ttl: Duration::from_secs(60),
+            reason: "toctou test".into(),
+            ticket: "CHG-2026-P0B".into(),
+            reauth_token: ReauthToken::new("ok-reauth"),
+        })
+        .unwrap();
+
+    let existing_cols = vec![
+        ColumnDraft {
+            name: "id".into(),
+            data_type: "INTEGER".into(),
+            nullable: false,
+            is_primary_key: true,
+            auto_increment: false,
+            default_expr: None,
+            comment: None,
+        },
+        ColumnDraft {
+            name: "amount_text".into(),
+            data_type: "TEXT".into(),
+            nullable: false,
+            is_primary_key: false,
+            auto_increment: false,
+            default_expr: None,
+            comment: None,
+        },
+    ];
+    let mut desired_cols = existing_cols.clone();
+    desired_cols.push(ColumnDraft {
+        name: "local_col".into(),
+        data_type: "TEXT".into(),
+        nullable: true,
+        is_primary_key: false,
+        auto_increment: false,
+        default_expr: None,
+        comment: None,
+    });
+
+    let plan = plan_ddl_with_stores(
+        &registry,
+        &plans,
+        MigrationPlanRequest {
+            conn_id: saved.id.clone(),
+            generation: 1,
+            dry_run: true,
+            draft: SchemaDraft {
+                source_engine: EngineKind::Sqlite,
+                target_engine: EngineKind::Sqlite,
+                table: QualifiedName {
+                    schema: None,
+                    name: "accounts".into(),
+                },
+                existing_columns: existing_cols,
+                desired_columns: desired_cols,
+                allow_destructive_drop: false,
+            },
+        },
+    )
+    .expect("plan should succeed");
+
+    // External connection acquires exclusive write lock and alters schema BEFORE committing!
+    let ext_conn = rusqlite::Connection::open(&data_db).unwrap();
+    ext_conn
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE accounts ADD COLUMN external_col TEXT;",
+        )
+        .unwrap();
+
+    let reg_ref = Arc::clone(&registry);
+    let plans_ref = Arc::clone(&plans);
+    let cap_ref = Arc::clone(&cap_store);
+    let audit_ref = Arc::clone(&audit_store);
+    let conn_id_clone = saved.id.clone();
+    let plan_id_clone = plan.plan_id.clone();
+    let token_clone = ddl_cap.token_id.clone();
+
+    let handle = std::thread::spawn(move || {
+        execute_ddl_with_stores(
+            "main",
+            &reg_ref,
+            &plans_ref,
+            cap_ref.as_ref(),
+            audit_ref.as_ref(),
+            DdlExecuteRequest {
+                plan_id: plan_id_clone,
+                conn_id: conn_id_clone,
+                generation: 1,
+                owner_id: "tab-ddl".into(),
+                dry_run: false,
+                write_capability: Some(token_clone),
+                confirmed_table_name: None,
+            },
+        )
+    });
+
+    // Give execute_ddl_with_stores time to pass the pre-lock check and block on BEGIN IMMEDIATE
+    std::thread::sleep(Duration::from_millis(80));
+    ext_conn.execute_batch("COMMIT;").unwrap();
+
+    let exec_err = handle.join().unwrap().unwrap_err();
+    assert_eq!(
+        exec_err.code,
+        ErrorCode::Conflict,
+        "in-transaction fingerprint verification MUST detect concurrent schema drift!"
+    );
+
+    // Verify `local_col` was NOT applied and ONLY `external_col` exists
+    let check_conn = rusqlite::Connection::open(&data_db).unwrap();
+    let mut stmt = check_conn
+        .prepare("PRAGMA table_info(\"accounts\")")
+        .unwrap();
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(cols, vec!["id", "amount_text", "external_col"]);
+
+    // Verify 0 pending audit records remain
+    let meta_conn = rusqlite::Connection::open(&meta_db).unwrap();
+    let pending_cnt: i64 = meta_conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_records WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_cnt, 0);
+}
+
+#[tokio::test]
+async fn r3_p1_sqlite_int_pk_non_nullable_env_staging_unlock_audit_and_async_export_cancel() {
+    use rivet_db_lib::commands::connection::unlock_prod_with_audit;
+    use rivet_db_lib::commands::transfer::{execute_csv_import_with_policy, TransferTaskRegistry};
+    use rivet_db_lib::drivers::RivetDriver;
+    use rivet_db_lib::security::capability::{CapabilityScopeDto, UnlockProdRequest};
+    use rivet_db_lib::security::keyring::InMemoryCredentialStore;
+
+    let dir = tempdir().unwrap();
+    let data_db = dir.path().join("r3_p1.db");
+    let meta_db = dir.path().join("r3_p1_meta.db");
+    let export_dir = dir.path().join("exports");
+    std::fs::create_dir_all(&export_dir).unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(&data_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE int_pk_demo (id INTEGER PRIMARY KEY, label TEXT);
+             CREATE TABLE big_export (id INTEGER PRIMARY KEY, payload TEXT);
+             BEGIN IMMEDIATE;",
+        )
+        .unwrap();
+        {
+            let mut stmt = conn
+                .prepare("INSERT INTO big_export (id, payload) VALUES (?, ?)")
+                .unwrap();
+            for i in 1..=60_000_i64 {
+                stmt.execute(rusqlite::params![i, format!("row-payload-{i:06}-abcdef")])
+                    .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    // 1. SQLite `INTEGER PRIMARY KEY` MUST report `is_primary_key = true` AND `nullable = false`
+    let sqlite_driver = SqliteDriver::new();
+    sqlite_driver.register_local_path("sq-r3", data_db.clone());
+    let snap = sqlite_driver
+        .schema_snapshot(ConnectionLease {
+            conn_id: "sq-r3".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+    let tbl = snap
+        .tables
+        .iter()
+        .find(|t| t.name == "int_pk_demo")
+        .expect("int_pk_demo present");
+    let id_col = tbl.columns.iter().find(|c| c.name == "id").unwrap();
+    assert!(id_col.is_primary_key);
+    assert!(
+        !id_col.nullable,
+        "SQLite INTEGER PRIMARY KEY must have nullable=false"
+    );
+
+    // 2. Environment::Staging MUST round-trip faithfully through ConnectionRegistry
+    let meta = MetaStore::open(&meta_db).unwrap();
+    let saved_prod = meta
+        .insert_connection(NewConnectionRecord {
+            name: "Staging & Prod Audit".into(),
+            engine: EngineKind::Sqlite,
+            environment: Environment::Staging,
+            group_name: None,
+            host: None,
+            port: None,
+            database_name: data_db.to_string_lossy().into_owned(),
+            username: None,
+            credential_ref: None,
+            tls_config_json: "{}".into(),
+            ssh_config_json: "{}".into(),
+            readonly_default: false,
+        })
+        .unwrap();
+
+    let registry = ConnectionRegistry::new();
+    let staging_drv = SqliteDriver::new();
+    staging_drv.register_local_path(&saved_prod.id, data_db.clone());
+    registry
+        .register_with_environment(
+            DriverConnectionConfig {
+                conn_id: saved_prod.id.clone(),
+                engine: EngineKind::Sqlite,
+                host: None,
+                port: None,
+                database: data_db.to_string_lossy().into_owned(),
+                username: None,
+                credential_ref: None,
+                ephemeral_uri: None,
+                read_only: false,
+            },
+            Environment::Staging,
+            Arc::new(EngineDriver::Sqlite(staging_drv)),
+        )
+        .unwrap();
+    let listed = registry.list_connections();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].environment, Environment::Staging);
+
+    // 3. `unlock_prod_with_audit` MUST persist an AEAD-sealed `action = 'unlock'` committed record!
+    let creds = InMemoryCredentialStore::new();
+    let cap_store = InMemoryCapabilityStore::new();
+    let audit_store = SqliteAuditStore::open(&meta_db, 30).unwrap();
+    let unlocked = unlock_prod_with_audit(
+        "main",
+        &registry,
+        &creds,
+        &cap_store,
+        &audit_store,
+        UnlockProdRequest {
+            conn_id: saved_prod.id.clone(),
+            generation: 1,
+            owner_id: "tab-r3".into(),
+            reason: "verify unlock audit persistence".into(),
+            ticket: "CHG-2026-UNLOCK".into(),
+            reauth_token: "ok-reauth".into(),
+            ttl_seconds: Some(300),
+            scopes: Some(CapabilityScopeDto {
+                grid_write: true,
+                sql_write: true,
+                ddl: true,
+                import: true,
+                export_unmasked: false,
+            }),
+        },
+    )
+    .expect("unlock_prod_with_audit should succeed");
+
+    {
+        let meta_conn = rusqlite::Connection::open(&meta_db).unwrap();
+        let (action, status): (String, String) = meta_conn
+            .query_row(
+                "SELECT action, status FROM audit_records WHERE id = ?1",
+                rusqlite::params![unlocked.audit_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(action, "unlock");
+        assert_eq!(status, "committed");
+    }
+
+    // 4. DEV/STAGING writable import (`require_capability = false`) succeeds without capability token!
+    let imp_backend = SqliteImportBackend::new(&data_db);
+    let dev_csv = b"id,label\n10,dev-row\n";
+    let dev_imp = execute_csv_import_with_policy(
+        "main",
+        false,
+        EngineKind::Sqlite,
+        &["id".into(), "label".into()],
+        &cap_store,
+        &imp_backend,
+        &dev_csv[..],
+        &ImportRequest {
+            conn_id: saved_prod.id.clone(),
+            generation: 1,
+            owner_id: "tab-r3".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "int_pk_demo".into(),
+            },
+            format: ImportFormat::Csv,
+            source_handle: "scoped://dev.csv".into(),
+            conflict: ConflictMode::Ignore,
+            primary_key_columns: vec!["id".into()],
+            options: CsvImportOptions::default(),
+            write_capability: String::new(),
+        },
+        &AtomicBool::new(false),
+    )
+    .expect("writable DEV/STAGING import without capability token should succeed");
+    assert_eq!(dev_imp.imported, 1);
+
+    // 5. Async `spawn_blocking` export cancellation aborts a 60,000-row export mid-stream!
+    let transfers = Arc::new(TransferTaskRegistry::new());
+    let task_id = "export-cancel-60k".to_string();
+    let cancel_flag = transfers.register(task_id.clone());
+
+    let db_path_bg = data_db.clone();
+    let exp_dir_bg = export_dir.clone();
+    let flag_bg = Arc::clone(&cancel_flag);
+    let export_handle = tokio::task::spawn_blocking(move || {
+        let local_caps = InMemoryCapabilityStore::new();
+        let local_masking = DefaultMaskingPolicy::new();
+        stream_sqlite_export_to_atomic_file(
+            "main",
+            &db_path_bg,
+            &exp_dir_bg,
+            &local_caps,
+            &local_masking,
+            &ExportRequest {
+                conn_id: "sq-r3".into(),
+                generation: 1,
+                owner_id: "tab-r3".into(),
+                table: QualifiedName {
+                    schema: None,
+                    name: "big_export".into(),
+                },
+                destination_handle: "big_60k.csv".into(),
+                format: ExportFormat::Csv,
+                mask_mode: ExportMaskMode::Masked,
+                write_capability: None,
+                include_utf8_bom: false,
+                csv_null_token: "\\N".into(),
+            },
+            flag_bg.as_ref(),
+        )
+    });
+
+    // Yield briefly then flip cancel flag via TransferTaskRegistry concurrently!
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(transfers.cancel(&task_id));
+
+    let exp_res = export_handle.await.unwrap().unwrap();
+    assert!(
+        exp_res.cancelled,
+        "concurrent transfer_cancel MUST abort async spawn_blocking export"
+    );
+    assert!(
+        exp_res.rows_written < 60_000,
+        "cancelled export must stop early, got {}",
+        exp_res.rows_written
+    );
+    assert!(
+        !export_dir.join("big_60k.csv").exists(),
+        "cancelled export MUST NOT commit destination file"
+    );
+}

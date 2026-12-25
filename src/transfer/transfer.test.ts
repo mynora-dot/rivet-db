@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import { formatIpcError } from '../ipc/query_v1';
 import { previewCsvFourState } from './types';
 
 describe('Frontend Import/Export Transfer Wizard Preview (T3-06)', () => {
+  it('formats structured IPC errors cleanly without [object Object]', () => {
+    expect(
+      formatIpcError({ code: 'FORBIDDEN', message: 'write denied', requestId: 'req-1' }),
+    ).toBe('[FORBIDDEN] write denied');
+    expect(formatIpcError(new Error('network timeout'))).toBe('network timeout');
+    expect(formatIpcError('raw error')).toBe('raw error');
+  });
+
   it('parses RFC-4180 commas, escaped quotes, embedded newlines, four-state cells, and masks PII preview', () => {
     const sample =
       '\uFEFFid,email,note\r\n1,ops.admin@acme.cn,"hello, ""world"""\r\n2,"line1\nline2",NULL\r\n3,"",sk-live-secret99\r\n';

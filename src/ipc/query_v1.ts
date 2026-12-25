@@ -291,6 +291,7 @@ export interface MigrationPlanDto {
 export interface ConnectionSummaryDto {
   connId: string;
   engine: 'sqlite' | 'mysql' | 'postgres';
+  environment: 'DEV' | 'STAGING' | 'PROD';
   host?: string | null;
   port?: number | null;
   database: string;

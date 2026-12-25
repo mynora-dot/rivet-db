@@ -120,9 +120,7 @@ pub struct DdlExecuteResponse {
     pub executed_statements: usize,
 }
 
-fn compute_sqlite_schema_fingerprint(db_path: &Path) -> Result<String, ApiError> {
-    let conn = crate::sqlite::open_readonly_worker_conn(db_path)
-        .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+fn compute_sqlite_schema_fingerprint_on_conn(conn: &Connection) -> Result<String, ApiError> {
     let mut stmt = conn
         .prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
@@ -150,6 +148,12 @@ fn compute_sqlite_schema_fingerprint(db_path: &Path) -> Result<String, ApiError>
         }
     }
     Ok(format!("sqschema:{hash:016x}"))
+}
+
+fn compute_sqlite_schema_fingerprint(db_path: &Path) -> Result<String, ApiError> {
+    let conn = crate::sqlite::open_readonly_worker_conn(db_path)
+        .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+    compute_sqlite_schema_fingerprint_on_conn(&conn)
 }
 
 /// Plans a DDL migration AND binds the resulting `plan_id` to `(conn_id, generation, live schema_hash)`
@@ -326,6 +330,8 @@ pub fn execute_ddl_with_stores(
         .map_err(ApiError::from)?;
     audit_sink.flush().map_err(ApiError::from)?;
 
+    let expected_schema_hash = stored.schema_hash.clone();
+
     let exec_result: Result<(), ApiError> = (|| -> Result<(), ApiError> {
         match driver.as_ref() {
             EngineDriver::Sqlite(_) => {
@@ -336,8 +342,24 @@ pub fn execute_ddl_with_stores(
                         format!("failed to open SQLite DB for DDL execution: {e}"),
                     )
                 })?;
+                conn.busy_timeout(Duration::from_secs(5))
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
                 conn.execute_batch("BEGIN IMMEDIATE")
                     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+
+                // P0-B TOCTOU closure: re-verify live schema fingerprint INSIDE the exclusive
+                // `BEGIN IMMEDIATE` write lock on this exact connection before executing ANY DDL!
+                if let Some(ref expected_hash) = expected_schema_hash {
+                    let locked_hash = compute_sqlite_schema_fingerprint_on_conn(&conn)?;
+                    if &locked_hash != expected_hash {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(ApiError::new(
+                            ErrorCode::Conflict,
+                            "live table schema changed before acquiring write lock; regenerate DDL plan",
+                        ));
+                    }
+                }
+
                 for sql in &runnable {
                     if let Err(e) = conn.execute_batch(sql) {
                         let _ = conn.execute_batch("ROLLBACK");
