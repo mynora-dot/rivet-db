@@ -1174,3 +1174,118 @@ async fn r4_p1_scoped_handle_purpose_single_use_import_audit_and_sqlite_text_pk_
     assert_eq!(failed_imports, 1);
     assert_eq!(pending_imports, 0);
 }
+
+#[tokio::test]
+async fn t4_01_sqlite_foreign_keys_saved_queries_and_schema_hash_keyed_er_layouts() {
+    use rivet_db_lib::drivers::{ForeignKeyMeta, RivetDriver};
+
+    let dir = tempdir().unwrap();
+    let data_db = dir.path().join("t4_er.db");
+    let meta_db = dir.path().join("t4_meta.db");
+
+    {
+        let conn = rusqlite::Connection::open(&data_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL);
+             CREATE TABLE orders (
+                 id INTEGER PRIMARY KEY,
+                 user_id INTEGER NOT NULL REFERENCES users(id)
+             );",
+        )
+        .unwrap();
+    }
+
+    let drv = SqliteDriver::new();
+    drv.register_local_path("sq-er", data_db.clone());
+    let snap1 = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "sq-er".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+
+    let orders_tbl = snap1
+        .tables
+        .iter()
+        .find(|t| t.name == "orders")
+        .expect("orders table present");
+    assert_eq!(
+        orders_tbl.foreign_keys,
+        vec![ForeignKeyMeta {
+            from_column: "user_id".into(),
+            to_table: "users".into(),
+            to_column: "id".into(),
+        }]
+    );
+
+    let meta = MetaStore::open(&meta_db).unwrap();
+    let saved_conn = meta
+        .insert_connection(NewConnectionRecord {
+            name: "ER Test DB".into(),
+            engine: EngineKind::Sqlite,
+            environment: Environment::Dev,
+            group_name: None,
+            host: None,
+            port: None,
+            database_name: data_db.to_string_lossy().into_owned(),
+            username: None,
+            credential_ref: None,
+            tls_config_json: "{}".into(),
+            ssh_config_json: "{}".into(),
+            readonly_default: false,
+        })
+        .unwrap();
+
+    // Save ER layout keyed by snap1.schema_hash
+    let layout_v1 = r#"{"users":{"x":40,"y":40},"orders":{"x":340,"y":40}}"#;
+    meta.save_er_layout(&saved_conn.id, &snap1.schema_hash, layout_v1)
+        .unwrap();
+    assert_eq!(
+        meta.get_er_layout(&saved_conn.id, &snap1.schema_hash)
+            .unwrap()
+            .as_deref(),
+        Some(layout_v1)
+    );
+
+    // Mutate schema -> schema_hash changes -> stale ER layout MUST NOT be silently returned!
+    {
+        let conn = rusqlite::Connection::open(&data_db).unwrap();
+        conn.execute_batch("CREATE TABLE invoices (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id));")
+            .unwrap();
+    }
+    let snap2 = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "sq-er".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+    assert_ne!(snap1.schema_hash, snap2.schema_hash);
+    assert_eq!(
+        meta.get_er_layout(&saved_conn.id, &snap2.schema_hash)
+            .unwrap(),
+        None,
+        "ER layout lookup MUST miss when schema_hash changes"
+    );
+
+    // Saved queries CRUD round-trip
+    let q = meta
+        .insert_saved_query(
+            Some(&saved_conn.id),
+            "Top Orders",
+            "SELECT * FROM orders LIMIT 50;",
+            None,
+            false,
+        )
+        .unwrap();
+    let listed = meta.list_saved_queries(Some(&saved_conn.id)).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, q.id);
+    meta.delete_saved_query(&q.id).unwrap();
+    assert!(meta
+        .list_saved_queries(Some(&saved_conn.id))
+        .unwrap()
+        .is_empty());
+}

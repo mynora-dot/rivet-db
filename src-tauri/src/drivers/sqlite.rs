@@ -2,7 +2,7 @@ use crate::api::protocol_v1::ValueEnvelopeV2;
 use crate::drivers::error::DriverError;
 use crate::drivers::{
     ColumnMeta, ConnectionGeneration, ConnectionLease, DriverCapabilities, DriverConnectionConfig,
-    DriverFuture, EngineKind, PingInfo, RivetDriver, SchemaSnapshot, TableMeta,
+    DriverFuture, EngineKind, ForeignKeyMeta, PingInfo, RivetDriver, SchemaSnapshot, TableMeta,
 };
 use crate::sqlite::{open_readonly_worker_conn, value_ref_to_envelope_v2};
 use rusqlite::Connection;
@@ -446,10 +446,33 @@ impl RivetDriver for SqliteDriver {
                         }
                     })
                     .collect();
+                let fk_pragma =
+                    format!("PRAGMA foreign_key_list(\"{}\")", name.replace('"', "\"\""));
+                let foreign_keys: Vec<ForeignKeyMeta> = conn
+                    .prepare(&fk_pragma)
+                    .ok()
+                    .map(|mut fstmt| {
+                        fstmt
+                            .query_map([], |r| {
+                                Ok(ForeignKeyMeta {
+                                    to_table: r.get::<_, String>(2)?,
+                                    from_column: r.get::<_, String>(3)?,
+                                    to_column: r
+                                        .get::<_, Option<String>>(4)?
+                                        .unwrap_or_else(|| "id".to_string()),
+                                })
+                            })
+                            .ok()
+                            .map(|rows| rows.filter_map(Result::ok).collect())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+
                 tables.push(TableMeta {
                     schema: Some("main".into()),
                     name,
                     columns: cols,
+                    foreign_keys,
                 });
             }
 
@@ -462,6 +485,18 @@ impl RivetDriver for SqliteDriver {
                 }
                 for c in &t.columns {
                     for &b in c.name.as_bytes().iter().chain(c.data_type.as_bytes()) {
+                        hash ^= u64::from(b);
+                        hash = hash.wrapping_mul(prime);
+                    }
+                }
+                for fk in &t.foreign_keys {
+                    for &b in fk
+                        .from_column
+                        .as_bytes()
+                        .iter()
+                        .chain(fk.to_table.as_bytes())
+                        .chain(fk.to_column.as_bytes())
+                    {
                         hash ^= u64::from(b);
                         hash = hash.wrapping_mul(prime);
                     }

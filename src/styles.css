@@ -1743,6 +1743,122 @@ input[type='checkbox']:disabled {
   line-height: 1.4;
 }
 
+/* ================= Interactive ER Diagram (T4-01) ================= */
+.rv-er-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  position: relative;
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(var(--border-subtle) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.rv-er-stage {
+  position: relative;
+  width: 2400px;
+  height: 1600px;
+}
+
+.rv-er-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.rv-er-edge {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.75;
+  stroke-opacity: 0.72;
+}
+
+.rv-er-dot {
+  fill: var(--accent);
+}
+
+.rv-er-badge-bg {
+  fill: var(--bg-surface);
+  stroke: var(--border-default);
+  stroke-width: 1;
+}
+
+.rv-er-badge-text {
+  fill: var(--accent-text);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.rv-er-card {
+  position: absolute;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  overflow: hidden;
+  user-select: none;
+}
+
+.rv-er-card-header {
+  height: 34px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: grab;
+}
+.rv-er-card-header:active {
+  cursor: grabbing;
+}
+
+.rv-er-card-cols {
+  display: flex;
+  flex-direction: column;
+}
+
+.rv-er-col-row {
+  height: 26px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.rv-er-col-row:last-child {
+  border-bottom: 0;
+}
+
+.rv-er-fk-pill {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+/* DataGrid Server-Side WHERE Filter Bar */
+.rv-where-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
 /* ================= Narrow Desktop Adaptation (1160px / 900px zero overflow) ================= */
 @media (max-width: 1160px) {
   .rv-sidebar { width: 186px; }

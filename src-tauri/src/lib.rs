@@ -214,6 +214,12 @@ pub fn run() {
             // Three-engine DDL Migration Planner and plan-bound execution
             commands::schema::ddl_plan,
             commands::schema::ddl_execute,
+            // Workspace saved queries & schema-hash-keyed ER diagram layouts (T4-01)
+            commands::workspace::saved_query_list,
+            commands::workspace::saved_query_save,
+            commands::workspace::saved_query_delete,
+            commands::workspace::er_layout_get,
+            commands::workspace::er_layout_save,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rivet Tauri application");

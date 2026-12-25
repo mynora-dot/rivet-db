@@ -25,7 +25,7 @@ import {
   type TaskView,
 } from './taskRegistry';
 
-export type TabKind = 'grid' | 'sql' | 'schema' | 'spike1';
+export type TabKind = 'grid' | 'sql' | 'schema' | 'er' | 'spike1';
 
 export interface QueryResultSnapshot {
   columns: string[];

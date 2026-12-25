@@ -1,0 +1,137 @@
+use crate::api::protocol_v1::{ApiError, ErrorCode};
+use crate::storage::meta::{MetaStore, SavedQueryRecord};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tauri::State;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedQueryDto {
+    pub id: String,
+    pub conn_id: Option<String>,
+    pub title: String,
+    pub sql_text: String,
+    pub folder: Option<String>,
+    pub pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<SavedQueryRecord> for SavedQueryDto {
+    fn from(r: SavedQueryRecord) -> Self {
+        Self {
+            id: r.id,
+            conn_id: r.connection_id,
+            title: r.title,
+            sql_text: r.sql_text,
+            folder: r.folder,
+            pinned: r.pinned,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveQueryRequest {
+    pub conn_id: Option<String>,
+    pub title: String,
+    pub sql_text: String,
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErLayoutGetRequest {
+    pub conn_id: String,
+    pub schema_hash: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErLayoutSaveRequest {
+    pub conn_id: String,
+    pub schema_hash: String,
+    pub layout_json: String,
+}
+
+#[tauri::command]
+pub fn saved_query_list(
+    meta: State<'_, Arc<MetaStore>>,
+    conn_id: Option<String>,
+) -> Result<Vec<SavedQueryDto>, ApiError> {
+    let items = meta
+        .list_saved_queries(conn_id.as_deref())
+        .map_err(ApiError::from)?;
+    Ok(items.into_iter().map(SavedQueryDto::from).collect())
+}
+
+#[tauri::command]
+pub fn saved_query_save(
+    meta: State<'_, Arc<MetaStore>>,
+    request: SaveQueryRequest,
+) -> Result<SavedQueryDto, ApiError> {
+    let title = request.title.trim();
+    let sql_text = request.sql_text.trim();
+    if title.is_empty() || sql_text.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "saved query title and sqlText must be non-empty",
+        ));
+    }
+    let rec = meta
+        .insert_saved_query(
+            request.conn_id.as_deref(),
+            title,
+            sql_text,
+            request.folder.as_deref(),
+            request.pinned,
+        )
+        .map_err(ApiError::from)?;
+    Ok(SavedQueryDto::from(rec))
+}
+
+#[tauri::command]
+pub fn saved_query_delete(meta: State<'_, Arc<MetaStore>>, id: String) -> Result<(), ApiError> {
+    meta.delete_saved_query(&id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+pub fn er_layout_get(
+    meta: State<'_, Arc<MetaStore>>,
+    request: ErLayoutGetRequest,
+) -> Result<Option<String>, ApiError> {
+    if request.conn_id.trim().is_empty() || request.schema_hash.trim().is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "connId and schemaHash are required",
+        ));
+    }
+    meta.get_er_layout(&request.conn_id, &request.schema_hash)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+pub fn er_layout_save(
+    meta: State<'_, Arc<MetaStore>>,
+    request: ErLayoutSaveRequest,
+) -> Result<(), ApiError> {
+    if request.conn_id.trim().is_empty() || request.schema_hash.trim().is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "connId and schemaHash are required",
+        ));
+    }
+    // Validate JSON syntax before storing
+    serde_json::from_str::<serde_json::Value>(&request.layout_json).map_err(|e| {
+        ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("invalid ER layout JSON: {e}"),
+        )
+    })?;
+    meta.save_er_layout(&request.conn_id, &request.schema_hash, &request.layout_json)
+        .map_err(ApiError::from)
+}

@@ -568,6 +568,7 @@ impl RivetDriver for MysqlDriver {
                     schema: Some(schema),
                     name,
                     columns,
+                    foreign_keys: vec![],
                 })
                 .collect();
 

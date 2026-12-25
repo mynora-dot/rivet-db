@@ -96,10 +96,20 @@ pub struct ColumnMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ForeignKeyMeta {
+    pub from_column: String,
+    pub to_table: String,
+    pub to_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TableMeta {
     pub schema: Option<String>,
     pub name: String,
     pub columns: Vec<ColumnMeta>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -4,6 +4,7 @@ import {
   IconHistory,
   IconLock,
   IconPlay,
+  IconSave,
   IconSquare,
   IconTable,
   IconUnlock,
@@ -32,6 +33,7 @@ export interface SqlConsoleProps {
   generation: number;
   readOnly: boolean;
   executeSignal?: number;
+  onSaveQuery?: (title: string, sqlText: string) => Promise<void>;
 }
 
 const SQL_KEYWORDS = new Set([
@@ -107,11 +109,15 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   generation,
   readOnly,
   executeSignal = 0,
+  onSaveQuery,
 }) => {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
   const [subTab, setSubTab] = useState<'results' | 'history'>('results');
   const [editorHeight, setEditorHeight] = useState(190);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
+  const [showSaveBar, setShowSaveBar] = useState(false);
+  const [saveTitle, setSaveTitle] = useState('');
+  const [savingQuery, setSavingQuery] = useState(false);
   const highlightRef = useRef<HTMLPreElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
 
@@ -320,6 +326,20 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             <IconFileCode size={13} />
             <span>格式化</span>
           </button>
+          {onSaveQuery && (
+            <button
+              type="button"
+              className={`btn ${showSaveBar ? 'btn-active' : ''}`}
+              onClick={() => {
+                setShowSaveBar((s) => !s);
+                if (!saveTitle) setSaveTitle(tab.title || '常用查询');
+              }}
+              title="保存当前 SQL 到已保存查询"
+            >
+              <IconSave size={13} />
+              <span>保存</span>
+            </button>
+          )}
           <CustomSelect
             style={{ width: 136 }}
             ariaLabel="快捷 SQL 模板"
@@ -355,6 +375,49 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           {elapsedMs !== null && <span>· {elapsedMs} ms</span>}
         </span>
       </div>
+
+      {showSaveBar && onSaveQuery && (
+        <form
+          className="rv-where-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!saveTitle.trim() || !tab.sqlText.trim() || savingQuery) return;
+            setSavingQuery(true);
+            void onSaveQuery(saveTitle.trim(), tab.sqlText)
+              .then(() => {
+                setShowSaveBar(false);
+                setSaveTitle('');
+              })
+              .finally(() => setSavingQuery(false));
+          }}
+        >
+          <span className="rv-muted">保存名称</span>
+          <input
+            className="rv-input"
+            style={{ width: 220, height: 26 }}
+            placeholder="例如：高价值订单前 100 条"
+            value={saveTitle}
+            onChange={(e) => setSaveTitle(e.target.value)}
+            autoFocus
+          />
+          <button
+            type="submit"
+            className="btn btn-primary"
+            style={{ height: 26 }}
+            disabled={savingQuery || !saveTitle.trim() || !tab.sqlText.trim()}
+          >
+            {savingQuery ? '保存中...' : '确认保存'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            style={{ height: 26 }}
+            onClick={() => setShowSaveBar(false)}
+          >
+            取消
+          </button>
+        </form>
+      )}
 
       <div className="rv-sql-editor-shell" style={{ height: editorHeight }}>
         <div ref={gutterRef} className="rv-sql-gutter mono">

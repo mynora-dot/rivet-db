@@ -331,10 +331,17 @@ export interface SchemaColumnDto {
   isPrimaryKey: boolean;
 }
 
+export interface ForeignKeyMetaDto {
+  fromColumn: string;
+  toTable: string;
+  toColumn: string;
+}
+
 export interface SchemaTableDto {
   schema?: string | null;
   name: string;
   columns: SchemaColumnDto[];
+  foreignKeys?: ForeignKeyMetaDto[];
 }
 
 export interface SchemaSnapshotDto {
@@ -433,4 +440,47 @@ export async function executeDdlMigration(
   request: DdlExecuteRequestDto,
 ): Promise<DdlExecuteResponseDto> {
   return invoke<DdlExecuteResponseDto>('ddl_execute', { request });
+}
+
+export interface SavedQueryDto {
+  id: string;
+  connId?: string | null;
+  title: string;
+  sqlText: string;
+  folder?: string | null;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SaveQueryRequestDto {
+  connId?: string | null;
+  title: string;
+  sqlText: string;
+  folder?: string | null;
+  pinned?: boolean;
+}
+
+export async function listSavedQueries(connId?: string | null): Promise<SavedQueryDto[]> {
+  return invoke<SavedQueryDto[]>('saved_query_list', { connId: connId ?? null });
+}
+
+export async function saveNamedQuery(request: SaveQueryRequestDto): Promise<SavedQueryDto> {
+  return invoke<SavedQueryDto>('saved_query_save', { request });
+}
+
+export async function deleteSavedQuery(id: string): Promise<void> {
+  return invoke<void>('saved_query_delete', { id });
+}
+
+export async function getErLayout(connId: string, schemaHash: string): Promise<string | null> {
+  return invoke<string | null>('er_layout_get', { request: { connId, schemaHash } });
+}
+
+export async function saveErLayout(
+  connId: string,
+  schemaHash: string,
+  layoutJson: string,
+): Promise<void> {
+  return invoke<void>('er_layout_save', { request: { connId, schemaHash, layoutJson } });
 }

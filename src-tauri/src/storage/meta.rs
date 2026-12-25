@@ -404,6 +404,59 @@ impl MetaStore {
         Ok(out)
     }
 
+    pub fn delete_saved_query(&self, id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute("DELETE FROM saved_queries WHERE id = ?1", params![id])?;
+        if deleted == 0 {
+            return Err(StorageError::NotFound(format!("saved_query '{id}'")));
+        }
+        Ok(())
+    }
+
+    /// Loads persisted ER diagram node coordinates strictly keyed by `(connection_id, schema_hash)`.
+    /// When `schema_hash` changes, returns `Ok(None)` so stale layouts are NEVER silently reused.
+    pub fn get_er_layout(
+        &self,
+        connection_id: &str,
+        schema_hash: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT layout_json FROM er_layouts WHERE connection_id = ?1 AND schema_hash = ?2",
+        )?;
+        let mut rows = stmt.query(params![connection_id, schema_hash])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Persists ER diagram node layout JSON strictly keyed by `(connection_id, schema_hash)`.
+    pub fn save_er_layout(
+        &self,
+        connection_id: &str,
+        schema_hash: &str,
+        layout_json: &str,
+    ) -> Result<(), StorageError> {
+        if layout_json.len() > 256 * 1024 {
+            return Err(StorageError::SecretRejected(
+                "er layout_json exceeds 256 KiB limit".into(),
+            ));
+        }
+        reject_plaintext_secrets("layout_json", layout_json)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO er_layouts (connection_id, schema_hash, layout_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(connection_id, schema_hash)
+             DO UPDATE SET layout_json = excluded.layout_json, updated_at = excluded.updated_at",
+            params![connection_id, schema_hash, layout_json, now],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_query_history(
         &self,
         input: NewQueryHistoryRecord<'_>,

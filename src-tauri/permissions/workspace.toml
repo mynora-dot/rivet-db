@@ -1,0 +1,26 @@
+"$schema" = "schemas/schema.json"
+
+[[permission]]
+identifier = "allow-saved-query-list"
+description = "Allow listing saved SQL queries from local rivet_meta.db"
+commands.allow = ["saved_query_list"]
+
+[[permission]]
+identifier = "allow-saved-query-save"
+description = "Allow saving a named SQL query into local rivet_meta.db"
+commands.allow = ["saved_query_save"]
+
+[[permission]]
+identifier = "allow-saved-query-delete"
+description = "Allow deleting a saved SQL query from local rivet_meta.db"
+commands.allow = ["saved_query_delete"]
+
+[[permission]]
+identifier = "allow-er-layout-get"
+description = "Allow loading schema-hash-keyed ER diagram layout coordinates"
+commands.allow = ["er_layout_get"]
+
+[[permission]]
+identifier = "allow-er-layout-save"
+description = "Allow saving schema-hash-keyed ER diagram layout coordinates"
+commands.allow = ["er_layout_save"]

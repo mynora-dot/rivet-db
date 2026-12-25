@@ -623,6 +623,7 @@ impl RivetDriver for PostgresDriver {
                     schema: Some(schema),
                     name,
                     columns,
+                    foreign_keys: vec![],
                 })
                 .collect();
 

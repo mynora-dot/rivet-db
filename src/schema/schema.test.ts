@@ -170,6 +170,11 @@ describe('SchemaDesigner Execution Gate (T3-07)', () => {
       'allow-export-start',
       'allow-ddl-plan',
       'allow-ddl-execute',
+      'allow-saved-query-list',
+      'allow-saved-query-save',
+      'allow-saved-query-delete',
+      'allow-er-layout-get',
+      'allow-er-layout-save',
     ]) {
       expect(mainCap.permissions).toContain(perm);
     }

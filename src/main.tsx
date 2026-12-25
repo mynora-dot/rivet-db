@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import { CommandPalette } from './components/CommandPalette';
 import {
   IconActivity,
+  IconBookmark,
   IconCheck,
   IconChevronDown,
   IconChevronRight,
@@ -10,6 +11,7 @@ import {
   IconDatabase,
   IconEdit,
   IconFileCode,
+  IconFilter,
   IconHistory,
   IconLock,
   IconMoon,
@@ -20,17 +22,21 @@ import {
   IconRivetMark,
   IconRotateCcw,
   IconSearch,
+  IconShare2,
   IconSquare,
   IconSun,
   IconTable,
   IconTerminal,
   IconTransfer,
+  IconTrash,
   IconUnlock,
   IconX,
 } from './components/Icons';
+import { CustomSelect } from './components/Select';
 import { toast, ToastContainer } from './components/Toast';
 import { NewConnectionModal } from './connection/NewConnectionModal';
 import { UnlockProdModal } from './connection/UnlockProdModal';
+import { ErDiagram } from './er/ErDiagram';
 import { DataGrid } from './grid/DataGrid';
 import {
   advanceKeysetCursor,
@@ -47,21 +53,25 @@ import {
   cancelTransferTask,
   closeConnection,
   commitGridTx,
+  deleteSavedQuery,
   executeDdlMigration,
   fetchSchemaSnapshot,
   formatIpcError,
   listConnections,
+  listSavedQueries,
   pingConnection,
   planDdlMigration,
   QUERY_PROTOCOL_VERSION,
   registerScopedTransferFile,
   relockProdConnection,
+  saveNamedQuery,
   stageImportCsvBytes,
   startExport,
   startImport,
   startQueryV1,
   type ColumnDraftDto,
   type MigrationPlanDto,
+  type SavedQueryDto,
   type SchemaSnapshotDto,
   type SchemaTableDto,
   type ValueEnvelopeV2,
@@ -284,6 +294,10 @@ function GridTabPane({
   const [stagedDeletes, setStagedDeletes] = useState<Set<number>>(() => new Set());
   const [showSqlPreview, setShowSqlPreview] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [filterCol, setFilterCol] = useState('');
+  const [filterOp, setFilterOp] = useState<'=' | '!=' | '>' | '<' | 'LIKE' | 'IS NULL' | 'IS NOT NULL'>('=');
+  const [filterVal, setFilterVal] = useState('');
+  const [appliedWhereSql, setAppliedWhereSql] = useState<string | null>(null);
   const didAutoLoadRef = useRef(false);
 
   const beginTaskStart = useWorkspaceStore((s) => s.beginTaskStart);
@@ -365,11 +379,13 @@ function GridTabPane({
       afterCursor: string | null = null,
       offsetIndex = 0,
       allowIntegerKeyset = true,
+      whereOverride?: string | null,
     ) => {
       if (!beginTaskStart(tab.id)) return;
       const table = tab.tableName ?? 'spike_records';
       const pkCol = pkCols[0] ?? 'id';
       const quotedPk = `"${pkCol.replace(/"/g, '""')}"`;
+      const effectiveWhere = whereOverride !== undefined ? whereOverride : appliedWhereSql;
       const useIntegerKeyset =
         allowIntegerKeyset &&
         isSingleIntegerPk &&
@@ -379,12 +395,12 @@ function GridTabPane({
       let sql: string;
       if (useIntegerKeyset) {
         const dir = sortCol ? sortDir.toUpperCase() : 'ASC';
-        const whereClause =
-          afterCursor && /^-?\d+$/.test(afterCursor)
-            ? dir === 'DESC'
-              ? `WHERE ${quotedPk} < ${afterCursor}`
-              : `WHERE ${quotedPk} > ${afterCursor}`
-            : '';
+        const preds: string[] = [];
+        if (effectiveWhere) preds.push(`(${effectiveWhere})`);
+        if (afterCursor && /^-?\d+$/.test(afterCursor)) {
+          preds.push(dir === 'DESC' ? `${quotedPk} < ${afterCursor}` : `${quotedPk} > ${afterCursor}`);
+        }
+        const whereClause = preds.length > 0 ? `WHERE ${preds.join(' AND ')}` : '';
         sql = `SELECT ${selectColumnsSql} FROM "${table.replace(/"/g, '""')}" ${whereClause} ORDER BY ${quotedPk} ${dir} LIMIT ${limit}`;
       } else {
         const orderTerms: string[] = [];
@@ -396,8 +412,9 @@ function GridTabPane({
             orderTerms.push(`"${p.replace(/"/g, '""')}" ASC`);
           }
         }
+        const whereClause = effectiveWhere ? `WHERE ${effectiveWhere}` : '';
         const offset = Math.max(0, offsetIndex) * limit;
-        sql = `SELECT ${selectColumnsSql} FROM "${table.replace(/"/g, '""')}" ORDER BY ${orderTerms.join(', ')} LIMIT ${limit} OFFSET ${offset}`;
+        sql = `SELECT ${selectColumnsSql} FROM "${table.replace(/"/g, '""')}" ${whereClause} ORDER BY ${orderTerms.join(', ')} LIMIT ${limit} OFFSET ${offset}`;
       }
       setTabError(tab.id, null);
 
@@ -446,6 +463,7 @@ function GridTabPane({
     },
     [
       ackChunkEvent,
+      appliedWhereSql,
       beginTaskStart,
       endTaskStart,
       generation,
@@ -761,6 +779,47 @@ function GridTabPane({
     }
   }, [commitSignal, handleCommitStaged]);
 
+  const filterableColumns = useMemo(() => {
+    if (tableMeta && tableMeta.columns.length > 0) {
+      return tableMeta.columns.map((c) => c.name);
+    }
+    return tab.result.columns;
+  }, [tab.result.columns, tableMeta]);
+
+  const handleApplyWhere = (e: React.FormEvent) => {
+    e.preventDefault();
+    const col = filterCol || filterableColumns[0] || '';
+    if (!col) return;
+    const qCol = `"${col.replace(/"/g, '""')}"`;
+    let pred: string;
+    if (filterOp === 'IS NULL' || filterOp === 'IS NOT NULL') {
+      pred = `${qCol} ${filterOp}`;
+    } else {
+      const colMeta = tableMeta?.columns.find((c) => c.name === col);
+      const isNum = Boolean(colMeta && /INT|DEC|NUM|REAL|FLOAT/i.test(colMeta.dataType));
+      const trimmed = filterVal.trim();
+      const literal =
+        isNum && filterOp !== 'LIKE' && /^-?\d+(?:\.\d+)?$/.test(trimmed)
+          ? trimmed
+          : `'${filterVal.replace(/'/g, "''")}'`;
+      pred = `${qCol} ${filterOp} ${literal}`;
+    }
+    clearStaging();
+    setAppliedWhereSql(pred);
+    setPageIndex(0);
+    setPageState((prev) => ({ ...prev, cursor: null, prevCursors: [], nextCursor: null }));
+    void loadPage(pageState.limit, pageState.sortColumn, pageState.sortDirection, null, 0, true, pred);
+  };
+
+  const handleClearWhere = () => {
+    clearStaging();
+    setAppliedWhereSql(null);
+    setFilterVal('');
+    setPageIndex(0);
+    setPageState((prev) => ({ ...prev, cursor: null, prevCursors: [], nextCursor: null }));
+    void loadPage(pageState.limit, pageState.sortColumn, pageState.sortDirection, null, 0, true, null);
+  };
+
   const inspectedRow =
     selectedRowIndex !== null ? tab.result.rows[selectedRowIndex] ?? null : null;
 
@@ -768,6 +827,61 @@ function GridTabPane({
     <div className="rv-grid-tab">
       {tab.result.lastError && (
         <div className="rv-error-banner mono">Error: {tab.result.lastError}</div>
+      )}
+
+      {filterableColumns.length > 0 && (
+        <form className="rv-where-bar" onSubmit={handleApplyWhere}>
+          <span className="rv-muted mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <IconFilter size={12} />
+            <span>WHERE</span>
+          </span>
+          <CustomSelect
+            className="mono"
+            style={{ width: 138 }}
+            ariaLabel="过滤字段"
+            value={filterCol || filterableColumns[0] || ''}
+            options={filterableColumns.map((c) => ({ value: c, label: c }))}
+            onChange={(v) => setFilterCol(v)}
+          />
+          <CustomSelect
+            className="mono"
+            style={{ width: 110 }}
+            ariaLabel="过滤运算符"
+            value={filterOp}
+            options={[
+              { value: '=', label: '=' },
+              { value: '!=', label: '!=' },
+              { value: '>', label: '>' },
+              { value: '<', label: '<' },
+              { value: 'LIKE', label: 'LIKE' },
+              { value: 'IS NULL', label: 'IS NULL' },
+              { value: 'IS NOT NULL', label: 'IS NOT NULL' },
+            ]}
+            onChange={(v) => setFilterOp(v as typeof filterOp)}
+          />
+          {filterOp !== 'IS NULL' && filterOp !== 'IS NOT NULL' && (
+            <input
+              className="rv-input mono"
+              style={{ width: 180, height: 27 }}
+              placeholder={filterOp === 'LIKE' ? '%keyword%' : '过滤值...'}
+              value={filterVal}
+              onChange={(e) => setFilterVal(e.target.value)}
+            />
+          )}
+          <button type="submit" className="btn" disabled={isLoading}>
+            应用筛选
+          </button>
+          {appliedWhereSql && (
+            <button type="button" className="btn btn-ghost" onClick={handleClearWhere}>
+              清除
+            </button>
+          )}
+          {appliedWhereSql && (
+            <span className="rv-muted mono rv-truncate" title={appliedWhereSql}>
+              {appliedWhereSql}
+            </span>
+          )}
+        </form>
       )}
 
       <div className="rv-grid-main-split">
@@ -1007,7 +1121,8 @@ function SchemaTabPane({
 
 function App() {
   const [dataset, setDataset] = useState<DatasetInfo | null>(null);
-  const [railPanel, setRailPanel] = useState<'explorer' | 'history'>('explorer');
+  const [railPanel, setRailPanel] = useState<'explorer' | 'saved' | 'history'>('explorer');
+  const [savedQueries, setSavedQueries] = useState<SavedQueryDto[]>([]);
   const [treeSearch, setTreeSearch] = useState('');
   const [collapsedConns, setCollapsedConns] = useState<Record<string, boolean>>({});
   const [dirtyTabs, setDirtyTabs] = useState<Record<string, number>>({});
@@ -1097,7 +1212,17 @@ function App() {
     [setSecurityNotice],
   );
 
+  const refreshSavedQueries = useCallback(async () => {
+    try {
+      const list = await listSavedQueries(null);
+      setSavedQueries(list);
+    } catch {
+      // Non-Tauri preview or offline
+    }
+  }, []);
+
   useEffect(() => {
+    void refreshSavedQueries();
     getSpikeDatasetInfo()
       .then(setDataset)
       .catch((err) => {
@@ -1358,11 +1483,36 @@ function App() {
           </button>
           <button
             type="button"
+            className={`rv-rail-btn ${railPanel === 'saved' ? 'is-active' : ''}`}
+            onClick={() => {
+              setRailPanel('saved');
+              void refreshSavedQueries();
+            }}
+            title="已保存的查询"
+          >
+            <IconBookmark size={16} />
+          </button>
+          <button
+            type="button"
             className={`rv-rail-btn ${railPanel === 'history' ? 'is-active' : ''}`}
             onClick={() => setRailPanel('history')}
             title="脱敏执行历史"
           >
             <IconHistory size={16} />
+          </button>
+          <button
+            type="button"
+            className={`rv-rail-btn ${activeTab?.kind === 'er' ? 'is-active' : ''}`}
+            onClick={() =>
+              openTab({
+                kind: 'er',
+                title: `ER 图 · ${activeConn?.name ?? 'SQLite'}`,
+                connId: activeConn?.id ?? 'sqlite-default',
+              })
+            }
+            title="交互式 ER 关系图"
+          >
+            <IconShare2 size={16} />
           </button>
           <button
             type="button"
@@ -1575,6 +1725,65 @@ function App() {
                 })}
               </div>
             </>
+          ) : railPanel === 'saved' ? (
+            <>
+              <div className="rv-sidebar-top">
+                <div className="rv-sidebar-header">
+                  <span className="rv-sidebar-heading">已保存的查询</span>
+                  <span className="rv-muted mono">{savedQueries.length}</span>
+                </div>
+              </div>
+              <div className="rv-sidebar-scroll">
+                {savedQueries.length === 0 ? (
+                  <div className="rv-grid-empty" style={{ padding: '24px 8px', fontSize: 12 }}>
+                    尚无已保存查询（可在 SQL 控制台点击「保存」）
+                  </div>
+                ) : (
+                  savedQueries.map((sq) => (
+                    <div
+                      key={sq.id}
+                      className="rv-history-item is-clickable"
+                      onClick={() =>
+                        openTab({
+                          kind: 'sql',
+                          title: sq.title,
+                          connId: sq.connId ?? activeConn?.id ?? 'sqlite-default',
+                          sqlText: sq.sqlText,
+                        })
+                      }
+                    >
+                      <div
+                        className="rv-history-meta"
+                        style={{ justifyContent: 'space-between', color: 'var(--text-primary)' }}
+                      >
+                        <strong className="rv-truncate" style={{ fontSize: 12 }}>
+                          {sq.title}
+                        </strong>
+                        <button
+                          type="button"
+                          className="rv-icon-btn-xs"
+                          title="删除已保存查询"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void deleteSavedQuery(sq.id)
+                              .then(() => {
+                                toast.info(`已删除查询「${sq.title}」`);
+                                void refreshSavedQueries();
+                              })
+                              .catch((err) => toast.error(`删除失败: ${formatIpcError(err)}`));
+                          }}
+                        >
+                          <IconTrash size={11} />
+                        </button>
+                      </div>
+                      <div className="rv-history-sql mono rv-truncate" title={sq.sqlText}>
+                        {sq.sqlText}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
           ) : (
             <>
               <div className="rv-sidebar-top">
@@ -1638,6 +1847,8 @@ function App() {
                       <IconTerminal size={12} />
                     ) : tab.kind === 'schema' ? (
                       <IconColumns size={12} />
+                    ) : tab.kind === 'er' ? (
+                      <IconShare2 size={12} />
                     ) : (
                       <IconActivity size={12} />
                     )}
@@ -1696,6 +1907,19 @@ function App() {
                 generation={activeGen}
                 readOnly={effectiveReadOnly}
                 executeSignal={executeSignal}
+                onSaveQuery={async (title, sqlText) => {
+                  try {
+                    await saveNamedQuery({
+                      connId: activeTab.connId,
+                      title,
+                      sqlText,
+                    });
+                    toast.success(`已保存查询「${title}」`);
+                    await refreshSavedQueries();
+                  } catch (err) {
+                    toast.error(`保存失败: ${formatIpcError(err)}`);
+                  }
+                }}
               />
             ) : activeTab.kind === 'schema' ? (
               <SchemaTabPane
@@ -1712,6 +1936,20 @@ function App() {
                 onSchemaChanged={() => {
                   if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, true);
                 }}
+              />
+            ) : activeTab.kind === 'er' ? (
+              <ErDiagram
+                key={`${activeTab.connId}-${schemasByConnId[activeTab.connId]?.schemaHash ?? ''}`}
+                connId={activeTab.connId}
+                snapshot={schemasByConnId[activeTab.connId]}
+                onOpenTable={(tbl) =>
+                  openTab({
+                    kind: 'grid',
+                    title: tbl,
+                    connId: activeTab.connId,
+                    tableName: tbl,
+                  })
+                }
               />
             ) : (
               <Spike1CompatPanel dataset={dataset} />
@@ -1981,6 +2219,13 @@ function App() {
           onRefreshSchema={() => {
             if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, false);
           }}
+          onOpenErDiagram={() =>
+            openTab({
+              kind: 'er',
+              title: `ER 图 · ${activeConn?.name ?? 'SQLite'}`,
+              connId: activeConn?.id ?? 'sqlite-default',
+            })
+          }
           onOpenSpikePanel={() =>
             openTab({
               kind: 'spike1',

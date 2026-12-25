@@ -3,6 +3,7 @@ pub mod mutation;
 pub mod query;
 pub mod schema;
 pub mod transfer;
+pub mod workspace;
 
 use crate::protocol::{
     CallerContext, CancelAck, DatasetInfo, StreamEvent, StreamSink, TaskAckRequest,

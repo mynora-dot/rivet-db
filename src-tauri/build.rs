@@ -23,6 +23,11 @@ fn main() {
         "export_start",
         "ddl_plan",
         "ddl_execute",
+        "saved_query_list",
+        "saved_query_save",
+        "saved_query_delete",
+        "er_layout_get",
+        "er_layout_save",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to run tauri-build");

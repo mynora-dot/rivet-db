@@ -8,6 +8,7 @@ import {
   IconPlus,
   IconRefresh,
   IconSearch,
+  IconShare2,
   IconSun,
   IconTable,
   IconTerminal,
@@ -41,6 +42,7 @@ export interface CommandPaletteProps {
   onToggleTheme: () => void;
   onUnlockOrRelockProd: () => void;
   onRefreshSchema: () => void;
+  onOpenErDiagram: () => void;
   onOpenSpikePanel: () => void;
   onClose: () => void;
 }
@@ -61,6 +63,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onToggleTheme,
   onUnlockOrRelockProd,
   onRefreshSchema,
+  onOpenErDiagram,
   onOpenSpikePanel,
   onClose,
 }) => {
@@ -93,6 +96,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <IconTransfer size={14} />,
         keywords: 'csv json sql import export 导入 导出',
         onSelect: onOpenTransfer,
+      },
+      {
+        id: 'cmd-er-diagram',
+        group: '常用操作',
+        label: '打开交互式 ER 关系图',
+        hint: 'ER',
+        icon: <IconShare2 size={14} />,
+        keywords: 'er diagram relation foreign key 关系图 外键',
+        onSelect: onOpenErDiagram,
       },
       {
         id: 'cmd-refresh-schema',
@@ -172,6 +184,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     isProdUnlocked,
     onNewConnection,
     onNewSqlTab,
+    onOpenErDiagram,
     onOpenSpikePanel,
     onOpenTable,
     onOpenTableSchema,
