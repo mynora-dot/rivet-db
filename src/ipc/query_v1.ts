@@ -217,3 +217,53 @@ export async function unlockProdConnection(
 export async function parseConnectionUri(request: ParseUriRequest): Promise<ParsedConnection> {
   return invoke<ParsedConnection>('connection_parse_uri', { request });
 }
+
+export interface QualifiedNameDto {
+  schema?: string | null;
+  name: string;
+}
+
+export interface ColumnDraftDto {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  isPrimaryKey: boolean;
+  autoIncrement: boolean;
+  defaultExpr?: string | null;
+  comment?: string | null;
+}
+
+export interface SchemaDraftDto {
+  sourceEngine: 'sqlite' | 'mysql' | 'postgres';
+  targetEngine: 'sqlite' | 'mysql' | 'postgres';
+  table: QualifiedNameDto;
+  existingColumns: ColumnDraftDto[];
+  desiredColumns: ColumnDraftDto[];
+  allowDestructiveDrop: boolean;
+}
+
+export type WarningSeverityDto = 'info' | 'warning' | 'danger';
+
+export interface MigrationWarningDto {
+  severity: WarningSeverityDto;
+  code: string;
+  message: string;
+}
+
+export interface PlannedStatementDto {
+  sql: string;
+  destructive: boolean;
+  requiresConfirmation: boolean;
+  commentedOut: boolean;
+  lockImpact: string;
+}
+
+export interface MigrationPlanDto {
+  planId: string;
+  sourceEngine: 'sqlite' | 'mysql' | 'postgres';
+  targetEngine: 'sqlite' | 'mysql' | 'postgres';
+  executable: boolean;
+  dryRun: boolean;
+  statements: PlannedStatementDto[];
+  warnings: MigrationWarningDto[];
+}

@@ -1,4 +1,5 @@
 use crate::drivers::{EngineKind, TableMeta};
+use crate::security::sql_guard::QualifiedName;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6,6 +7,86 @@ use serde::{Deserialize, Serialize};
 pub struct SchemaSnapshotRequest {
     pub conn_id: String,
     pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnDraft {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub is_primary_key: bool,
+    #[serde(default)]
+    pub auto_increment: bool,
+    #[serde(default)]
+    pub default_expr: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDraft {
+    pub source_engine: EngineKind,
+    pub target_engine: EngineKind,
+    pub table: QualifiedName,
+    #[serde(default)]
+    pub existing_columns: Vec<ColumnDraft>,
+    pub desired_columns: Vec<ColumnDraft>,
+    #[serde(default)]
+    pub allow_destructive_drop: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WarningSeverity {
+    Info,
+    Warning,
+    Danger,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationWarning {
+    pub severity: WarningSeverity,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedStatement {
+    pub sql: String,
+    pub destructive: bool,
+    pub requires_confirmation: bool,
+    pub commented_out: bool,
+    pub lock_impact: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationPlanRequest {
+    pub conn_id: String,
+    pub generation: u64,
+    pub draft: SchemaDraft,
+    #[serde(default = "default_dry_run_true")]
+    pub dry_run: bool,
+}
+
+fn default_dry_run_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationPlan {
+    pub plan_id: String,
+    pub source_engine: EngineKind,
+    pub target_engine: EngineKind,
+    pub executable: bool,
+    pub dry_run: bool,
+    pub statements: Vec<PlannedStatement>,
+    pub warnings: Vec<MigrationWarning>,
 }
 
 /// Computes a deterministic, order-independent FNV-1a 64-bit schema hash across

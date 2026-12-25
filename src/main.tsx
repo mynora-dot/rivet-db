@@ -158,16 +158,35 @@ function Spike1CompatPanel({ dataset }: { dataset: DatasetInfo | null }) {
 
 function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
+  const beginTaskStart = useWorkspaceStore((s) => s.beginTaskStart);
+  const endTaskStart = useWorkspaceStore((s) => s.endTaskStart);
   const registerTask = useWorkspaceStore((s) => s.registerTask);
-  const receiveQueryEvent = useWorkspaceStore((s) => s.receiveQueryEvent);
+  const handleStreamEvent = useWorkspaceStore((s) => s.handleStreamEvent);
   const setTabError = useWorkspaceStore((s) => s.setTabError);
   const activeTask = useWorkspaceStore((s) =>
     tab.activeTaskId ? s.tasks.byId[tab.activeTaskId] ?? null : null,
   );
   const isLoading = activeTask?.status === 'Running' || activeTask?.status === 'Cancelling';
 
+  const ackChunkEvent = useCallback(
+    (ev: import('./ipc/query_v1').QueryStreamEventV1) => {
+      if (ev.event === 'chunk') {
+        void ackQueryV1({
+          protocolVersion: QUERY_PROTOCOL_VERSION,
+          taskId: ev.taskId,
+          connId: ev.connId,
+          generation: ev.connGeneration,
+          ownerId: tab.id,
+          ackSeq: ev.seq,
+        }).catch(() => {});
+      }
+    },
+    [tab.id],
+  );
+
   const loadPage = useCallback(
     async (limit: PageSize, sortCol: string | null, sortDir: SortDirection) => {
+      if (!beginTaskStart(tab.id)) return;
       const table = tab.tableName ?? 'spike_records';
       const orderClause = sortCol
         ? `ORDER BY "${sortCol.replace(/"/g, '""')}" ${sortDir.toUpperCase()}`
@@ -189,21 +208,13 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
             maxRowsPerChunk: Math.min(limit, 500),
           },
           (ev) => {
-            const accepted = receiveQueryEvent(ev);
-            if (!accepted) return;
-            if (ev.event === 'chunk') {
-              void ackQueryV1({
-                protocolVersion: QUERY_PROTOCOL_VERSION,
-                taskId: ev.taskId,
-                connId: ev.connId,
-                generation: ev.connGeneration,
-                ownerId: tab.id,
-                ackSeq: ev.seq,
-              }).catch(() => {});
+            const verdict = handleStreamEvent(tab.id, ev);
+            if (verdict === 'accepted') {
+              ackChunkEvent(ev);
             }
           },
         );
-        registerTask({
+        const reg = registerTask({
           taskId: res.taskId,
           connId: res.connId,
           generation: res.generation,
@@ -211,11 +222,30 @@ function GridTabPane({ tab, generation }: { tab: TabView; generation: number }) 
           protocol: 'query_v1',
           status: 'Running',
         });
+        if (reg.accepted) {
+          for (const ev of reg.drainedEvents) {
+            ackChunkEvent(ev);
+          }
+        }
       } catch (err) {
         setTabError(tab.id, String(err));
+      } finally {
+        endTaskStart(tab.id);
       }
     },
-    [generation, pageState, receiveQueryEvent, registerTask, setTabError, tab.connId, tab.id, tab.tableName],
+    [
+      ackChunkEvent,
+      beginTaskStart,
+      endTaskStart,
+      generation,
+      handleStreamEvent,
+      pageState,
+      registerTask,
+      setTabError,
+      tab.connId,
+      tab.id,
+      tab.tableName,
+    ],
   );
 
   const handlePageSize = (size: PageSize) => {

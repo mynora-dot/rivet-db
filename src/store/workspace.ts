@@ -19,6 +19,7 @@ import {
 import {
   createInitialTaskRegistrySlice,
   mapTerminalStatus,
+  MAX_EARLY_EVENTS_PER_TASK,
   shouldAcceptTaskEvent,
   type TaskRegistrySlice,
   type TaskView,
@@ -100,7 +101,15 @@ export interface WorkspaceStore {
   updateTabSql(tabId: string, sqlText: string): void;
   closeTab(tabId: string): Promise<void>;
 
-  registerTask(task: Omit<TaskView, 'disposing' | 'rowsReceived' | 'chunksReceived' | 'maxChunkBytes' | 'terminalReason'>): void;
+  beginTaskStart(ownerId: string): boolean;
+  endTaskStart(ownerId: string): void;
+  registerTask(
+    task: Omit<
+      TaskView,
+      'disposing' | 'rowsReceived' | 'chunksReceived' | 'maxChunkBytes' | 'terminalReason'
+    >,
+  ): { accepted: boolean; drainedEvents: QueryStreamEventV1[] };
+  handleStreamEvent(ownerId: string, event: QueryStreamEventV1): 'accepted' | 'buffered' | 'dropped';
   receiveQueryEvent(event: QueryStreamEventV1): boolean;
   setTabError(tabId: string, message: string | null): void;
   disposeTask(taskId: string, reason: string): Promise<void>;
@@ -314,11 +323,14 @@ export function createWorkspaceStore(
       const taskIds = new Set<string>(ownedTaskIds);
       if (tab?.activeTaskId) taskIds.add(tab.activeTaskId);
 
-      // Step 1: Mark all tasks bound to this tab as disposing & retired immediately
+      // Step 1: Mark owner closed AND all tasks bound to this tab as disposing & retired immediately
+      // so any in-flight `startQueryV1` resolving after closeTab is rejected & cancelled!
       const toCancel: TaskView[] = [];
       set((state) => {
         const nextById = { ...state.tasks.byId };
         const nextRetired = { ...state.tasks.retiredTaskIds };
+        const nextPending = { ...state.tasks.pendingOwners };
+        delete nextPending[tabId];
         for (const tid of taskIds) {
           nextRetired[tid] = true;
           const tv = nextById[tid];
@@ -333,6 +345,8 @@ export function createWorkspaceStore(
             ...state.tasks,
             byId: nextById,
             retiredTaskIds: nextRetired,
+            closedOwners: { ...state.tasks.closedOwners, [tabId]: true },
+            pendingOwners: nextPending,
           },
         };
       });
@@ -368,12 +382,77 @@ export function createWorkspaceStore(
       });
     },
 
-    registerTask(task) {
-      set((state) => {
-        if (state.tasks.retiredTaskIds[task.taskId]) {
-          // Never allow reuse of a retired taskId
-          return state;
+    beginTaskStart(ownerId) {
+      const state = get();
+      if (state.tasks.closedOwners[ownerId]) return false;
+      if (!state.tabs.tabs.some((t) => t.id === ownerId)) return false;
+      set((s) => ({
+        tasks: {
+          ...s.tasks,
+          pendingOwners: {
+            ...s.tasks.pendingOwners,
+            [ownerId]: (s.tasks.pendingOwners[ownerId] ?? 0) + 1,
+          },
+        },
+      }));
+      return true;
+    },
+
+    endTaskStart(ownerId) {
+      set((s) => {
+        const cur = s.tasks.pendingOwners[ownerId] ?? 0;
+        const nextPending = { ...s.tasks.pendingOwners };
+        if (cur <= 1) {
+          delete nextPending[ownerId];
+        } else {
+          nextPending[ownerId] = cur - 1;
         }
+        return {
+          tasks: { ...s.tasks, pendingOwners: nextPending },
+        };
+      });
+    },
+
+    registerTask(task) {
+      const state = get();
+      const tabExists = state.tabs.tabs.some((t) => t.id === task.ownerId);
+      const currentGen = state.connections.generationById[task.connId];
+      const genMatches = currentGen === undefined || currentGen === task.generation;
+      const isRetired = Boolean(state.tasks.retiredTaskIds[task.taskId]);
+      const isOwnerClosed = Boolean(state.tasks.closedOwners[task.ownerId]);
+
+      if (isRetired || isOwnerClosed || !tabExists || !genMatches) {
+        // Reject late registration after tab close or generation bump AND immediately cancel backend task
+        set((s) => {
+          const nextEarly = { ...s.tasks.earlyEvents };
+          delete nextEarly[task.taskId];
+          return {
+            tasks: {
+              ...s.tasks,
+              retiredTaskIds: { ...s.tasks.retiredTaskIds, [task.taskId]: true },
+              earlyEvents: nextEarly,
+            },
+          };
+        });
+        if (!isRetired) {
+          const orphanTask: TaskView = {
+            ...task,
+            disposing: true,
+            status: 'Cancelling',
+            rowsReceived: 0,
+            chunksReceived: 0,
+            maxChunkBytes: 0,
+            terminalReason: null,
+          };
+          void cancelAdapter(orphanTask, 'tab closed or generation stale before task registration').catch(
+            () => {},
+          );
+        }
+        return { accepted: false, drainedEvents: [] };
+      }
+
+      const buffered = state.tasks.earlyEvents[task.taskId] ?? [];
+      set((s) => {
         const full: TaskView = {
           ...task,
           disposing: false,
@@ -382,19 +461,22 @@ export function createWorkspaceStore(
           maxChunkBytes: 0,
           terminalReason: null,
         };
-        const prevOwnerTasks = state.tasks.byOwner[task.ownerId] ?? [];
+        const prevOwnerTasks = s.tasks.byOwner[task.ownerId] ?? [];
+        const nextEarly = { ...s.tasks.earlyEvents };
+        delete nextEarly[task.taskId];
         return {
           tasks: {
-            ...state.tasks,
-            byId: { ...state.tasks.byId, [task.taskId]: full },
+            ...s.tasks,
+            byId: { ...s.tasks.byId, [task.taskId]: full },
             byOwner: {
-              ...state.tasks.byOwner,
+              ...s.tasks.byOwner,
               [task.ownerId]: [...prevOwnerTasks, task.taskId],
             },
+            earlyEvents: nextEarly,
           },
           tabs: {
-            ...state.tabs,
-            tabs: state.tabs.tabs.map((tab) =>
+            ...s.tabs,
+            tabs: s.tabs.tabs.map((tab) =>
               tab.id === task.ownerId
                 ? {
                     ...tab,
@@ -406,6 +488,45 @@ export function createWorkspaceStore(
           },
         };
       });
+
+      // Replay any early channel events that arrived before `startQueryV1` resolved
+      const drainedEvents: QueryStreamEventV1[] = [];
+      for (const ev of buffered) {
+        if (get().receiveQueryEvent(ev)) {
+          drainedEvents.push(ev);
+        }
+      }
+      return { accepted: true, drainedEvents };
+    },
+
+    handleStreamEvent(ownerId, event) {
+      const current = get();
+      if (
+        current.tasks.retiredTaskIds[event.taskId] ||
+        current.tasks.closedOwners[ownerId] ||
+        !current.tabs.tabs.some((t) => t.id === ownerId)
+      ) {
+        return 'dropped';
+      }
+      if (current.tasks.byId[event.taskId]) {
+        return get().receiveQueryEvent(event) ? 'accepted' : 'dropped';
+      }
+      if ((current.tasks.pendingOwners[ownerId] ?? 0) > 0) {
+        const existing = current.tasks.earlyEvents[event.taskId] ?? [];
+        if (existing.length < MAX_EARLY_EVENTS_PER_TASK) {
+          set((s) => ({
+            tasks: {
+              ...s.tasks,
+              earlyEvents: {
+                ...s.tasks.earlyEvents,
+                [event.taskId]: [...(s.tasks.earlyEvents[event.taskId] ?? []), event],
+              },
+            },
+          }));
+          return 'buffered';
+        }
+      }
+      return 'dropped';
     },
 
     receiveQueryEvent(event) {

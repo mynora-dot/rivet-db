@@ -1,4 +1,7 @@
-use crate::security::audit::{AuditAction, AuditError, AuditRecordInput, AuditSink};
+use crate::security::audit::{
+    generate_audit_key, seal_audit_payload, AuditAction, AuditError, AuditRecordInput, AuditSink,
+    AuditStatus, EncryptedPayload,
+};
 use crate::storage::migrations::migrate_meta_db;
 use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection};
@@ -17,18 +20,42 @@ fn audit_action_str(action: AuditAction) -> &'static str {
     }
 }
 
+pub type AuditCiphertexts = (Option<Vec<u8>>, Option<Vec<u8>>, Option<String>);
+
 /// Persistent SQLite `AuditSink` backed by `rivet_meta.db::audit_records`.
-/// Stores ONLY encrypted before/after ciphertexts + `encryption_key_ref` + hashed owner/request IDs.
-/// Explicitly tracks `status` (`committed` / `failed`) and does NOT claim 2PC atomicity with remote DBs.
+/// Stores ONLY ChaCha20-Poly1305 AEAD before/after ciphertexts + `encryption_key_ref`
+/// + hashed owner/request IDs. Tracks `pending -> committed | failed` transitions.
 pub struct SqliteAuditStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
     retention_days: i64,
+    key_ref: String,
+    key_material: Vec<u8>,
     fail_closed_simulation: AtomicBool,
 }
 
 impl SqliteAuditStore {
     pub fn open(db_path: impl AsRef<Path>, retention_days: i64) -> Result<Self, AuditError> {
+        let key = generate_audit_key()?;
+        Self::open_with_key(
+            db_path,
+            retention_days,
+            "keyring://audit/master".to_string(),
+            key.to_vec(),
+        )
+    }
+
+    pub fn open_with_key(
+        db_path: impl AsRef<Path>,
+        retention_days: i64,
+        key_ref: String,
+        key_material: Vec<u8>,
+    ) -> Result<Self, AuditError> {
+        if key_material.is_empty() {
+            return Err(AuditError::WriteFailed(
+                "audit store key_material must not be empty".into(),
+            ));
+        }
         let path = db_path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -43,12 +70,18 @@ impl SqliteAuditStore {
             db_path: path,
             conn: Mutex::new(conn),
             retention_days: retention_days.max(1),
+            key_ref,
+            key_material,
             fail_closed_simulation: AtomicBool::new(false),
         })
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub fn key_material(&self) -> &[u8] {
+        &self.key_material
     }
 
     pub fn set_fail_closed(&self, fail: bool) {
@@ -60,9 +93,61 @@ impl SqliteAuditStore {
         conn.query_row("SELECT COUNT(*) FROM audit_records", [], |r| r.get(0))
             .map_err(|e| AuditError::WriteFailed(e.to_string()))
     }
+
+    pub fn record_status(&self, audit_id: &str) -> Result<Option<String>, AuditError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT status FROM audit_records WHERE id = ?1")
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![audit_id])
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        if let Some(row) = rows
+            .next()
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?
+        {
+            Ok(Some(
+                row.get(0)
+                    .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn read_ciphertexts(&self, audit_id: &str) -> Result<Option<AuditCiphertexts>, AuditError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT before_ciphertext, after_ciphertext, encryption_key_ref FROM audit_records WHERE id = ?1",
+            )
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![audit_id])
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        if let Some(row) = rows
+            .next()
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?
+        {
+            Ok(Some((
+                row.get(0)
+                    .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+                row.get(1)
+                    .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+                row.get(2)
+                    .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            )))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 impl AuditSink for SqliteAuditStore {
+    fn seal_payload(&self, plaintext: &[u8]) -> Result<EncryptedPayload, AuditError> {
+        seal_audit_payload(plaintext, &self.key_ref, &self.key_material)
+    }
+
     fn append(&self, record: AuditRecordInput) -> Result<(), AuditError> {
         if self.fail_closed_simulation.load(Ordering::SeqCst) {
             return Err(AuditError::WriteFailed(
@@ -92,7 +177,7 @@ impl AuditSink for SqliteAuditStore {
                 id, connection_id, generation, owner_id_hash, action, request_hash,
                 target_object, before_ciphertext, after_ciphertext, metadata_json,
                 encryption_key_ref, status, created_at, expires_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'committed', ?12, ?13)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 record.audit_id,
                 record.conn_id,
@@ -105,6 +190,7 @@ impl AuditSink for SqliteAuditStore {
                 after_bytes,
                 metadata_json,
                 key_ref,
+                record.status.as_db_str(),
                 now.to_rfc3339(),
                 expires_at,
             ],
@@ -114,10 +200,36 @@ impl AuditSink for SqliteAuditStore {
         Ok(())
     }
 
+    fn update_status(
+        &self,
+        audit_id: &str,
+        status: AuditStatus,
+        after: Option<EncryptedPayload>,
+    ) -> Result<(), AuditError> {
+        if self.fail_closed_simulation.load(Ordering::SeqCst) {
+            return Err(AuditError::WriteFailed(
+                "audit store unavailable (fail-closed)".into(),
+            ));
+        }
+        let after_bytes = after.as_ref().map(|p| p.ciphertext.as_slice());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE audit_records
+             SET status = ?1,
+                 after_ciphertext = COALESCE(?2, after_ciphertext)
+             WHERE id = ?3",
+            params![status.as_db_str(), after_bytes, audit_id],
+        )
+        .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        Ok(())
+    }
+
     fn flush(&self) -> Result<(), AuditError> {
         if self.fail_closed_simulation.load(Ordering::SeqCst) {
             return Err(AuditError::WriteFailed("audit store flush failed".into()));
         }
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok(())
     }
 }

@@ -153,3 +153,89 @@ pub fn verify_pg_cancel_target(
 
     Ok(true)
 }
+
+/// Expected MySQL processlist session identity recorded when the query was leased.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MysqlProcessTarget {
+    pub task_id: String,
+    pub processlist_id: u64,
+    pub database: String,
+    pub username: String,
+    pub fingerprint: String,
+}
+
+/// Live `information_schema.processlist` inspection result fetched via dedicated `control_pool`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MysqlObservedProcess {
+    pub id: u64,
+    pub user: String,
+    pub database: Option<String>,
+    pub command: String,
+    pub fingerprint: String,
+    pub can_kill: bool,
+}
+
+/// Computes a deterministic MySQL connection-instance fingerprint binding `(database, user, server_uuid)`.
+pub fn compute_mysql_backend_fingerprint(
+    database: &str,
+    username: &str,
+    server_uuid: &str,
+) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let prime: u64 = 0x0000_0100_0000_01b3;
+    for part in [database, username, server_uuid] {
+        for &b in part.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(prime);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(prime);
+    }
+    format!("myfp:{hash:016x}")
+}
+
+/// Verifies processlist ID, database, user ownership, server UUID fingerprint, and privilege
+/// before issuing `KILL QUERY <id>` on MySQL's dedicated `control_pool`.
+pub fn verify_mysql_kill_target(
+    expected: &MysqlProcessTarget,
+    observed: Option<&MysqlObservedProcess>,
+    caller_user: &str,
+) -> Result<bool, DriverError> {
+    if expected.processlist_id == 0 {
+        return Err(DriverError::CancelSignalFailed(
+            "invalid MySQL processlist ID (must be > 0)".into(),
+        ));
+    }
+
+    let Some(obs) = observed else {
+        return Ok(false);
+    };
+
+    if obs.id != expected.processlist_id {
+        return Err(DriverError::CancelSignalFailed(
+            "observed MySQL processlist ID does not match leased query".into(),
+        ));
+    }
+    if obs.user != expected.username || obs.user != caller_user {
+        return Err(DriverError::CancelSignalFailed(
+            "refusing KILL QUERY: MySQL process belongs to another user".into(),
+        ));
+    }
+    if obs.database.as_deref().unwrap_or("") != expected.database {
+        return Err(DriverError::CancelSignalFailed(
+            "refusing KILL QUERY: MySQL process database does not match leased query".into(),
+        ));
+    }
+    if obs.fingerprint != expected.fingerprint {
+        return Err(DriverError::CancelSignalFailed(
+            "refusing KILL QUERY: MySQL server instance fingerprint mismatch".into(),
+        ));
+    }
+    if !obs.can_kill {
+        return Err(DriverError::CancelSignalFailed(
+            "insufficient MySQL privilege to execute KILL QUERY on target session".into(),
+        ));
+    }
+
+    Ok(true)
+}

@@ -1092,29 +1092,8 @@ fn advance_ack_window(control: &TaskControl, ack_seq: u64) -> Result<u64, TaskEr
     Ok(in_flight)
 }
 
-fn collect_sqlite_declared_types(conn: &Connection) -> HashMap<String, String> {
-    let mut decl_by_col = HashMap::new();
-    if let Ok(mut tstmt) = conn.prepare(
-        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
-    ) {
-        if let Ok(tnames) = tstmt.query_map([], |r| r.get::<_, String>(0)) {
-            for tname in tnames.flatten() {
-                let pragma = format!("PRAGMA table_info(\"{}\")", tname.replace('"', "\"\""));
-                if let Ok(mut cstmt) = conn.prepare(&pragma) {
-                    if let Ok(crows) = cstmt.query_map([], |r| {
-                        Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-                    }) {
-                        for (cname, ctype) in crows.flatten() {
-                            if !ctype.is_empty() {
-                                decl_by_col.entry(cname).or_insert(ctype);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    decl_by_col
+fn collect_sqlite_declared_types(conn: &Connection, sql: &str) -> HashMap<String, String> {
+    crate::drivers::sqlite::collect_sqlite_declared_types_for_sql(conn, sql)
 }
 
 fn run_sqlite_worker(
@@ -1159,7 +1138,7 @@ fn run_sqlite_worker(
 
     let decl_by_col = match proto {
         WorkerProtocol::Legacy(_) => HashMap::new(),
-        WorkerProtocol::QueryV1 { .. } => collect_sqlite_declared_types(&conn),
+        WorkerProtocol::QueryV1 { .. } => collect_sqlite_declared_types(&conn, &sql),
     };
 
     // 2. Prepare & execute query

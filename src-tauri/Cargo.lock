@@ -2819,11 +2819,13 @@ dependencies = [
 
 [[package]]
 name = "rivet-db"
-version = "0.0.1"
+version = "0.1.0-dev"
 dependencies = [
  "bigdecimal",
  "chrono",
+ "futures-util",
  "keyring",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2834,6 +2836,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "uuid",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

@@ -2,6 +2,7 @@ pub mod api;
 pub mod commands;
 pub mod drivers;
 pub mod protocol;
+pub mod schema;
 pub mod security;
 pub mod sqlite;
 pub mod storage;

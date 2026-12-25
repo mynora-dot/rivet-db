@@ -4,7 +4,7 @@ use rivet_db_lib::drivers::postgres::{
 };
 use rivet_db_lib::security::audit::{
     hash_audit_field, open_audit_payload, redact_log_message, seal_audit_payload, AuditAction,
-    AuditRecordInput, AuditSink,
+    AuditRecordInput, AuditSink, AuditStatus,
 };
 use rivet_db_lib::security::keyring::{
     CredentialKind, CredentialRef, CredentialStore, InMemoryCredentialStore, SecretBytes,
@@ -141,6 +141,7 @@ fn encrypted_audit_store_persists_ciphertext_only_and_pg_save_blocks_when_keyrin
             before: Some(sealed),
             after: None,
             metadata: serde_json::json!({ "rows": 1 }),
+            status: AuditStatus::Committed,
         })
         .expect("append encrypted audit record");
     assert_eq!(audit_store.count_records().unwrap(), 1);
@@ -167,10 +168,38 @@ fn encrypted_audit_store_persists_ciphertext_only_and_pg_save_blocks_when_keyrin
             before: None,
             after: None,
             metadata: serde_json::json!({}),
+            status: AuditStatus::Pending,
         })
         .unwrap_err();
     assert_eq!(
         rivet_db_lib::api::protocol_v1::ApiError::from(fail_err).code,
         ErrorCode::AuditWriteFailed
     );
+}
+
+#[test]
+fn audit_aead_uses_random_nonce_and_rejects_ciphertext_or_aad_tampering() {
+    let key = b"super-strong-audit-master-key-material-32b";
+    let plain = br#"{"email":"ops.admin@acme.cn","amount":"999999999999999999.99"}"#;
+
+    let s1 = seal_audit_payload(plain, "keyring://audit/master", key).unwrap();
+    let s2 = seal_audit_payload(plain, "keyring://audit/master", key).unwrap();
+    assert_eq!(&s1.ciphertext[..8], b"RVAE0002");
+    assert_ne!(
+        s1.ciphertext, s2.ciphertext,
+        "random 96-bit nonce must produce distinct ciphertexts for identical plaintext"
+    );
+    assert_eq!(open_audit_payload(&s1, key).unwrap(), plain);
+    assert_eq!(open_audit_payload(&s2, key).unwrap(), plain);
+
+    // Flip 1 bit in ciphertext -> Poly1305 tag verification MUST fail
+    let mut tampered = s1.clone();
+    let last = tampered.ciphertext.len() - 1;
+    tampered.ciphertext[last] ^= 0x01;
+    assert!(open_audit_payload(&tampered, key).is_err());
+
+    // Tamper AAD (key_ref) -> Poly1305 tag verification MUST fail
+    let mut bad_aad = s1;
+    bad_aad.key_ref = "keyring://audit/other".into();
+    assert!(open_audit_payload(&bad_aad, key).is_err());
 }

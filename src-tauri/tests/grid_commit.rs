@@ -382,3 +382,323 @@ fn grid_commit_rejects_incomplete_composite_pk_precision_unknown_and_audit_failu
     .unwrap_err();
     assert_eq!(audit_err.code, ErrorCode::AuditWriteFailed);
 }
+
+#[test]
+fn interleaved_in_memory_transactions_never_lose_updates_and_sqlite_grid_backend_seals_aead_audit()
+{
+    use rivet_db_lib::commands::mutation::{GridTxBackend, SqliteGridTxBackend};
+    use rivet_db_lib::drivers::ConnectionLease;
+    use rivet_db_lib::security::audit::{open_audit_payload, EncryptedPayload};
+    use rivet_db_lib::storage::audit_store::SqliteAuditStore;
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    // 1. Interleaved overlapping transactions on ArcInMemoryGridBackend MUST NOT lose updates!
+    let mem = ArcInMemoryGridBackend::new();
+    seed_order(&mem, "acme", "100", "PENDING", "1");
+    let lease = ConnectionLease {
+        conn_id: "prod-pg-1".into(),
+        generation: ConnectionGeneration(1),
+    };
+    let table = QualifiedName {
+        schema: Some("public".into()),
+        name: "orders".into(),
+    };
+    let pk = vec![
+        KeyValue {
+            column: "tenant_id".into(),
+            value: ValueEnvelopeV2::Text {
+                text: "acme".into(),
+            },
+        },
+        KeyValue {
+            column: "order_id".into(),
+            value: ValueEnvelopeV2::Int64 {
+                text: "100".into(),
+                signed: true,
+            },
+        },
+    ];
+    let change_a = RowChange {
+        primary_key: pk.clone(),
+        version_column: Some("version".into()),
+        expected_version: Some(ValueEnvelopeV2::Int64 {
+            text: "1".into(),
+            signed: true,
+        }),
+        expected_values: vec![],
+        edits: vec![
+            ColumnEdit {
+                column: "status".into(),
+                value: ValueEnvelopeV2::Text {
+                    text: "PAID_BY_TX1".into(),
+                },
+            },
+            ColumnEdit {
+                column: "version".into(),
+                value: ValueEnvelopeV2::Int64 {
+                    text: "2".into(),
+                    signed: true,
+                },
+            },
+        ],
+        delete: false,
+    };
+    let change_b = RowChange {
+        edits: vec![
+            ColumnEdit {
+                column: "status".into(),
+                value: ValueEnvelopeV2::Text {
+                    text: "CANCELLED_BY_TX2".into(),
+                },
+            },
+            ColumnEdit {
+                column: "version".into(),
+                value: ValueEnvelopeV2::Int64 {
+                    text: "2".into(),
+                    signed: true,
+                },
+            },
+        ],
+        ..change_a.clone()
+    };
+
+    let mut tx1 = mem.begin_tx(&lease).unwrap();
+    let mut tx2 = mem.begin_tx(&lease).unwrap();
+    tx1.apply_row(&table, &change_a).unwrap();
+    tx2.apply_row(&table, &change_b).unwrap();
+
+    tx1.commit().expect("first overlapping tx commits");
+    let err2 = tx2
+        .commit()
+        .expect_err("second overlapping tx MUST fail with Conflict instead of losing tx1 update");
+    assert_eq!(err2.code, ErrorCode::Conflict);
+
+    let pk_key = format!(
+        "order_id={}|tenant_id={}",
+        serde_json::to_string(&pk[1].value).unwrap(),
+        serde_json::to_string(&pk[0].value).unwrap()
+    );
+    assert_eq!(
+        mem.get_row("public.orders", &pk_key).unwrap().get("status"),
+        Some(&ValueEnvelopeV2::Text {
+            text: "PAID_BY_TX1".into()
+        })
+    );
+
+    // 2. Real SqliteGridTxBackend + SqliteAuditStore end-to-end AEAD encryption & status lifecycle
+    let dir = tempdir().unwrap();
+    let data_db = dir.path().join("orders.db");
+    let meta_db = dir.path().join("rivet_meta.db");
+
+    {
+        let conn = Connection::open(&data_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                customer_email TEXT NOT NULL,
+                status TEXT NOT NULL,
+                version INTEGER NOT NULL
+            );
+            INSERT INTO orders VALUES (1871549203847192576, 'vip.secret@acme.cn', 'PENDING', 1);",
+        )
+        .unwrap();
+    }
+
+    let saved_conn_id = {
+        use rivet_db_lib::storage::meta::{Environment, MetaStore, NewConnectionRecord};
+        let meta = MetaStore::open(&meta_db).unwrap();
+        meta.insert_connection(NewConnectionRecord {
+            name: "SQLite Orders".into(),
+            engine: rivet_db_lib::drivers::EngineKind::Sqlite,
+            environment: Environment::Prod,
+            group_name: None,
+            host: None,
+            port: None,
+            database_name: data_db.to_string_lossy().into_owned(),
+            username: None,
+            credential_ref: None,
+            tls_config_json: "{}".into(),
+            ssh_config_json: "{}".into(),
+            readonly_default: true,
+        })
+        .unwrap()
+        .id
+    };
+    let cap_store = InMemoryCapabilityStore::new();
+    let token = cap_store
+        .issue(UnlockRequest {
+            conn_id: saved_conn_id.clone(),
+            generation: ConnectionGeneration(1),
+            owner_id: "tab-orders".into(),
+            window_label: "main".into(),
+            scope: CapabilityScope {
+                grid_write: true,
+                ..Default::default()
+            },
+            ttl: Duration::from_secs(60),
+            reason: "reconcile sqlite orders".into(),
+            ticket: "INC-2026-4411".into(),
+            reauth_token: ReauthToken::new("verified-reauth"),
+        })
+        .unwrap()
+        .token_id;
+    let audit_store = SqliteAuditStore::open(&meta_db, 30).unwrap();
+    let sqlite_backend = SqliteGridTxBackend::new(&data_db);
+
+    let commit_ok = execute_grid_commit(
+        "main",
+        &cap_store,
+        &audit_store,
+        &sqlite_backend,
+        GridCommitRequest {
+            conn_id: saved_conn_id.clone(),
+            generation: 1,
+            owner_id: "tab-orders".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "orders".into(),
+            },
+            primary_key_columns: vec!["id".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "id".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1871549203847192576".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Int64 {
+                    text: "1".into(),
+                    signed: true,
+                }),
+                expected_values: vec![],
+                edits: vec![
+                    ColumnEdit {
+                        column: "status".into(),
+                        value: ValueEnvelopeV2::Text {
+                            text: "SETTLED_SECRET_EDIT".into(),
+                        },
+                    },
+                    ColumnEdit {
+                        column: "version".into(),
+                        value: ValueEnvelopeV2::Int64 {
+                            text: "2".into(),
+                            signed: true,
+                        },
+                    },
+                ],
+                delete: false,
+            }],
+            atomic: true,
+            write_capability: token.clone(),
+        },
+    )
+    .expect("real SQLite optimistic commit should succeed");
+    assert_eq!(commit_ok.committed, 1);
+    assert!(commit_ok.conflicts.is_empty());
+
+    // Verify SQLite table actually updated
+    {
+        let conn = Connection::open(&data_db).unwrap();
+        let (st, ver): (String, i64) = conn
+            .query_row(
+                "SELECT status, version FROM orders WHERE id = 1871549203847192576",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "SETTLED_SECRET_EDIT");
+        assert_eq!(ver, 2);
+    }
+
+    // Verify audit_records has status='committed' AND genuine RVAE0002 AEAD ciphertext (zero plaintext!)
+    assert_eq!(
+        audit_store
+            .record_status(&commit_ok.audit_id)
+            .unwrap()
+            .as_deref(),
+        Some("committed")
+    );
+    let (before_ct, after_ct, key_ref) = audit_store
+        .read_ciphertexts(&commit_ok.audit_id)
+        .unwrap()
+        .unwrap();
+    let before_ct = before_ct.expect("before ciphertext present");
+    let after_ct = after_ct.expect("after ciphertext present");
+    let key_ref = key_ref.expect("key_ref present");
+    assert_eq!(&before_ct[..8], b"RVAE0002");
+    assert_eq!(&after_ct[..8], b"RVAE0002");
+
+    // Raw audit DB bytes on disk MUST NOT contain plaintext edit value!
+    let meta_disk = std::fs::read(&meta_db).unwrap();
+    assert!(!String::from_utf8_lossy(&meta_disk).contains("SETTLED_SECRET_EDIT"));
+
+    // Decrypting with store key recovers original JSON cleanly
+    let opened = open_audit_payload(
+        &EncryptedPayload {
+            key_ref,
+            ciphertext: after_ct,
+        },
+        audit_store.key_material(),
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&opened).contains("SETTLED_SECRET_EDIT"));
+
+    // Stale version conflict on real SQLite rolls back & marks audit record status='failed'
+    let conflict_res = execute_grid_commit(
+        "main",
+        &cap_store,
+        &audit_store,
+        &sqlite_backend,
+        GridCommitRequest {
+            conn_id: saved_conn_id,
+            generation: 1,
+            owner_id: "tab-orders".into(),
+            table: QualifiedName {
+                schema: None,
+                name: "orders".into(),
+            },
+            primary_key_columns: vec!["id".into()],
+            changes: vec![RowChange {
+                primary_key: vec![KeyValue {
+                    column: "id".into(),
+                    value: ValueEnvelopeV2::Int64 {
+                        text: "1871549203847192576".into(),
+                        signed: true,
+                    },
+                }],
+                version_column: Some("version".into()),
+                expected_version: Some(ValueEnvelopeV2::Int64 {
+                    text: "1".into(),
+                    signed: true,
+                }),
+                expected_values: vec![],
+                edits: vec![ColumnEdit {
+                    column: "status".into(),
+                    value: ValueEnvelopeV2::Text {
+                        text: "OVERWRITE_ATTEMPT".into(),
+                    },
+                }],
+                delete: false,
+            }],
+            atomic: true,
+            write_capability: token,
+        },
+    )
+    .expect("conflict returns structured result");
+    assert_eq!(conflict_res.committed, 0);
+    assert_eq!(conflict_res.conflicts.len(), 1);
+    assert_eq!(
+        conflict_res.conflicts[0].reason,
+        ConflictReason::VersionMismatch
+    );
+    assert_eq!(
+        audit_store
+            .record_status(&conflict_res.audit_id)
+            .unwrap()
+            .as_deref(),
+        Some("failed")
+    );
+}

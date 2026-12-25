@@ -1,13 +1,16 @@
 use crate::api::protocol_v1::{ApiError, ErrorCode, ValueEnvelopeV2};
 use crate::drivers::sqlite::ensure_writable_envelope_v2;
-use crate::drivers::{ConnectionGeneration, ConnectionLease};
+use crate::drivers::{ConnectionGeneration, ConnectionLease, EngineKind};
 use crate::security::audit::{
-    hash_audit_field, AuditAction, AuditRecordInput, AuditSink, EncryptedPayload,
+    hash_audit_field, AuditAction, AuditRecordInput, AuditSink, AuditStatus,
 };
 use crate::security::capability::{CapabilityScope, CapabilityStore};
 use crate::security::sql_guard::QualifiedName;
+use rusqlite::types::Value as SqliteValue;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -115,33 +118,59 @@ pub trait GridTxBackend: Send + Sync {
     fn begin_tx(&self, lease: &ConnectionLease) -> Result<Box<dyn GridTxSession>, ApiError>;
 }
 
-/// Quotes a PostgreSQL/SQLite standard double-quoted identifier safely.
-pub fn quote_ident(ident: &str) -> Result<String, ApiError> {
+/// Quotes an identifier safely for the target SQL dialect.
+pub fn quote_ident_for_engine(engine: EngineKind, ident: &str) -> Result<String, ApiError> {
     if ident.trim().is_empty() || ident.contains('\0') {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
             "SQL identifier must be non-empty and contain no NUL bytes",
         ));
     }
-    Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
+    match engine {
+        EngineKind::Mysql => Ok(format!("`{}`", ident.replace('`', "``"))),
+        EngineKind::Postgres | EngineKind::Sqlite => {
+            Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
+        }
+    }
 }
 
-/// Builds a parameterized optimistic-lock `UPDATE` or `DELETE` SQL statement.
-/// - Uses `version_column = $n` when a version column is present.
-/// - Otherwise includes EVERY `expected_values` column in the `WHERE` clause (with `IS NULL` for NULLs).
+/// Quotes a PostgreSQL/SQLite standard double-quoted identifier safely.
+pub fn quote_ident(ident: &str) -> Result<String, ApiError> {
+    quote_ident_for_engine(EngineKind::Postgres, ident)
+}
+
+/// Builds a parameterized optimistic-lock `UPDATE` or `DELETE` SQL statement for PostgreSQL (`$n`).
 pub fn build_optimistic_row_sql(
     table: &QualifiedName,
     change: &RowChange,
 ) -> Result<(String, Vec<ValueEnvelopeV2>), ApiError> {
+    build_optimistic_row_sql_for_engine(EngineKind::Postgres, table, change)
+}
+
+/// Builds a dialect-specific parameterized optimistic-lock `UPDATE` or `DELETE` SQL statement.
+/// - Uses `version_column = <placeholder>` when a version column is present.
+/// - Otherwise includes EVERY `expected_values` column in the `WHERE` clause (with `IS NULL` for NULLs).
+pub fn build_optimistic_row_sql_for_engine(
+    engine: EngineKind,
+    table: &QualifiedName,
+    change: &RowChange,
+) -> Result<(String, Vec<ValueEnvelopeV2>), ApiError> {
     let table_ref = match &table.schema {
-        Some(s) => format!("{}.{}", quote_ident(s)?, quote_ident(&table.name)?),
-        None => quote_ident(&table.name)?,
+        Some(s) => format!(
+            "{}.{}",
+            quote_ident_for_engine(engine, s)?,
+            quote_ident_for_engine(engine, &table.name)?
+        ),
+        None => quote_ident_for_engine(engine, &table.name)?,
     };
 
     let mut params: Vec<ValueEnvelopeV2> = Vec::new();
     let mut next_placeholder = |val: ValueEnvelopeV2| -> String {
         params.push(val);
-        format!("${}", params.len())
+        match engine {
+            EngineKind::Postgres => format!("${}", params.len()),
+            EngineKind::Mysql | EngineKind::Sqlite => "?".to_string(),
+        }
     };
 
     let mut sql = if change.delete {
@@ -156,7 +185,7 @@ pub fn build_optimistic_row_sql(
         let mut sets = Vec::with_capacity(change.edits.len());
         for edit in &change.edits {
             ensure_writable_envelope_v2(&edit.value).map_err(ApiError::from)?;
-            let col = quote_ident(&edit.column)?;
+            let col = quote_ident_for_engine(engine, &edit.column)?;
             let ph = next_placeholder(edit.value.clone());
             sets.push(format!("{col} = {ph}"));
         }
@@ -165,7 +194,7 @@ pub fn build_optimistic_row_sql(
 
     let mut predicates: Vec<String> = Vec::new();
     for kv in &change.primary_key {
-        let col = quote_ident(&kv.column)?;
+        let col = quote_ident_for_engine(engine, &kv.column)?;
         if matches!(kv.value, ValueEnvelopeV2::Null { .. }) {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
@@ -177,7 +206,7 @@ pub fn build_optimistic_row_sql(
     }
 
     if let (Some(vcol), Some(vval)) = (&change.version_column, &change.expected_version) {
-        let col = quote_ident(vcol)?;
+        let col = quote_ident_for_engine(engine, vcol)?;
         if matches!(vval, ValueEnvelopeV2::Null { .. }) {
             predicates.push(format!("{col} IS NULL"));
         } else {
@@ -192,7 +221,7 @@ pub fn build_optimistic_row_sql(
             ));
         }
         for ev in &change.expected_values {
-            let col = quote_ident(&ev.column)?;
+            let col = quote_ident_for_engine(engine, &ev.column)?;
             if matches!(ev.value, ValueEnvelopeV2::Null { .. }) {
                 predicates.push(format!("{col} IS NULL"));
             } else {
@@ -269,11 +298,14 @@ pub fn execute_grid_commit(
         let _ = build_optimistic_row_sql(&request.table, change)?;
     }
 
-    // 3. Record encrypted before/after audit intent BEFORE committing mutations
+    // 3. Record AEAD-sealed `pending` audit intent BEFORE opening the DB transaction
     let audit_id = Uuid::new_v4().to_string();
     let intent_bytes = serde_json::to_vec(&request.changes)
         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
     let request_hash = hash_audit_field(&String::from_utf8_lossy(&intent_bytes));
+    let before_sealed = audit_sink
+        .seal_payload(&intent_bytes)
+        .map_err(ApiError::from)?;
     audit_sink
         .append(AuditRecordInput {
             audit_id: audit_id.clone(),
@@ -283,32 +315,46 @@ pub fn execute_grid_commit(
             action: AuditAction::GridCommit,
             request_hash,
             target: Some(request.table.clone()),
-            before: Some(EncryptedPayload {
-                key_ref: "keyring://audit/default".into(),
-                ciphertext: intent_bytes,
-            }),
+            before: Some(before_sealed),
             after: None,
             metadata: serde_json::json!({
                 "rowCount": request.changes.len(),
                 "atomic": request.atomic,
             }),
+            status: AuditStatus::Pending,
         })
         .map_err(ApiError::from)?;
+    audit_sink.flush().map_err(ApiError::from)?;
 
     // 4. Execute inside transaction with optimistic per-row conflict tracking
-    let mut tx = backend.begin_tx(&lease)?;
+    let mut tx = match backend.begin_tx(&lease) {
+        Ok(tx) => tx,
+        Err(err) => {
+            let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
+            return Err(err);
+        }
+    };
     let mut committed = 0usize;
     let mut conflicts = Vec::new();
 
     for change in &request.changes {
-        match tx.apply_row(&request.table, change)? {
-            RowApplyOutcome::Applied => committed += 1,
-            RowApplyOutcome::Conflict(conflict) => conflicts.push(conflict),
+        match tx.apply_row(&request.table, change) {
+            Ok(RowApplyOutcome::Applied) => committed += 1,
+            Ok(RowApplyOutcome::Conflict(conflict)) => conflicts.push(conflict),
+            Err(err) => {
+                let _ = tx.rollback();
+                let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
+                return Err(err);
+            }
         }
     }
 
     if !conflicts.is_empty() && request.atomic {
         tx.rollback()?;
+        audit_sink
+            .update_status(&audit_id, AuditStatus::Failed, None)
+            .map_err(ApiError::from)?;
+        audit_sink.flush().map_err(ApiError::from)?;
         return Ok(CommitResult {
             audit_id,
             committed: 0,
@@ -316,7 +362,23 @@ pub fn execute_grid_commit(
         });
     }
 
-    tx.commit()?;
+    if let Err(err) = tx.commit() {
+        let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
+        return Err(err);
+    }
+
+    let after_bytes = serde_json::to_vec(&serde_json::json!({
+        "committed": committed,
+        "conflictCount": conflicts.len(),
+        "appliedEdits": request.changes.iter().map(|c| &c.edits).collect::<Vec<_>>(),
+    }))
+    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let after_sealed = audit_sink
+        .seal_payload(&after_bytes)
+        .map_err(ApiError::from)?;
+    audit_sink
+        .update_status(&audit_id, AuditStatus::Committed, Some(after_sealed))
+        .map_err(ApiError::from)?;
     audit_sink.flush().map_err(ApiError::from)?;
 
     Ok(CommitResult {
@@ -397,6 +459,7 @@ impl ArcInMemoryGridBackend {
 struct ArcInMemoryTxSession {
     inner: std::sync::Arc<InMemoryGridBackend>,
     staged: BTreeMap<String, TableRows>,
+    applied_ops: Vec<(QualifiedName, RowChange)>,
 }
 
 impl GridTxBackend for ArcInMemoryGridBackend {
@@ -405,8 +468,64 @@ impl GridTxBackend for ArcInMemoryGridBackend {
         Ok(Box::new(ArcInMemoryTxSession {
             inner: std::sync::Arc::clone(&self.inner),
             staged,
+            applied_ops: Vec::new(),
         }))
     }
+}
+
+fn apply_change_to_tables(
+    tables: &mut BTreeMap<String, TableRows>,
+    table: &QualifiedName,
+    change: &RowChange,
+) -> RowApplyOutcome {
+    let tbl_key = match &table.schema {
+        Some(s) => format!("{s}.{}", table.name),
+        None => table.name.clone(),
+    };
+    let pk_key = canonical_pk_key(&change.primary_key);
+
+    let tbl = tables.entry(tbl_key).or_default();
+    let Some(existing) = tbl.get(&pk_key).cloned() else {
+        return RowApplyOutcome::Conflict(RowConflict {
+            primary_key: change.primary_key.clone(),
+            reason: ConflictReason::RowDeleted,
+            current_values: None,
+        });
+    };
+
+    // Check version column first when present
+    if let (Some(vcol), Some(expected_ver)) = (&change.version_column, &change.expected_version) {
+        if existing.get(vcol) != Some(expected_ver) {
+            return RowApplyOutcome::Conflict(RowConflict {
+                primary_key: change.primary_key.clone(),
+                reason: ConflictReason::VersionMismatch,
+                current_values: Some(existing.values().cloned().collect()),
+            });
+        }
+    } else {
+        // Check ALL expected original values
+        for ev in &change.expected_values {
+            if existing.get(&ev.column) != Some(&ev.value) {
+                return RowApplyOutcome::Conflict(RowConflict {
+                    primary_key: change.primary_key.clone(),
+                    reason: ConflictReason::ValueChanged,
+                    current_values: Some(existing.values().cloned().collect()),
+                });
+            }
+        }
+    }
+
+    if change.delete {
+        tbl.remove(&pk_key);
+    } else {
+        let mut updated = existing;
+        for edit in &change.edits {
+            updated.insert(edit.column.clone(), edit.value.clone());
+        }
+        tbl.insert(pk_key, updated);
+    }
+
+    RowApplyOutcome::Applied
 }
 
 impl GridTxSession for ArcInMemoryTxSession {
@@ -415,65 +534,255 @@ impl GridTxSession for ArcInMemoryTxSession {
         table: &QualifiedName,
         change: &RowChange,
     ) -> Result<RowApplyOutcome, ApiError> {
-        let tbl_key = match &table.schema {
-            Some(s) => format!("{s}.{}", table.name),
-            None => table.name.clone(),
-        };
-        let pk_key = canonical_pk_key(&change.primary_key);
-
-        let tbl = self.staged.entry(tbl_key).or_default();
-        let Some(existing) = tbl.get(&pk_key).cloned() else {
-            return Ok(RowApplyOutcome::Conflict(RowConflict {
-                primary_key: change.primary_key.clone(),
-                reason: ConflictReason::RowDeleted,
-                current_values: None,
-            }));
-        };
-
-        // Check version column first when present
-        if let (Some(vcol), Some(expected_ver)) = (&change.version_column, &change.expected_version)
-        {
-            if existing.get(vcol) != Some(expected_ver) {
-                return Ok(RowApplyOutcome::Conflict(RowConflict {
-                    primary_key: change.primary_key.clone(),
-                    reason: ConflictReason::VersionMismatch,
-                    current_values: Some(existing.values().cloned().collect()),
-                }));
-            }
-        } else {
-            // Check ALL expected original values
-            for ev in &change.expected_values {
-                if existing.get(&ev.column) != Some(&ev.value) {
-                    return Ok(RowApplyOutcome::Conflict(RowConflict {
-                        primary_key: change.primary_key.clone(),
-                        reason: ConflictReason::ValueChanged,
-                        current_values: Some(existing.values().cloned().collect()),
-                    }));
-                }
-            }
+        let outcome = apply_change_to_tables(&mut self.staged, table, change);
+        if matches!(outcome, RowApplyOutcome::Applied) {
+            self.applied_ops.push((table.clone(), change.clone()));
         }
-
-        if change.delete {
-            tbl.remove(&pk_key);
-        } else {
-            let mut updated = existing;
-            for edit in &change.edits {
-                updated.insert(edit.column.clone(), edit.value.clone());
-            }
-            tbl.insert(pk_key, updated);
-        }
-
-        Ok(RowApplyOutcome::Applied)
+        Ok(outcome)
     }
 
     fn commit(self: Box<Self>) -> Result<(), ApiError> {
+        // Re-validate and replay every applied operation against the LIVE table state
+        // atomically under the mutex so two overlapping transactions NEVER lose updates!
         let mut live = self.inner.tables.lock().unwrap();
-        *live = self.staged;
+        let mut next_live = live.clone();
+        for (table, change) in &self.applied_ops {
+            if let RowApplyOutcome::Conflict(conflict) =
+                apply_change_to_tables(&mut next_live, table, change)
+            {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "concurrent transaction modified target row before commit ({:?})",
+                        conflict.reason
+                    ),
+                ));
+            }
+        }
+        *live = next_live;
         Ok(())
     }
 
     fn rollback(self: Box<Self>) -> Result<(), ApiError> {
         // Dropping staged map leaves live tables untouched (atomic rollback)
+        Ok(())
+    }
+}
+
+/// Real SQLite transactional backend executing parameterized optimistic-lock SQL
+/// (`BEGIN IMMEDIATE` / `UPDATE ... WHERE pk=? AND version=?` / `COMMIT` / `ROLLBACK`).
+#[derive(Clone)]
+pub struct SqliteGridTxBackend {
+    db_path: PathBuf,
+}
+
+impl SqliteGridTxBackend {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+struct SqliteGridTxSession {
+    conn: Connection,
+    finished: bool,
+}
+
+impl Drop for SqliteGridTxSession {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn envelope_to_sqlite_param(val: &ValueEnvelopeV2) -> Result<SqliteValue, ApiError> {
+    match val {
+        ValueEnvelopeV2::Null { .. } => Ok(SqliteValue::Null),
+        ValueEnvelopeV2::Int64 { text, .. } => {
+            let n = text.parse::<i64>().map_err(|_| {
+                ApiError::new(
+                    ErrorCode::TypeRange,
+                    format!("invalid int64 parameter '{text}'"),
+                )
+            })?;
+            Ok(SqliteValue::Integer(n))
+        }
+        ValueEnvelopeV2::UInt64 { text } => {
+            if let Ok(n) = text.parse::<i64>() {
+                Ok(SqliteValue::Integer(n))
+            } else {
+                Ok(SqliteValue::Text(text.clone()))
+            }
+        }
+        ValueEnvelopeV2::Decimal { text, .. }
+        | ValueEnvelopeV2::Text { text }
+        | ValueEnvelopeV2::Uuid { text }
+        | ValueEnvelopeV2::Timestamp { text, .. }
+        | ValueEnvelopeV2::Json { text, .. } => Ok(SqliteValue::Text(text.clone())),
+        ValueEnvelopeV2::Float64 {
+            text,
+            precision_unknown,
+            ..
+        } => {
+            if *precision_unknown {
+                return Err(ApiError::new(
+                    ErrorCode::PrecisionLoss,
+                    "refusing to bind precision_unknown float64 value",
+                ));
+            }
+            let f = text.parse::<f64>().map_err(|_| {
+                ApiError::new(
+                    ErrorCode::TypeRange,
+                    format!("invalid float64 parameter '{text}'"),
+                )
+            })?;
+            Ok(SqliteValue::Real(f))
+        }
+        ValueEnvelopeV2::Blob {
+            byte_len,
+            preview_hex,
+            truncated,
+        } => {
+            if *truncated || (preview_hex.len() / 2) as u64 != *byte_len {
+                return Err(ApiError::new(
+                    ErrorCode::PrecisionLoss,
+                    "refusing to write truncated BLOB preview",
+                ));
+            }
+            let mut bytes = Vec::with_capacity(*byte_len as usize);
+            let raw = preview_hex.as_bytes();
+            let mut i = 0;
+            while i + 1 < raw.len() {
+                let hex_pair = std::str::from_utf8(&raw[i..i + 2]).map_err(|_| {
+                    ApiError::new(ErrorCode::InvalidRequest, "invalid hex blob payload")
+                })?;
+                let b = u8::from_str_radix(hex_pair, 16).map_err(|_| {
+                    ApiError::new(ErrorCode::InvalidRequest, "invalid hex blob payload")
+                })?;
+                bytes.push(b);
+                i += 2;
+            }
+            Ok(SqliteValue::Blob(bytes))
+        }
+    }
+}
+
+impl GridTxBackend for SqliteGridTxBackend {
+    fn begin_tx(&self, _lease: &ConnectionLease) -> Result<Box<dyn GridTxSession>, ApiError> {
+        let conn = Connection::open(&self.db_path).map_err(|e| {
+            ApiError::new(
+                ErrorCode::ConnectionFailed,
+                format!("failed to open SQLite DB for grid tx: {e}"),
+            )
+        })?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!("failed to begin SQLite immediate transaction: {e}"),
+            )
+        })?;
+        Ok(Box::new(SqliteGridTxSession {
+            conn,
+            finished: false,
+        }))
+    }
+}
+
+impl GridTxSession for SqliteGridTxSession {
+    fn apply_row(
+        &mut self,
+        table: &QualifiedName,
+        change: &RowChange,
+    ) -> Result<RowApplyOutcome, ApiError> {
+        let (sql, envelopes) =
+            build_optimistic_row_sql_for_engine(EngineKind::Sqlite, table, change)?;
+        let params: Result<Vec<SqliteValue>, ApiError> =
+            envelopes.iter().map(envelope_to_sqlite_param).collect();
+        let params = params?;
+
+        let affected = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))
+            .map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Internal,
+                    format!("SQLite grid mutation failed: {e}"),
+                )
+            })?;
+
+        if affected == 1 {
+            return Ok(RowApplyOutcome::Applied);
+        }
+
+        // 0 rows affected: inspect whether the row was deleted or modified concurrently
+        let table_ref = match &table.schema {
+            Some(s) => format!(
+                "{}.{}",
+                quote_ident_for_engine(EngineKind::Sqlite, s)?,
+                quote_ident_for_engine(EngineKind::Sqlite, &table.name)?
+            ),
+            None => quote_ident_for_engine(EngineKind::Sqlite, &table.name)?,
+        };
+        let mut pk_preds = Vec::with_capacity(change.primary_key.len());
+        let mut pk_params = Vec::with_capacity(change.primary_key.len());
+        for kv in &change.primary_key {
+            pk_preds.push(format!(
+                "{} = ?",
+                quote_ident_for_engine(EngineKind::Sqlite, &kv.column)?
+            ));
+            pk_params.push(envelope_to_sqlite_param(&kv.value)?);
+        }
+        let exists_sql = format!(
+            "SELECT 1 FROM {table_ref} WHERE {} LIMIT 1",
+            pk_preds.join(" AND ")
+        );
+        let row_exists = self
+            .conn
+            .query_row(
+                &exists_sql,
+                rusqlite::params_from_iter(pk_params.iter()),
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+
+        let reason = if !row_exists {
+            ConflictReason::RowDeleted
+        } else if change.version_column.is_some() {
+            ConflictReason::VersionMismatch
+        } else {
+            ConflictReason::ValueChanged
+        };
+
+        Ok(RowApplyOutcome::Conflict(RowConflict {
+            primary_key: change.primary_key.clone(),
+            reason,
+            current_values: None,
+        }))
+    }
+
+    fn commit(mut self: Box<Self>) -> Result<(), ApiError> {
+        self.conn.execute_batch("COMMIT").map_err(|e| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!("SQLite grid tx commit failed: {e}"),
+            )
+        })?;
+        self.finished = true;
+        Ok(())
+    }
+
+    fn rollback(mut self: Box<Self>) -> Result<(), ApiError> {
+        self.conn.execute_batch("ROLLBACK").map_err(|e| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!("SQLite grid tx rollback failed: {e}"),
+            )
+        })?;
+        self.finished = true;
         Ok(())
     }
 }

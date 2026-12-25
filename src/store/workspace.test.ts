@@ -112,4 +112,80 @@ describe('WorkspaceStore & TaskRegistry (T1-04)', () => {
     });
     expect(acceptedStale).toBe(false);
   });
+
+  it('rejects and cancels late registerTask if tab closed while startQueryV1 was in flight, and replays early chunks cleanly', async () => {
+    const cancelSpy = vi.fn<CancelTaskAdapter>(async () => {});
+    const store = createWorkspaceStore(cancelSpy);
+
+    // 1. Race: start begins -> tab closes BEFORE registerTask resolves -> registerTask MUST reject & cancel
+    const raceTabId = store.getState().openTab({
+      kind: 'sql',
+      title: 'Race Tab',
+      connId: 'sqlite-default',
+      sqlText: 'SELECT 1',
+    });
+    expect(store.getState().beginTaskStart(raceTabId)).toBe(true);
+    await store.getState().closeTab(raceTabId);
+
+    const lateReg = store.getState().registerTask({
+      taskId: 'task-race-orphan',
+      connId: 'sqlite-default',
+      generation: 1,
+      ownerId: raceTabId,
+      protocol: 'query_v1',
+      status: 'Running',
+    });
+    expect(lateReg.accepted).toBe(false);
+    expect(store.getState().tasks.byId['task-race-orphan']).toBeUndefined();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(cancelSpy.mock.calls[0]?.[0]?.taskId).toBe('task-race-orphan');
+    expect(
+      store.getState().handleStreamEvent(raceTabId, {
+        event: 'chunk',
+        protocolVersion: 1,
+        taskId: 'task-race-orphan',
+        connId: 'sqlite-default',
+        connGeneration: 1,
+        seq: 0,
+        columns: ['id'],
+        rows: [[{ kind: 'int64', text: '1', signed: true }]],
+        byteSize: 64,
+      }),
+    ).toBe('dropped');
+
+    // 2. Early chunk arrives while beginTaskStart is active -> buffered and drained on registerTask!
+    const liveTabId = store.getState().openTab({
+      kind: 'sql',
+      title: 'Early Event Tab',
+      connId: 'sqlite-default',
+      sqlText: 'SELECT 1',
+    });
+    expect(store.getState().beginTaskStart(liveTabId)).toBe(true);
+    const verdict = store.getState().handleStreamEvent(liveTabId, {
+      event: 'chunk',
+      protocolVersion: 1,
+      taskId: 'task-early-1',
+      connId: 'sqlite-default',
+      connGeneration: 1,
+      seq: 0,
+      columns: ['id'],
+      rows: [[{ kind: 'int64', text: '99', signed: true }]],
+      byteSize: 64,
+    });
+    expect(verdict).toBe('buffered');
+
+    const reg = store.getState().registerTask({
+      taskId: 'task-early-1',
+      connId: 'sqlite-default',
+      generation: 1,
+      ownerId: liveTabId,
+      protocol: 'query_v1',
+      status: 'Running',
+    });
+    store.getState().endTaskStart(liveTabId);
+    expect(reg.accepted).toBe(true);
+    expect(reg.drainedEvents.length).toBe(1);
+    const updatedTab = store.getState().tabs.tabs.find((t) => t.id === liveTabId);
+    expect(updatedTab?.result.totalRows).toBe(1);
+  });
 });

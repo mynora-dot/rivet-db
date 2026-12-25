@@ -1,11 +1,13 @@
 pub mod cancel;
 pub mod error;
 pub mod lease;
+pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
 pub mod value;
 
 use crate::drivers::error::DriverError;
+use crate::drivers::mysql::MysqlDriver;
 use crate::drivers::postgres::PostgresDriver;
 use crate::drivers::sqlite::SqliteDriver;
 use serde::{Deserialize, Serialize};
@@ -122,6 +124,7 @@ pub trait RivetDriver: Send + Sync {
 /// Enum dispatch container for concrete engine drivers.
 pub enum EngineDriver {
     Sqlite(SqliteDriver),
+    Mysql(MysqlDriver),
     Postgres(PostgresDriver),
 }
 
@@ -129,6 +132,7 @@ impl EngineDriver {
     pub fn as_driver(&self) -> &dyn RivetDriver {
         match self {
             Self::Sqlite(d) => d,
+            Self::Mysql(d) => d,
             Self::Postgres(d) => d,
         }
     }
@@ -140,7 +144,7 @@ impl EngineDriver {
     ) -> Result<std::path::PathBuf, DriverError> {
         match self {
             Self::Sqlite(d) => d.resolve_db_path(lease),
-            Self::Postgres(_) => Err(DriverError::UnsupportedCapability(
+            Self::Mysql(_) | Self::Postgres(_) => Err(DriverError::UnsupportedCapability(
                 "not a SQLite engine driver".into(),
             )),
         }

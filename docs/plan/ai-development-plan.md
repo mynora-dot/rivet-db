@@ -567,7 +567,15 @@ M4 不与 v1.0 主线混做，后续应为每个模块单独创建 `T4-*` 任务
 | T2-08 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-audit-store-pg-ssh-ssl-refs-2of2` |
 | T2-09 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-pg-frontend-unlock-masking-11of11` |
 | T2-10 | M2 | DONE | Antigravity | `WORKTREE-2026-12-25-m2-gate-44rust-11vitest-clippy-vite` |
-| T3-01～T3-09 | M3 | TODO | unassigned | — |
+| T3-01 | M3 | DONE | Antigravity | `WORKTREE-2026-12-25-adr0003-mysql-driver-2of2` |
+| T3-02 | M3 | DONE | Antigravity | `WORKTREE-2026-12-25-mysql-kill-query-reset-2of2` |
+| T3-03 | M3 | DONE | Antigravity | `WORKTREE-2026-12-25-rfc4180-csv-4state-50of50` |
+| T3-04 | M3 | DONE | Antigravity | `WORKTREE-2026-12-25-atomic-export-scoped-mask-2of2` |
+| T3-05 | M3 | DONE | Antigravity | `WORKTREE-2026-12-25-ddl-planner-3engines-2of2` |
+| T3-06 | M3 | IN_PROGRESS | Antigravity | `AUDIT-2026-12-25-lib-only-pending-runtime-wiring` |
+| T3-07 | M3 | IN_PROGRESS | Antigravity | `AUDIT-2026-12-25-lib-only-pending-runtime-wiring` |
+| T3-08 | M3 | IN_PROGRESS | Antigravity | `AUDIT-2026-12-25-pending-macos-packaging-and-wiring` |
+| T3-09 | M3 | BLOCKED | Antigravity | `AUDIT-2026-12-25-NO-GO-10-P0-9-P1-remediation` |
 | T4-* | M4 | TODO | future ADR/task split | — |
 
 执行某个任务后，只修改对应行的 `Status`、`Owner/Agent`、`Verified Commit`，不得重排任务编号或删除依赖。

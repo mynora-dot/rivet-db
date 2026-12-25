@@ -31,8 +31,10 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const [subTab, setSubTab] = useState<'results' | 'history'>('results');
 
   const updateTabSql = useWorkspaceStore((s) => s.updateTabSql);
+  const beginTaskStart = useWorkspaceStore((s) => s.beginTaskStart);
+  const endTaskStart = useWorkspaceStore((s) => s.endTaskStart);
   const registerTask = useWorkspaceStore((s) => s.registerTask);
-  const receiveQueryEvent = useWorkspaceStore((s) => s.receiveQueryEvent);
+  const handleStreamEvent = useWorkspaceStore((s) => s.handleStreamEvent);
   const setTabError = useWorkspaceStore((s) => s.setTabError);
   const recordHistory = useWorkspaceStore((s) => s.recordHistory);
   const history = useWorkspaceStore((s) => s.history);
@@ -47,10 +49,37 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     if (!sql) return;
 
     const redacted = redactSqlForHistory(sql);
+    if (!beginTaskStart(tab.id)) return;
     setTabError(tab.id, null);
 
+    const finalizeEvent = (event: import('../ipc/query_v1').QueryStreamEventV1) => {
+      if (event.event === 'chunk') {
+        void ackQueryV1({
+          protocolVersion: QUERY_PROTOCOL_VERSION,
+          taskId: event.taskId,
+          connId: event.connId,
+          generation: event.connGeneration,
+          ownerId: tab.id,
+          ackSeq: event.seq,
+        }).catch(() => {});
+      } else if (event.event === 'terminal') {
+        recordHistory({
+          connId: tab.connId,
+          generation: event.connGeneration,
+          statementHash: redacted.statementHash,
+          sqlRedacted: redacted.sqlRedacted,
+          status:
+            event.status === 'Completed'
+              ? 'completed'
+              : event.status === 'Cancelled'
+                ? 'cancelled'
+                : 'failed',
+          rowsReturned: event.totalRows,
+        });
+      }
+    };
+
     try {
-      let currentTaskId = '';
       const startRes = await startQueryV1(
         {
           protocolVersion: QUERY_PROTOCOL_VERSION,
@@ -64,45 +93,26 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           maxRowsPerChunk: pageState.limit,
         },
         (event) => {
-          const accepted = receiveQueryEvent(event);
-          if (!accepted) return;
-
-          if (event.event === 'chunk') {
-            void ackQueryV1({
-              protocolVersion: QUERY_PROTOCOL_VERSION,
-              taskId: event.taskId,
-              connId: event.connId,
-              generation: event.connGeneration,
-              ownerId: tab.id,
-              ackSeq: event.seq,
-            }).catch(() => {});
-          } else if (event.event === 'terminal') {
-            recordHistory({
-              connId: tab.connId,
-              generation: event.connGeneration,
-              statementHash: redacted.statementHash,
-              sqlRedacted: redacted.sqlRedacted,
-              status:
-                event.status === 'Completed'
-                  ? 'completed'
-                  : event.status === 'Cancelled'
-                    ? 'cancelled'
-                    : 'failed',
-              rowsReturned: event.totalRows,
-            });
+          const verdict = handleStreamEvent(tab.id, event);
+          if (verdict === 'accepted') {
+            finalizeEvent(event);
           }
         },
       );
 
-      currentTaskId = startRes.taskId;
-      registerTask({
-        taskId: currentTaskId,
+      const reg = registerTask({
+        taskId: startRes.taskId,
         connId: startRes.connId,
         generation: startRes.generation,
         ownerId: tab.id,
         protocol: 'query_v1',
         status: 'Running',
       });
+      if (reg.accepted) {
+        for (const ev of reg.drainedEvents) {
+          finalizeEvent(ev);
+        }
+      }
     } catch (err) {
       const msg = typeof err === 'object' && err && 'message' in err ? String((err as { message: unknown }).message) : String(err);
       setTabError(tab.id, msg);
@@ -114,11 +124,15 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         status: 'blocked',
         rowsReturned: 0,
       });
+    } finally {
+      endTaskStart(tab.id);
     }
   }, [
+    beginTaskStart,
+    endTaskStart,
     generation,
+    handleStreamEvent,
     pageState,
-    receiveQueryEvent,
     recordHistory,
     registerTask,
     setTabError,

@@ -43,32 +43,172 @@ pub fn probe_sqlite_query_v2(
     probe_sqlite_conn_v2(&conn, sql)
 }
 
-pub fn probe_sqlite_conn_v2(
+/// Extracts table identifiers referenced after `FROM` / `JOIN` clauses in a SQL query
+/// without pulling unrelated tables from `sqlite_master`.
+fn extract_referenced_sqlite_tables(sql: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment --
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Single-quoted string literal: skip contents
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push("''".to_string());
+            continue;
+        }
+        // Quoted identifier ("...", `...`, [...])
+        if b == b'"' || b == b'`' || b == b'[' {
+            let close = if b == b'[' { b']' } else { b };
+            i += 1;
+            let start = i;
+            let mut out = String::new();
+            while i < bytes.len() {
+                if bytes[i] == close {
+                    if close != b']' && bytes.get(i + 1) == Some(&close) {
+                        out.push(close as char);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            let _ = start;
+            tokens.push(out);
+            continue;
+        }
+        // Punctuation
+        if matches!(b, b',' | b'(' | b')' | b';' | b'.') {
+            tokens.push((b as char).to_string());
+            i += 1;
+            continue;
+        }
+        // Bare identifier / keyword
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(
+                bytes[i],
+                b',' | b'(' | b')' | b';' | b'.' | b'\'' | b'"' | b'`'
+            )
+        {
+            i += 1;
+        }
+        if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+            tokens.push(s.to_string());
+        }
+    }
+
+    let mut tables = Vec::new();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let upper = tokens[idx].to_ascii_uppercase();
+        if upper == "FROM" || upper == "JOIN" {
+            let mut next = idx + 1;
+            // Handle schema.table (e.g., main.orders)
+            if next < tokens.len() && tokens[next] != "(" {
+                if next + 2 < tokens.len() && tokens[next + 1] == "." {
+                    next += 2;
+                }
+                let candidate = &tokens[next];
+                if !matches!(candidate.as_str(), "(" | ")" | "," | ";" | "''")
+                    && !tables
+                        .iter()
+                        .any(|t: &String| t.eq_ignore_ascii_case(candidate))
+                {
+                    tables.push(candidate.clone());
+                }
+            }
+        }
+        idx += 1;
+    }
+    tables
+}
+
+/// Resolves SQLite declared column types ONLY from tables actually referenced by `sql`.
+/// If multiple referenced tables declare the same column name with different types,
+/// the column is omitted so callers fall back safely to SQLite's runtime storage class
+/// rather than leaking types across unrelated tables.
+pub fn collect_sqlite_declared_types_for_sql(
     conn: &Connection,
     sql: &str,
-) -> Result<Vec<Vec<SqliteProbedCell>>, DriverError> {
-    // Collect declared column types from local table metadata (requires no extra rusqlite features)
-    let mut decl_by_col: HashMap<String, String> = HashMap::new();
-    if let Ok(mut tstmt) = conn.prepare(
-        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
-    ) {
-        if let Ok(tnames) = tstmt.query_map([], |r| r.get::<_, String>(0)) {
-            for tname in tnames.flatten() {
-                let pragma = format!("PRAGMA table_info(\"{}\")", tname.replace('"', "\"\""));
-                if let Ok(mut cstmt) = conn.prepare(&pragma) {
-                    if let Ok(crows) = cstmt.query_map([], |r| {
-                        Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-                    }) {
-                        for (cname, ctype) in crows.flatten() {
-                            if !ctype.is_empty() {
-                                decl_by_col.entry(cname).or_insert(ctype);
-                            }
-                        }
+) -> HashMap<String, String> {
+    let referenced = extract_referenced_sqlite_tables(sql);
+    if referenced.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut decl_by_col: HashMap<String, Option<String>> = HashMap::new();
+    for tname in referenced {
+        let pragma = format!("PRAGMA table_info(\"{}\")", tname.replace('"', "\"\""));
+        if let Ok(mut cstmt) = conn.prepare(&pragma) {
+            if let Ok(crows) =
+                cstmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            {
+                for (cname, ctype) in crows.flatten() {
+                    if ctype.is_empty() {
+                        continue;
                     }
+                    decl_by_col
+                        .entry(cname)
+                        .and_modify(|existing| {
+                            if existing.as_deref() != Some(ctype.as_str()) {
+                                *existing = None; // ambiguous across joined tables
+                            }
+                        })
+                        .or_insert(Some(ctype));
                 }
             }
         }
     }
+
+    decl_by_col
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|t| (k, t)))
+        .collect()
+}
+
+pub fn probe_sqlite_conn_v2(
+    conn: &Connection,
+    sql: &str,
+) -> Result<Vec<Vec<SqliteProbedCell>>, DriverError> {
+    // Collect declared column types strictly from tables referenced by `sql`
+    let decl_by_col = collect_sqlite_declared_types_for_sql(conn, sql);
 
     let mut stmt = conn
         .prepare(sql)

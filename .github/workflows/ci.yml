@@ -41,6 +41,26 @@ jobs:
         working-directory: src-tauri
         run: cargo check --locked --bins
 
+      - name: Verify Tauri CSP, capability matrix, and lockfile presence
+        shell: bash
+        run: |
+          node << 'EOF'
+          const fs = require('fs');
+          const conf = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+          const cap = JSON.parse(fs.readFileSync('src-tauri/capabilities/main.json', 'utf8'));
+          const csp = conf.app?.security?.csp || '';
+          for (const req of ["default-src 'self'", "script-src 'self'", "object-src 'none'", "frame-ancestors 'none'"]) {
+            if (!csp.includes(req)) throw new Error('Missing CSP directive: ' + req);
+          }
+          if (csp.includes('unsafe-eval') || csp.includes('*')) throw new Error('Unsafe CSP wildcard/eval detected');
+          if (JSON.stringify(cap.windows) !== JSON.stringify(['main'])) throw new Error('Capabilities must scope strictly to main window');
+          for (const perm of ['allow-task-start','allow-task-ack','allow-task-cancel','allow-query-v1-start','allow-query-v1-ack','allow-query-v1-cancel']) {
+            if (!cap.permissions.includes(perm)) throw new Error('Missing required permission: ' + perm);
+          }
+          if (!fs.existsSync('src-tauri/Cargo.lock') || !fs.existsSync('pnpm-lock.yaml')) throw new Error('Missing lockfiles');
+          console.log('CSP_AND_CAPABILITIES_SNAPSHOT_OK');
+          EOF
+
       - name: Run Rust unit & integration tests (CI-safe without live PG/MySQL)
         working-directory: src-tauri
         run: cargo test --locked -- --nocapture

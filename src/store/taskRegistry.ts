@@ -1,6 +1,7 @@
 import type { TerminalStatus } from '../ipc';
+import type { QueryStreamEventV1 } from '../ipc/query_v1';
 
-export type TaskProtocol = 'query_v1' | 'legacy_task';
+export type TaskProtocol = 'query_v1' | 'legacy_task' | 'transfer';
 
 export type TaskStatus =
   | 'Running'
@@ -8,6 +9,8 @@ export type TaskStatus =
   | 'Completed'
   | 'Cancelled'
   | 'Failed';
+
+export const MAX_EARLY_EVENTS_PER_TASK = 8;
 
 export interface TaskView {
   taskId: string;
@@ -27,6 +30,12 @@ export interface TaskRegistrySlice {
   byId: Record<string, TaskView>;
   byOwner: Record<string, string[]>;
   retiredTaskIds: Record<string, true>;
+  /** Tombstones for tabs already closed so late `registerTask` calls from in-flight starts immediately cancel & reject. */
+  closedOwners: Record<string, true>;
+  /** Count of in-flight `startQueryV1` promises per owner so early channel events are boundedly buffered rather than dropped. */
+  pendingOwners: Record<string, number>;
+  /** Bounded FIFO buffer for events that arrive before `startQueryV1` resolves. */
+  earlyEvents: Record<string, QueryStreamEventV1[]>;
 }
 
 export function createInitialTaskRegistrySlice(): TaskRegistrySlice {
@@ -34,6 +43,9 @@ export function createInitialTaskRegistrySlice(): TaskRegistrySlice {
     byId: {},
     byOwner: {},
     retiredTaskIds: {},
+    closedOwners: {},
+    pendingOwners: {},
+    earlyEvents: {},
   };
 }
 
@@ -51,6 +63,9 @@ export function shouldAcceptTaskEvent(
   }
   const task = registry.byId[taskId];
   if (!task || task.disposing) {
+    return false;
+  }
+  if (registry.closedOwners[task.ownerId]) {
     return false;
   }
   if (task.generation !== connGeneration) {

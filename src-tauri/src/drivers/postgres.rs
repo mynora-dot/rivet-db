@@ -18,9 +18,11 @@ use crate::security::sql_guard::{
 use crate::storage::meta::{ConnectionRecord, Environment, MetaStore, NewConnectionRecord};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::{PgPoolOptions, PgRow};
-use sqlx::{Column, PgPool, Row, TypeInfo, ValueRef};
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::{PgPoolOptions, PgRow, Postgres};
+use sqlx::{Column, Connection as SqlxConnection, PgPool, Row, TypeInfo, ValueRef};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -31,6 +33,111 @@ struct PgPoolPair {
     query_pool: PgPool,
     /// Dedicated control pool reserved strictly for fixed `pg_cancel_backend` verification SQL.
     control_pool: PgPool,
+}
+
+/// Dedicated physical PostgreSQL query session pinning ONE `PoolConnection<Postgres>`
+/// to its verified `pg_backend_pid()` and server fingerprint for the full lifetime of a query.
+/// This guarantees `cancel_backend` targets the exact physical connection executing `sql`,
+/// and guarantees dirty connections are detached & closed if `ROLLBACK` fails.
+pub struct PgQuerySession {
+    conn: PoolConnection<Postgres>,
+    query_lease: QueryLease,
+    cancel_target: PgBackendTarget,
+}
+
+impl PgQuerySession {
+    pub fn query_lease(&self) -> &QueryLease {
+        &self.query_lease
+    }
+
+    pub fn cancel_target(&self) -> &PgBackendTarget {
+        &self.cancel_target
+    }
+
+    /// Streams read-only rows on THIS EXACT pinned physical connection inside
+    /// `BEGIN` + `SET TRANSACTION READ ONLY`, rolling back on exit or detaching & closing
+    /// the physical connection if rollback fails (never returning a dirty session to `query_pool`).
+    pub async fn execute_readonly_stream<F>(
+        mut self,
+        sql: &str,
+        mut on_row: F,
+    ) -> Result<Vec<String>, DriverError>
+    where
+        F: FnMut(Vec<ValueEnvelopeV2>) -> Result<(), DriverError>,
+    {
+        DefaultSqlGuard
+            .analyze(SqlGuardRequest {
+                dialect: SqlDialect::Postgres,
+                sql,
+                mode: SqlExecutionMode::ReadOnly,
+                allow_multi_statement: false,
+            })
+            .map_err(|e| DriverError::InvalidRequest(e.to_string()))?;
+
+        sqlx::query("BEGIN")
+            .execute(&mut *self.conn)
+            .await
+            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+        if let Err(e) = sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *self.conn)
+            .await
+        {
+            if let Err(cleanup_err) = Self::rollback_or_close_dirty(self.conn).await {
+                return Err(DriverError::Internal(format!(
+                    "{}; cleanup: {cleanup_err}",
+                    redact_connection_error(&e.to_string())
+                )));
+            }
+            return Err(DriverError::Internal(redact_connection_error(
+                &e.to_string(),
+            )));
+        }
+
+        let mut columns: Vec<String> = Vec::new();
+        let query_res: Result<(), DriverError> = async {
+            let mut stream = sqlx::query(sql).fetch(&mut *self.conn);
+            while let Some(pg_row) = stream
+                .try_next()
+                .await
+                .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?
+            {
+                if columns.is_empty() {
+                    columns = pg_row
+                        .columns()
+                        .iter()
+                        .map(|c| c.name().to_string())
+                        .collect();
+                }
+                let mut cells = Vec::with_capacity(pg_row.len());
+                for idx in 0..pg_row.len() {
+                    cells.push(pg_row_value_to_envelope_v2(&pg_row, idx)?);
+                }
+                on_row(cells)?;
+            }
+            Ok(())
+        }
+        .await;
+
+        let cleanup_res = Self::rollback_or_close_dirty(self.conn).await;
+        query_res?;
+        cleanup_res?;
+        Ok(columns)
+    }
+
+    async fn rollback_or_close_dirty(
+        mut conn: PoolConnection<Postgres>,
+    ) -> Result<(), DriverError> {
+        if let Err(err) = sqlx::query("ROLLBACK").execute(&mut *conn).await {
+            let raw = conn.detach();
+            let _ = raw.close().await;
+            return Err(DriverError::Internal(format!(
+                "PostgreSQL session rollback failed; physical connection detached and closed: {}",
+                redact_connection_error(&err.to_string())
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// PostgreSQL driver backed privately by `sqlx::PgPool` + Tokio + `rustls`.
@@ -89,73 +196,26 @@ impl PostgresDriver {
         Ok(())
     }
 
-    /// Dual-layer read-only query execution for PostgreSQL:
-    /// 1. Enforces fail-closed `DefaultSqlGuard` (Postgres dialect, ReadOnly, single-statement).
-    /// 2. Opens an explicit server-side `SET TRANSACTION READ ONLY` transaction on `query_pool`.
-    /// 3. Decodes every column through `pg_row_value_to_envelope_v2` and rolls back on completion.
-    pub async fn execute_readonly_query(
-        &self,
-        lease: &ConnectionLease,
-        sql: &str,
-    ) -> Result<(Vec<String>, Vec<Vec<ValueEnvelopeV2>>), DriverError> {
-        DefaultSqlGuard
-            .analyze(SqlGuardRequest {
-                dialect: SqlDialect::Postgres,
-                sql,
-                mode: SqlExecutionMode::ReadOnly,
-                allow_multi_statement: false,
-            })
-            .map_err(|e| DriverError::InvalidRequest(e.to_string()))?;
-
-        let (query_pool, _) = self.resolve_pools(lease)?;
-        let mut tx = query_pool
-            .begin()
-            .await
-            .map_err(|e| DriverError::ConnectionFailed(redact_connection_error(&e.to_string())))?;
-
-        sqlx::query("SET TRANSACTION READ ONLY")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
-
-        let pg_rows = sqlx::query(sql)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
-
-        let columns: Vec<String> = pg_rows
-            .first()
-            .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-            .unwrap_or_default();
-
-        let mut rows = Vec::with_capacity(pg_rows.len());
-        for pg_row in &pg_rows {
-            let mut cells = Vec::with_capacity(pg_row.len());
-            for idx in 0..pg_row.len() {
-                cells.push(pg_row_value_to_envelope_v2(pg_row, idx)?);
-            }
-            rows.push(cells);
-        }
-
-        let _ = tx.rollback().await;
-        Ok((columns, rows))
-    }
-
-    /// Acquires a dedicated PostgreSQL session identity (`pid`, `database`, `username`, `fingerprint`)
-    /// for a leased query task so subsequent `cancel_backend` calls can verify ownership and instance identity.
-    pub async fn inspect_query_lease(
+    /// Acquires ONE pinned physical `PoolConnection<Postgres>` and captures its exact
+    /// `pg_backend_pid()`, database, user, and postmaster start timestamp on that same connection.
+    pub async fn begin_query_session(
         &self,
         lease: &ConnectionLease,
         task_id: &str,
-    ) -> Result<(QueryLease, PgBackendTarget), DriverError> {
+    ) -> Result<PgQuerySession, DriverError> {
         let (query_pool, _) = self.resolve_pools(lease)?;
+        let mut conn = query_pool
+            .acquire()
+            .await
+            .map_err(|e| DriverError::ConnectionFailed(redact_connection_error(&e.to_string())))?;
+
         let row = sqlx::query(
             "SELECT pg_backend_pid() AS pid,
                     current_database()::text AS db,
                     current_user::text AS usr,
                     pg_postmaster_start_time()::text AS start_ts",
         )
-        .fetch_one(&query_pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| DriverError::ConnectionFailed(redact_connection_error(&e.to_string())))?;
 
@@ -184,14 +244,52 @@ impl PostgresDriver {
             task_id: task_id.to_string(),
             backend: Some(backend),
         };
-        let target = PgBackendTarget {
+        let cancel_target = PgBackendTarget {
             task_id: task_id.to_string(),
             pid,
             database,
             username,
             fingerprint,
         };
-        Ok((query_lease, target))
+        Ok(PgQuerySession {
+            conn,
+            query_lease,
+            cancel_target,
+        })
+    }
+
+    /// Dual-layer read-only query execution for PostgreSQL on a single pinned physical session:
+    /// 1. Enforces fail-closed `DefaultSqlGuard` (Postgres dialect, ReadOnly, single-statement).
+    /// 2. Acquires a pinned `PgQuerySession` and opens `SET TRANSACTION READ ONLY`.
+    /// 3. Streams rows via `sqlx::query::fetch`, decodes via `pg_row_value_to_envelope_v2`,
+    ///    and rolls back or detaches/closes dirty connection on failure.
+    pub async fn execute_readonly_query(
+        &self,
+        lease: &ConnectionLease,
+        sql: &str,
+    ) -> Result<(Vec<String>, Vec<Vec<ValueEnvelopeV2>>), DriverError> {
+        let session = self
+            .begin_query_session(lease, &Uuid::new_v4().to_string())
+            .await?;
+        let mut rows = Vec::new();
+        let columns = session
+            .execute_readonly_stream(sql, |cells| {
+                rows.push(cells);
+                Ok(())
+            })
+            .await?;
+        Ok((columns, rows))
+    }
+
+    /// Acquires a dedicated PostgreSQL session identity (`pid`, `database`, `username`, `fingerprint`)
+    /// for callers that only inspect backend metadata. For cancellable execution, prefer `begin_query_session`.
+    pub async fn inspect_query_lease(
+        &self,
+        lease: &ConnectionLease,
+        task_id: &str,
+    ) -> Result<(QueryLease, PgBackendTarget), DriverError> {
+        let session = self.begin_query_session(lease, task_id).await?;
+        Ok((session.query_lease, session.cancel_target))
     }
 
     /// Issues a verified `pg_cancel_backend` exclusively via `control_pool`.
@@ -664,6 +762,8 @@ pub fn pg_row_value_to_envelope_v2(
             })
         }
         "JSON" | "JSONB" => {
+            // `serde_json` is compiled with `arbitrary_precision` so nested 38-digit decimals
+            // and 19-digit integer IDs are preserved lexically without f64 degradation.
             let v: serde_json::Value = row
                 .try_get(idx)
                 .map_err(|e| DriverError::Internal(e.to_string()))?;
@@ -693,6 +793,20 @@ pub fn pg_row_value_to_envelope_v2(
             Ok(ValueEnvelopeV2::Text { text: s })
         }
     }
+}
+
+/// Decodes a raw JSON/JSONB text payload into `ValueEnvelopeV2::Json` while preserving
+/// arbitrary-precision nested decimal and 64-bit integer literals without `f64` conversion.
+pub fn decode_pg_json_lossless(
+    raw_json: &str,
+    binary: bool,
+) -> Result<ValueEnvelopeV2, DriverError> {
+    let v: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| DriverError::InvalidRequest(format!("invalid JSON payload: {e}")))?;
+    Ok(ValueEnvelopeV2::Json {
+        text: v.to_string(),
+        binary,
+    })
 }
 
 pub fn encode_pg_float(v: f64) -> ValueEnvelopeV2 {

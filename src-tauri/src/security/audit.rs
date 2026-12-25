@@ -1,9 +1,14 @@
 use crate::api::protocol_v1::{ApiError, ErrorCode};
 use crate::security::sql_guard::QualifiedName;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
+use ring::digest::{digest, SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use thiserror::Error;
+
+pub const AUDIT_AEAD_MAGIC: &[u8; 8] = b"RVAE0002";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +19,26 @@ pub enum AuditAction {
     Export,
     Ddl,
     Unlock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditStatus {
+    Pending,
+    Committed,
+    Failed,
+    Compensated,
+}
+
+impl AuditStatus {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            AuditStatus::Pending => "pending",
+            AuditStatus::Committed => "committed",
+            AuditStatus::Failed => "failed",
+            AuditStatus::Compensated => "compensated",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +60,7 @@ pub struct AuditRecordInput {
     pub before: Option<EncryptedPayload>,
     pub after: Option<EncryptedPayload>,
     pub metadata: serde_json::Value,
+    pub status: AuditStatus,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -50,7 +76,14 @@ impl From<AuditError> for ApiError {
 }
 
 pub trait AuditSink: Send + Sync {
+    fn seal_payload(&self, plaintext: &[u8]) -> Result<EncryptedPayload, AuditError>;
     fn append(&self, record: AuditRecordInput) -> Result<(), AuditError>;
+    fn update_status(
+        &self,
+        audit_id: &str,
+        status: AuditStatus,
+        after: Option<EncryptedPayload>,
+    ) -> Result<(), AuditError>;
     fn flush(&self) -> Result<(), AuditError>;
 }
 
@@ -65,69 +98,86 @@ pub fn hash_audit_field(input: &str) -> String {
     format!("fnv1a64:{hash:016x}")
 }
 
-/// Seals a before/after audit payload using key material from Keyring so raw PII/business values
-/// never sit in plaintext inside `rivet_meta.db`.
-pub fn seal_audit_payload(
-    plaintext: &[u8],
-    key_ref: impl Into<String>,
-    key_material: &[u8],
-) -> Result<EncryptedPayload, AuditError> {
+fn derive_aead_key(key_material: &[u8]) -> Result<LessSafeKey, AuditError> {
     if key_material.is_empty() {
         return Err(AuditError::WriteFailed(
             "audit encryption key material must not be empty".into(),
         ));
     }
-    let keystream = derive_keystream(key_material, plaintext.len());
-    let mut ciphertext = Vec::with_capacity(plaintext.len() + 8);
-    // Prefix magic version tag + XOR stream
-    ciphertext.extend_from_slice(b"RVAE0001");
-    for (p, k) in plaintext.iter().zip(keystream.iter()) {
-        ciphertext.push(p ^ k);
-    }
+    let mut salted = Vec::with_capacity(24 + key_material.len());
+    salted.extend_from_slice(b"rivet-audit-aead-v2-key:");
+    salted.extend_from_slice(key_material);
+    let derived = digest(&SHA256, &salted);
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, derived.as_ref())
+        .map_err(|_| AuditError::WriteFailed("failed to construct AEAD key".into()))?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+/// Seals a before/after audit payload using authenticated ChaCha20-Poly1305 AEAD
+/// with a fresh CSPRNG 96-bit nonce per record and `key_ref` bound as AAD.
+/// Wire format: `RVAE0002` (8B) || `nonce` (12B) || `ciphertext || poly1305_tag` (N + 16B).
+pub fn seal_audit_payload(
+    plaintext: &[u8],
+    key_ref: impl Into<String>,
+    key_material: &[u8],
+) -> Result<EncryptedPayload, AuditError> {
+    let key_ref = key_ref.into();
+    let key = derive_aead_key(key_material)?;
+
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| AuditError::WriteFailed("CSPRNG nonce generation failed".into()))?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+
+    let mut in_out = plaintext.to_vec();
+    key.seal_in_place_append_tag(nonce, Aad::from(key_ref.as_bytes()), &mut in_out)
+        .map_err(|_| AuditError::WriteFailed("AEAD seal failed".into()))?;
+
+    let mut ciphertext = Vec::with_capacity(AUDIT_AEAD_MAGIC.len() + NONCE_LEN + in_out.len());
+    ciphertext.extend_from_slice(AUDIT_AEAD_MAGIC);
+    ciphertext.extend_from_slice(&nonce_bytes);
+    ciphertext.extend_from_slice(&in_out);
+
     Ok(EncryptedPayload {
-        key_ref: key_ref.into(),
+        key_ref,
         ciphertext,
     })
 }
 
+/// Verifies the AEAD authentication tag and decrypts a sealed audit payload.
+/// Fails closed on any tampered byte, wrong key, or modified `key_ref` AAD.
 pub fn open_audit_payload(
     payload: &EncryptedPayload,
     key_material: &[u8],
 ) -> Result<Vec<u8>, AuditError> {
-    if key_material.is_empty()
-        || payload.ciphertext.len() < 8
-        || &payload.ciphertext[..8] != b"RVAE0001"
-    {
+    let min_len = AUDIT_AEAD_MAGIC.len() + NONCE_LEN + CHACHA20_POLY1305.tag_len();
+    if payload.ciphertext.len() < min_len || &payload.ciphertext[..8] != AUDIT_AEAD_MAGIC {
         return Err(AuditError::WriteFailed(
-            "invalid encrypted audit payload header or key".into(),
+            "invalid or untrusted audit AEAD payload header".into(),
         ));
     }
-    let body = &payload.ciphertext[8..];
-    let keystream = derive_keystream(key_material, body.len());
-    Ok(body
-        .iter()
-        .zip(keystream.iter())
-        .map(|(c, k)| c ^ k)
-        .collect())
+    let key = derive_aead_key(key_material)?;
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    nonce_bytes.copy_from_slice(&payload.ciphertext[8..8 + NONCE_LEN]);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+
+    let mut in_out = payload.ciphertext[8 + NONCE_LEN..].to_vec();
+    let plaintext = key
+        .open_in_place(nonce, Aad::from(payload.key_ref.as_bytes()), &mut in_out)
+        .map_err(|_| {
+            AuditError::WriteFailed("audit AEAD authentication tag verification failed".into())
+        })?;
+    Ok(plaintext.to_vec())
 }
 
-fn derive_keystream(key: &[u8], len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    let mut state: u64 = 0xcbf2_9ce4_8422_2325;
-    let prime: u64 = 0x0000_0100_0000_01b3;
-    for &b in key {
-        state ^= u64::from(b);
-        state = state.wrapping_mul(prime);
-    }
-    while out.len() < len {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let block = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
-        let take = (len - out.len()).min(8);
-        out.extend_from_slice(&block[..take]);
-    }
-    out
+/// Generates a fresh 256-bit random key via OS CSPRNG for audit AEAD encryption.
+pub fn generate_audit_key() -> Result<[u8; 32], AuditError> {
+    let rng = SystemRandom::new();
+    let mut key = [0u8; 32];
+    rng.fill(&mut key)
+        .map_err(|_| AuditError::WriteFailed("CSPRNG audit key generation failed".into()))?;
+    Ok(key)
 }
 
 /// Scrubs credentials, URI passwords, API tokens, emails, and single-quoted SQL literals
@@ -186,15 +236,32 @@ pub fn redact_log_message(raw: &str) -> String {
     tokens.join(" ")
 }
 
-#[derive(Default)]
 pub struct InMemoryAuditSink {
     records: Mutex<Vec<AuditRecordInput>>,
     fail_writes: AtomicBool,
+    key_ref: String,
+    key_material: [u8; 32],
+}
+
+impl Default for InMemoryAuditSink {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InMemoryAuditSink {
     pub fn new() -> Self {
-        Self::default()
+        let key_material = generate_audit_key().unwrap_or([0xA5; 32]);
+        Self {
+            records: Mutex::new(Vec::new()),
+            fail_writes: AtomicBool::new(false),
+            key_ref: "keyring://audit/in-memory-session".into(),
+            key_material,
+        }
+    }
+
+    pub fn key_material(&self) -> &[u8] {
+        &self.key_material
     }
 
     pub fn set_fail_writes(&self, fail: bool) {
@@ -207,6 +274,10 @@ impl InMemoryAuditSink {
 }
 
 impl AuditSink for InMemoryAuditSink {
+    fn seal_payload(&self, plaintext: &[u8]) -> Result<EncryptedPayload, AuditError> {
+        seal_audit_payload(plaintext, &self.key_ref, &self.key_material)
+    }
+
     fn append(&self, record: AuditRecordInput) -> Result<(), AuditError> {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(AuditError::WriteFailed(
@@ -214,6 +285,27 @@ impl AuditSink for InMemoryAuditSink {
             ));
         }
         self.records.lock().unwrap().push(record);
+        Ok(())
+    }
+
+    fn update_status(
+        &self,
+        audit_id: &str,
+        status: AuditStatus,
+        after: Option<EncryptedPayload>,
+    ) -> Result<(), AuditError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(AuditError::WriteFailed(
+                "audit sink unavailable (fail-closed)".into(),
+            ));
+        }
+        let mut guard = self.records.lock().unwrap();
+        if let Some(rec) = guard.iter_mut().find(|r| r.audit_id == audit_id) {
+            rec.status = status;
+            if after.is_some() {
+                rec.after = after;
+            }
+        }
         Ok(())
     }
 
