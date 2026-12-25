@@ -32,6 +32,10 @@ fn main() {
         "ai_config_get",
         "ai_config_save",
         "ai_generate_sql",
+        "redis_session_list",
+        "redis_session_connect",
+        "redis_scan",
+        "redis_exec",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to run tauri-build");

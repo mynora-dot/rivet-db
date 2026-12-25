@@ -15,6 +15,7 @@ import {
   IconFilter,
   IconGitCompare,
   IconHistory,
+  IconLayers,
   IconLock,
   IconMoon,
   IconPlay,
@@ -40,6 +41,7 @@ import { toast, ToastContainer } from './components/Toast';
 import { NewConnectionModal } from './connection/NewConnectionModal';
 import { UnlockProdModal } from './connection/UnlockProdModal';
 import { ErDiagram } from './er/ErDiagram';
+import { RedisWorkbench } from './redis/RedisWorkbench';
 import { DataGrid } from './grid/DataGrid';
 import {
   advanceKeysetCursor,
@@ -1558,6 +1560,20 @@ function App() {
           </button>
           <button
             type="button"
+            className={`rv-rail-btn ${activeTab?.kind === 'redis' ? 'is-active' : ''}`}
+            onClick={() =>
+              openTab({
+                kind: 'redis',
+                title: 'Redis 工作台',
+                connId: activeConn?.id ?? 'sqlite-default',
+              })
+            }
+            title="Redis 工作台（游标 SCAN / 安全 CLI）"
+          >
+            <IconLayers size={16} />
+          </button>
+          <button
+            type="button"
             className="rv-rail-btn"
             onClick={() => openModal('ai')}
             title="AI SQL 助手（Schema-Only）"
@@ -1886,6 +1902,8 @@ function App() {
                       <IconShare2 size={12} />
                     ) : tab.kind === 'diff' ? (
                       <IconGitCompare size={12} />
+                    ) : tab.kind === 'redis' ? (
+                      <IconLayers size={12} />
                     ) : (
                       <IconActivity size={12} />
                     )}
@@ -2004,6 +2022,8 @@ function App() {
                   })
                 }
               />
+            ) : activeTab.kind === 'redis' ? (
+              <RedisWorkbench key={activeTab.id} ownerId={activeTab.id} />
             ) : (
               <Spike1CompatPanel dataset={dataset} />
             )}
@@ -2305,6 +2325,13 @@ function App() {
             })
           }
           onOpenAiAssistant={() => openModal('ai')}
+          onOpenRedisWorkbench={() =>
+            openTab({
+              kind: 'redis',
+              title: 'Redis 工作台',
+              connId: activeConn?.id ?? 'sqlite-default',
+            })
+          }
           onOpenSpikePanel={() =>
             openTab({
               kind: 'spike1',

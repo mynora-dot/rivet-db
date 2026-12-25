@@ -1,0 +1,21 @@
+"$schema" = "schemas/schema.json"
+
+[[permission]]
+identifier = "allow-redis-session-list"
+description = "Allow listing registered Redis workbench sessions"
+commands.allow = ["redis_session_list"]
+
+[[permission]]
+identifier = "allow-redis-session-connect"
+description = "Allow connecting a Redis session with OS Keyring password storage"
+commands.allow = ["redis_session_connect"]
+
+[[permission]]
+identifier = "allow-redis-scan"
+description = "Allow cursor-based Redis SCAN pagination without KEYS *"
+commands.allow = ["redis_scan"]
+
+[[permission]]
+identifier = "allow-redis-exec"
+description = "Allow executing allowlisted, capability-gated Redis commands"
+commands.allow = ["redis_exec"]

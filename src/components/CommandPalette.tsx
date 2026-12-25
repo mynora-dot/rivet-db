@@ -4,6 +4,7 @@ import {
   IconColumns,
   IconDatabase,
   IconGitCompare,
+  IconLayers,
   IconLock,
   IconMoon,
   IconPlus,
@@ -47,6 +48,7 @@ export interface CommandPaletteProps {
   onOpenErDiagram: () => void;
   onOpenSchemaDiff: () => void;
   onOpenAiAssistant: () => void;
+  onOpenRedisWorkbench: () => void;
   onOpenSpikePanel: () => void;
   onClose: () => void;
 }
@@ -70,6 +72,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenErDiagram,
   onOpenSchemaDiff,
   onOpenAiAssistant,
+  onOpenRedisWorkbench,
   onOpenSpikePanel,
   onClose,
 }) => {
@@ -129,6 +132,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <IconGitCompare size={14} />,
         keywords: 'schema diff compare migration 结构 比对 差异',
         onSelect: onOpenSchemaDiff,
+      },
+      {
+        id: 'cmd-redis',
+        group: '常用操作',
+        label: '打开 Redis 工作台（游标 SCAN + 安全 CLI）',
+        hint: 'Redis',
+        icon: <IconLayers size={14} />,
+        keywords: 'redis scan key ttl cli cache 缓存',
+        onSelect: onOpenRedisWorkbench,
       },
       {
         id: 'cmd-refresh-schema',
@@ -210,6 +222,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onNewSqlTab,
     onOpenAiAssistant,
     onOpenErDiagram,
+    onOpenRedisWorkbench,
     onOpenSchemaDiff,
     onOpenSpikePanel,
     onOpenTable,

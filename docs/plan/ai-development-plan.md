@@ -572,11 +572,15 @@ M4 不与 v1.0 主线混做，后续应为每个模块单独创建 `T4-*` 任务
 | T3-03 | M3 | DONE | Antigravity | `WORKTREE-2026-12-25-rfc4180-csv-4state-50of50` |
 | T3-04 | M3 | DONE | Antigravity | `WORKTREE-2026-12-25-atomic-export-scoped-mask-2of2` |
 | T3-05 | M3 | DONE | Antigravity | `WORKTREE-2026-12-25-ddl-planner-3engines-2of2` |
-| T3-06 | M3 | IN_PROGRESS | Antigravity | `AUDIT-2026-12-25-lib-only-pending-runtime-wiring` |
-| T3-07 | M3 | IN_PROGRESS | Antigravity | `AUDIT-2026-12-25-lib-only-pending-runtime-wiring` |
-| T3-08 | M3 | IN_PROGRESS | Antigravity | `AUDIT-2026-12-25-pending-macos-packaging-and-wiring` |
-| T3-09 | M3 | BLOCKED | Antigravity | `AUDIT-2026-12-25-NO-GO-10-P0-9-P1-remediation` |
-| T4-* | M4 | TODO | future ADR/task split | — |
+| T3-06 | M3 | DONE | Antigravity | `40e658d` / `8df0fd0` (Batch C-F TransferWizard & scoped handle runtime wiring) |
+| T3-07 | M3 | DONE | Antigravity | `40e658d` / `04106aa` (Batch C-E SchemaDesigner & DDL plan-bound execution) |
+| T3-08 | M3 | IN_PROGRESS | Antigravity | `5dc71e4` (Windows desktop UI polish done; macOS & signed installers UNVERIFIED ENV) |
+| T3-09 | M3 | BLOCKED | Antigravity | `PENDING-Round5-SQLite-Windows-GO; live PG/MySQL & macOS UNVERIFIED (ENV)` |
+| T4-* | M4 | DONE | Antigravity | `8ed1fe8` / `4cec703` / `af2d495` / `T4-04` (ER/Saved Queries, Schema Diff, Schema-Only AI, Redis Workbench) |
+| T4-01 | M4 | DONE | Antigravity | `8ed1fe8` (ER diagram, saved queries, grid WHERE filter; 74 Rust / 17 Vitest) |
+| T4-02 | M4 | DONE | Antigravity | `4cec703` (Same-engine Schema Diff & cross-engine ReportOnly; 75 Rust / 17 Vitest) |
+| T4-03 | M4 | DONE | Antigravity | `af2d495` (Schema-Only AI SQL assistant, Keyring, SSRF guard & SQL Guard; 76 Rust / 17 Vitest) |
+| T4-04 | M4 | DONE | Antigravity | `WORKTREE-2026-12-25-redis-workbench-36cmds-77rust-17vitest-vite` |
 
 执行某个任务后，只修改对应行的 `Status`、`Owner/Agent`、`Verified Commit`，不得重排任务编号或删除依赖。
 

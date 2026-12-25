@@ -179,6 +179,10 @@ describe('SchemaDesigner Execution Gate (T3-07)', () => {
       'allow-ai-config-get',
       'allow-ai-config-save',
       'allow-ai-generate-sql',
+      'allow-redis-session-list',
+      'allow-redis-session-connect',
+      'allow-redis-scan',
+      'allow-redis-exec',
     ]) {
       expect(mainCap.permissions).toContain(perm);
     }

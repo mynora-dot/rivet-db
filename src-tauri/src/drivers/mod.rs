@@ -3,6 +3,7 @@ pub mod error;
 pub mod lease;
 pub mod mysql;
 pub mod postgres;
+pub mod redis;
 pub mod sqlite;
 pub mod value;
 

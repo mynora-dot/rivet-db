@@ -594,3 +594,70 @@ export async function generateAiSql(request: {
 }): Promise<AiGenerateSqlResponseDto> {
   return invoke<AiGenerateSqlResponseDto>('ai_generate_sql', { request });
 }
+
+export interface RedisSessionSummaryDto {
+  sessionId: string;
+  name: string;
+  environment: 'DEV' | 'STAGING' | 'PROD';
+  host: string;
+  port: number;
+  db: number;
+  readOnly: boolean;
+  isSandbox: boolean;
+  generation: number;
+}
+
+export interface RedisKeySummaryDto {
+  key: string;
+  keyType: string;
+  ttlSeconds: number;
+}
+
+export interface RedisScanResponseDto {
+  cursor: string;
+  nextCursor: string;
+  items: RedisKeySummaryDto[];
+  totalMatchedInPage: number;
+}
+
+export interface RedisExecResponseDto {
+  command: string;
+  commandClass: string;
+  output: string;
+  latencyMs: number;
+}
+
+export async function listRedisSessions(): Promise<RedisSessionSummaryDto[]> {
+  return invoke<RedisSessionSummaryDto[]>('redis_session_list');
+}
+
+export async function connectRedisSession(request: {
+  name: string;
+  host: string;
+  port: number;
+  db: number;
+  environment: 'DEV' | 'STAGING' | 'PROD';
+  password?: string | null;
+  readOnly?: boolean;
+  sandbox?: boolean;
+}): Promise<RedisSessionSummaryDto> {
+  return invoke<RedisSessionSummaryDto>('redis_session_connect', { request });
+}
+
+export async function scanRedisKeys(request: {
+  sessionId: string;
+  cursor?: string;
+  pattern?: string;
+  count?: number;
+}): Promise<RedisScanResponseDto> {
+  return invoke<RedisScanResponseDto>('redis_scan', { request });
+}
+
+export async function execRedisCommand(request: {
+  sessionId: string;
+  ownerId: string;
+  commandLine: string;
+  writeCapability?: string | null;
+}): Promise<RedisExecResponseDto> {
+  return invoke<RedisExecResponseDto>('redis_exec', { request });
+}

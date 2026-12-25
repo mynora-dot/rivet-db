@@ -36,6 +36,10 @@
     "allow-er-layout-save",
     "allow-ai-config-get",
     "allow-ai-config-save",
-    "allow-ai-generate-sql"
+    "allow-ai-generate-sql",
+    "allow-redis-session-list",
+    "allow-redis-session-connect",
+    "allow-redis-scan",
+    "allow-redis-exec"
   ]
 }

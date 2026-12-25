@@ -13,6 +13,7 @@ use crate::ai::AiConfigStore;
 use crate::commands::schema::DdlPlanStore;
 use crate::commands::transfer::{RuntimeExportRoot, TransferTaskRegistry};
 use crate::drivers::lease::ConnectionRegistry;
+use crate::drivers::redis::RedisWorkbenchRegistry;
 use crate::drivers::sqlite::SqliteDriver;
 use crate::drivers::{DriverConnectionConfig, EngineDriver, EngineKind};
 use crate::protocol::SPIKE_DATASET_ROWS;
@@ -68,6 +69,7 @@ pub fn run() {
             let ddl_plans = Arc::new(DdlPlanStore::new());
             let transfers = Arc::new(TransferTaskRegistry::new());
             let ai_store = Arc::new(AiConfigStore::new());
+            let redis_registry = Arc::new(RedisWorkbenchRegistry::new());
 
             // R2-17: Idempotently persist built-in `sqlite-default` in `rivet_meta.db::connections`
             // so `audit_records.connection_id` FK constraints never fail on the default database.
@@ -170,6 +172,7 @@ pub fn run() {
             app.manage(ddl_plans);
             app.manage(transfers);
             app.manage(ai_store);
+            app.manage(redis_registry);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -229,6 +232,11 @@ pub fn run() {
             commands::ai::ai_config_get,
             commands::ai::ai_config_save,
             commands::ai::ai_generate_sql,
+            // Redis Workbench (T4-04: cursor SCAN + command allowlist + WriteCapability)
+            commands::redis::redis_session_list,
+            commands::redis::redis_session_connect,
+            commands::redis::redis_scan,
+            commands::redis::redis_exec,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rivet Tauri application");

@@ -1859,6 +1859,49 @@ input[type='checkbox']:disabled {
   flex-shrink: 0;
 }
 
+/* ================= Redis Workbench (T4-04) ================= */
+.rv-redis-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.rv-redis-keys-pane {
+  width: 280px;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.rv-redis-detail-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.rv-redis-inspector {
+  flex: 1;
+  min-height: 160px;
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.rv-redis-cli {
+  height: 240px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 /* ================= Narrow Desktop Adaptation (1160px / 900px zero overflow) ================= */
 @media (max-width: 1160px) {
   .rv-sidebar { width: 186px; }
