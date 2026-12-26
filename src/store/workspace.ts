@@ -3,7 +3,7 @@ import {
   createInitialKeysetState,
   type KeysetPageState,
 } from '../grid/keyset';
-import type { StagedRowSnapshot } from '../grid/staging';
+import type { StagedInsertRow, StagedRowSnapshot } from '../grid/staging';
 import {
   cancelQueryV1,
   type QueryStreamEventV1,
@@ -52,6 +52,7 @@ export interface GridTabState {
   filterVal: string;
   hasInitialized: boolean;
   stagedRows: Record<string, StagedRowSnapshot>;
+  insertedRows: StagedInsertRow[];
 }
 
 export function createInitialGridTabState(): GridTabState {
@@ -64,6 +65,7 @@ export function createInitialGridTabState(): GridTabState {
     filterVal: '',
     hasInitialized: false,
     stagedRows: {},
+    insertedRows: [],
   };
 }
 
@@ -73,6 +75,7 @@ export interface TabView {
   title: string;
   connId: string;
   tableName?: string;
+  schemaMode?: 'create' | 'alter';
   sqlText: string;
   savedQueryId?: string;
   gridState?: GridTabState;
@@ -119,6 +122,7 @@ export interface WorkspaceStore {
   history: RedactedHistoryEntry[];
 
   registerConnection(conn: ConnectionView, generation?: number): void;
+  removeConnection(connId: string): void;
   bumpConnectionGeneration(connId: string, reason?: string): Promise<number>;
 
   openTab(input: {
@@ -127,6 +131,7 @@ export interface WorkspaceStore {
     title: string;
     connId: string;
     tableName?: string;
+    schemaMode?: 'create' | 'alter';
     sqlText?: string;
     savedQueryId?: string;
   }): string;
@@ -220,10 +225,33 @@ export function createWorkspaceStore(
           byId: { ...state.connections.byId, [conn.id]: conn },
           generationById: {
             ...state.connections.generationById,
-            [conn.id]: state.connections.generationById[conn.id] ?? generation,
+            [conn.id]: Math.max(state.connections.generationById[conn.id] ?? 0, generation),
           },
         },
       }));
+    },
+
+    removeConnection(connId) {
+      set((state) => {
+        const nextById = { ...state.connections.byId };
+        const nextGenById = { ...state.connections.generationById };
+        delete nextById[connId];
+        delete nextGenById[connId];
+        const remainingTabs = state.tabs.tabs.filter((t) => t.connId !== connId);
+        const activeStillExists = remainingTabs.some((t) => t.id === state.tabs.activeTabId);
+        return {
+          connections: {
+            byId: nextById,
+            generationById: nextGenById,
+          },
+          tabs: {
+            tabs: remainingTabs,
+            activeTabId: activeStillExists
+              ? state.tabs.activeTabId
+              : remainingTabs[0]?.id ?? null,
+          },
+        };
+      });
     },
 
     async bumpConnectionGeneration(connId, reason = 'connection generation bumped') {
@@ -300,6 +328,7 @@ export function createWorkspaceStore(
         title: input.title,
         connId: input.connId,
         tableName: input.tableName,
+        schemaMode: input.schemaMode,
         sqlText: input.sqlText ?? 'SELECT 1;',
         savedQueryId: input.savedQueryId,
         gridState: input.kind === 'grid' ? createInitialGridTabState() : undefined,

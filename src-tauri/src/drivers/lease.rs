@@ -39,6 +39,8 @@ pub enum ConnectionState {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionSummary {
     pub conn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub engine: crate::drivers::EngineKind,
     pub environment: Environment,
     pub host: Option<String>,
@@ -51,6 +53,7 @@ pub struct ConnectionSummary {
 }
 
 pub struct ConnectionEntry {
+    pub name: Option<String>,
     pub config: DriverConnectionConfig,
     pub environment: Environment,
     pub generation: AtomicU64,
@@ -106,6 +109,7 @@ impl ConnectionRegistry {
         }
         let conn_id = config.conn_id.clone();
         let entry = ConnectionEntry {
+            name: None,
             config,
             environment,
             generation: AtomicU64::new(1),
@@ -119,12 +123,19 @@ impl ConnectionRegistry {
         })
     }
 
+    pub fn set_display_name(&self, conn_id: &str, name: String) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(conn_id) {
+            entry.name = Some(name);
+        }
+    }
+
     pub fn list_connections(&self) -> Vec<ConnectionSummary> {
         let map = self.entries.lock().unwrap();
         let mut out: Vec<ConnectionSummary> = map
             .values()
             .map(|e| ConnectionSummary {
                 conn_id: e.config.conn_id.clone(),
+                name: e.name.clone(),
                 engine: e.config.engine,
                 environment: e.environment,
                 host: e.config.host.clone(),
@@ -296,6 +307,86 @@ impl ConnectionRegistry {
 
         self.notify_revoke(conn_id, old_gen, RevokeReason::ConnectionClosed);
         Ok(old_gen)
+    }
+
+    /// Replaces a registered connection's configuration, environment, display name, and live driver,
+    /// atomically bumping `conn_generation` and revoking all tasks/capabilities bound to the old generation.
+    pub fn replace_connection(
+        &self,
+        conn_id: &str,
+        expected_generation: u64,
+        name: Option<String>,
+        config: DriverConnectionConfig,
+        environment: Environment,
+        new_driver: Arc<EngineDriver>,
+    ) -> Result<(Arc<EngineDriver>, ConnectionLease, ConnectionLease), ApiError> {
+        let (old_driver, old_gen, new_gen) = {
+            let mut map = self.entries.lock().unwrap();
+            let entry = map.get_mut(conn_id).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ConnectionClosed,
+                    format!("connection '{conn_id}' is not registered"),
+                )
+            })?;
+            let cur = entry.generation.load(Ordering::SeqCst);
+            if cur != expected_generation {
+                return Err(ApiError::new(
+                    ErrorCode::StaleGeneration,
+                    format!(
+                        "stale connection generation {expected_generation} (current {cur}) for '{conn_id}'"
+                    ),
+                ));
+            }
+            let next_gen = cur + 1;
+            entry.generation.store(next_gen, Ordering::SeqCst);
+            let prev_driver = std::mem::replace(&mut entry.driver, Arc::clone(&new_driver));
+            entry.name = name;
+            entry.config = config;
+            entry.environment = environment;
+            entry.state = ConnectionState::Ready;
+            (
+                prev_driver,
+                ConnectionGeneration(cur),
+                ConnectionGeneration(next_gen),
+            )
+        };
+
+        new_driver.sync_generation(conn_id, new_gen.0);
+        self.notify_revoke(conn_id, old_gen, RevokeReason::StaleGeneration);
+        Ok((
+            old_driver,
+            ConnectionLease {
+                conn_id: conn_id.to_string(),
+                generation: old_gen,
+            },
+            ConnectionLease {
+                conn_id: conn_id.to_string(),
+                generation: new_gen,
+            },
+        ))
+    }
+
+    /// Removes a connection entry completely and fires revocation hooks.
+    pub fn remove(&self, conn_id: &str) -> Result<(Arc<EngineDriver>, ConnectionLease), ApiError> {
+        let removed = {
+            let mut map = self.entries.lock().unwrap();
+            map.remove(conn_id)
+        };
+        let Some(entry) = removed else {
+            return Err(ApiError::new(
+                ErrorCode::ConnectionClosed,
+                format!("connection '{conn_id}' is not registered"),
+            ));
+        };
+        let old_gen = ConnectionGeneration(entry.generation.load(Ordering::SeqCst));
+        self.notify_revoke(conn_id, old_gen, RevokeReason::ConnectionClosed);
+        Ok((
+            entry.driver,
+            ConnectionLease {
+                conn_id: conn_id.to_string(),
+                generation: old_gen,
+            },
+        ))
     }
 
     pub fn revoke_all(&self, conn_id: &str, reason: RevokeReason) {

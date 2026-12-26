@@ -6,6 +6,14 @@ import type { RowChangeDto, ValueEnvelopeV2 } from '../ipc/query_v1';
  * Guarantees that external inserts/deletes/sorts/refreshes can never shift a staged edit onto
  * a different primary key or silently adopt a newer server version.
  */
+export interface StagedInsertRow {
+  tempId: string;
+  connId: string;
+  generation: number;
+  tableName: string;
+  cells: Record<string, ValueEnvelopeV2>;
+}
+
 export interface StagedRowSnapshot {
   rowKey: string;
   connId: string;
@@ -213,7 +221,11 @@ export function toggleStageDeleteOnSnapshots(
   return { next };
 }
 
-export function countStagedChanges(stagedRows: Record<string, StagedRowSnapshot>): {
+export function countStagedChanges(
+  stagedRows: Record<string, StagedRowSnapshot>,
+  insertedRows: StagedInsertRow[] = [],
+): {
+  insertedRows: number;
   editedCells: number;
   deletedRows: number;
   total: number;
@@ -227,7 +239,60 @@ export function countStagedChanges(stagedRows: Record<string, StagedRowSnapshot>
       editedCells += Object.keys(snap.edits).length;
     }
   }
-  return { editedCells, deletedRows, total: editedCells + deletedRows };
+  const insertedCount = insertedRows.length;
+  return {
+    insertedRows: insertedCount,
+    editedCells,
+    deletedRows,
+    total: insertedCount + editedCells + deletedRows,
+  };
+}
+
+/**
+ * Builds parameterized INSERT `RowChangeDto[]` from staged insert draft rows.
+ */
+export function buildInsertChangesFromDrafts(
+  insertedRows: StagedInsertRow[],
+  currentConnId: string,
+  currentGeneration: number,
+  currentTableName: string,
+  pkCols: string[],
+): { changes: RowChangeDto[]; error?: string } {
+  const changes: RowChangeDto[] = [];
+  for (const draft of insertedRows) {
+    if (draft.connId !== currentConnId || draft.generation !== currentGeneration) {
+      return {
+        changes: [],
+        error: `新增行绑定的连接代次 (#${draft.generation}) 与当前连接代次 (#${currentGeneration}) 不一致，已阻止提交`,
+      };
+    }
+    if (draft.tableName !== currentTableName) {
+      return {
+        changes: [],
+        error: `新增行绑定的表 (${draft.tableName}) 与当前表 (${currentTableName}) 不一致，已阻止提交`,
+      };
+    }
+    const edits = Object.entries(draft.cells).map(([column, value]) => ({ column, value }));
+    if (edits.length === 0) {
+      return {
+        changes: [],
+        error: '存在空的新增行，请至少填写一个字段值或删除该新增行',
+      };
+    }
+    const primaryKey = pkCols
+      .filter((c) => draft.cells[c] && draft.cells[c]!.kind !== 'null')
+      .map((c) => ({ column: c, value: draft.cells[c]! }));
+    changes.push({
+      primaryKey,
+      versionColumn: null,
+      expectedVersion: null,
+      expectedValues: [],
+      edits,
+      delete: false,
+      insert: true,
+    });
+  }
+  return { changes };
 }
 
 /**

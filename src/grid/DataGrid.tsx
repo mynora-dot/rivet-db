@@ -1,18 +1,22 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { useTable } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
+import { ContextMenu, type ContextMenuState } from '../components/ContextMenu';
 import {
   IconArrowDown,
   IconArrowUp,
   IconChevronLeft,
   IconChevronRight,
   IconCopy,
+  IconFilter,
   IconKey,
   IconLink,
   IconPanelRight,
+  IconPlus,
   IconRefresh,
   IconSearch,
   IconTrash,
+  IconX,
 } from '../components/Icons';
 import { CustomSelect } from '../components/Select';
 import { toast } from '../components/Toast';
@@ -25,9 +29,11 @@ import {
   type SortDirection,
 } from './keyset';
 import { formatEnvelopeForGrid } from './masking';
-import { buildRowPkIdentity, type StagedRowSnapshot } from './staging';
+import { buildRowPkIdentity, type StagedInsertRow, type StagedRowSnapshot } from './staging';
 
 export interface DataGridProps {
+  tableName?: string;
+  engine?: 'sqlite' | 'mysql' | 'postgres';
   columns: string[];
   columnMeta?: SchemaColumnDto[];
   foreignKeys?: ForeignKeyMetaDto[];
@@ -38,12 +44,18 @@ export interface DataGridProps {
   isLoading: boolean;
   editable?: boolean;
   stagedRowsByKey?: Record<string, StagedRowSnapshot>;
+  insertedRows?: StagedInsertRow[];
   selectedRowIndex?: number | null;
   inspectorOpen?: boolean;
   onToggleInspector?: () => void;
   onSelectRow?: (rowIndex: number) => void;
   onStageCellEdit?: (rowIndex: number, colIndex: number, nextRaw: string, isNull: boolean) => void;
   onToggleStageDelete?: (rowIndex: number) => void;
+  onAddInsertRow?: () => void;
+  onUpdateInsertCell?: (tempId: string, colName: string, nextRaw: string, isNull: boolean) => void;
+  onRemoveInsertRow?: (tempId: string) => void;
+  onCloneRow?: (rowIndex: number) => void;
+  onQuickFilterByValue?: (colName: string, value: ValueEnvelopeV2) => void;
   onChangePageSize: (size: PageSize) => void;
   onSortChange?: (column: string, direction: SortDirection) => void;
   onPrevPage?: () => void;
@@ -75,6 +87,8 @@ function columnMinWidth(colName: string): number {
 }
 
 export const DataGrid: React.FC<DataGridProps> = ({
+  tableName,
+  engine = 'sqlite',
   columns,
   columnMeta,
   foreignKeys,
@@ -85,12 +99,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
   isLoading,
   editable = false,
   stagedRowsByKey,
+  insertedRows = [],
   selectedRowIndex = null,
   inspectorOpen = false,
   onToggleInspector,
   onSelectRow,
   onStageCellEdit,
   onToggleStageDelete,
+  onAddInsertRow,
+  onUpdateInsertCell,
+  onRemoveInsertRow,
+  onCloneRow,
+  onQuickFilterByValue,
   onChangePageSize,
   onSortChange,
   onPrevPage,
@@ -104,6 +124,12 @@ export const DataGrid: React.FC<DataGridProps> = ({
     colIndex: number;
     draft: string;
   } | null>(null);
+  const [editingInsertCell, setEditingInsertCell] = useState<{
+    tempId: string;
+    colName: string;
+    draft: string;
+  } | null>(null);
+  const [cellMenu, setCellMenu] = useState<ContextMenuState | null>(null);
 
   const metaByName = useMemo(() => {
     const map = new Map<string, SchemaColumnDto>();
@@ -189,6 +215,30 @@ export const DataGrid: React.FC<DataGridProps> = ({
     setEditingCell(null);
   };
 
+  const commitInsertEdit = (asNull = false) => {
+    if (!editingInsertCell || !onUpdateInsertCell) return;
+    onUpdateInsertCell(editingInsertCell.tempId, editingInsertCell.colName, editingInsertCell.draft, asNull);
+    setEditingInsertCell(null);
+  };
+
+  const formatInsertSqlForRow = (rowCells: ValueEnvelopeV2[]) => {
+    const qIdent = (name: string) =>
+      engine === 'mysql' ? `\`${name.replace(/`/g, '``')}\`` : `"${name.replace(/"/g, '""')}"`;
+    const tbl = qIdent(tableName || 'table_name');
+    const colsSql = columns.map(qIdent).join(', ');
+    const valsSql = columns
+      .map((_, i) => {
+        const cell = rowCells[i];
+        if (!cell) return 'NULL';
+        const fmt = formatEnvelopeForGrid(cell);
+        if (fmt.isNull) return 'NULL';
+        if (fmt.isNumeric && !fmt.precisionUnknown) return fmt.text;
+        return `'${(fmt.isEmptyString ? '' : fmt.text).replace(/'/g, "''")}'`;
+      })
+      .join(', ');
+    return `INSERT INTO ${tbl} (${colsSql}) VALUES (${valsSql});`;
+  };
+
   return (
     <div className="rv-grid-shell">
       <div className="rv-grid-toolbar">
@@ -224,6 +274,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
         </div>
 
         <div className="rv-grid-toolbar-group">
+          {editable && onAddInsertRow && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={isLoading || columns.length === 0}
+              onClick={onAddInsertRow}
+              title="新增一行数据（暂存后按 Ctrl+S 原子提交）"
+            >
+              <IconPlus size={12} />
+              <span>新增行</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn"
@@ -310,7 +372,102 @@ export const DataGrid: React.FC<DataGridProps> = ({
             })}
           </div>
 
-          {tableRows.length === 0 ? (
+          {insertedRows.map((draftRow, dIdx) => (
+            <div
+              key={draftRow.tempId}
+              className="rv-grid-row rv-grid-row-inserted"
+              role="row"
+              style={{
+                position: 'relative',
+                gridTemplateColumns,
+                height: `${ROW_HEIGHT}px`,
+              }}
+            >
+              <div className="rv-grid-td rv-grid-rownum mono" role="gridcell">
+                <span className="ok">+{dIdx + 1}</span>
+                {onRemoveInsertRow && (
+                  <button
+                    type="button"
+                    className="rv-icon-btn-xs"
+                    title="移除该新增行"
+                    onClick={() => onRemoveInsertRow(draftRow.tempId)}
+                  >
+                    <IconX size={11} />
+                  </button>
+                )}
+              </div>
+              {columns.map((colName) => {
+                const cellVal = draftRow.cells[colName];
+                const isEditing =
+                  editingInsertCell?.tempId === draftRow.tempId &&
+                  editingInsertCell?.colName === colName;
+                const formatted = cellVal ? formatEnvelopeForGrid(cellVal) : null;
+                return (
+                  <div
+                    key={colName}
+                    className="rv-grid-td mono is-editable is-dirty-insert"
+                    role="gridcell"
+                    title="单击或双击填写新增行字段值"
+                    onClick={() => {
+                      if (!onUpdateInsertCell || isEditing) return;
+                      const init =
+                        !formatted || formatted.isNull || formatted.isEmptyString
+                          ? ''
+                          : formatted.text;
+                      setEditingInsertCell({ tempId: draftRow.tempId, colName, draft: init });
+                    }}
+                  >
+                    {isEditing ? (
+                      <div
+                        className="rv-inline-cell-editor"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          autoFocus
+                          className="rv-inline-cell-input mono"
+                          value={editingInsertCell.draft}
+                          onChange={(e) =>
+                            setEditingInsertCell({ ...editingInsertCell, draft: e.target.value })
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitInsertEdit(false);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setEditingInsertCell(null);
+                            }
+                          }}
+                          onBlur={() => commitInsertEdit(false)}
+                        />
+                        <button
+                          type="button"
+                          className="rv-cell-badge"
+                          title="设为 SQL NULL"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            commitInsertEdit(true);
+                          }}
+                        >
+                          NULL
+                        </button>
+                      </div>
+                    ) : !formatted ? (
+                      <span className="rv-val-null" style={{ opacity: 0.65 }}>DEFAULT</span>
+                    ) : formatted.isNull ? (
+                      <span className="rv-val-null">NULL</span>
+                    ) : formatted.isEmptyString ? (
+                      <span className="rv-val-empty">""</span>
+                    ) : (
+                      <span className="rv-truncate">{formatted.text}</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+
+          {tableRows.length === 0 && insertedRows.length === 0 ? (
             <div className="rv-grid-empty">
               <span>
                 {isLoading
@@ -400,15 +557,91 @@ export const DataGrid: React.FC<DataGridProps> = ({
                           }}
                           onContextMenu={(e) => {
                             e.preventDefault();
+                            e.stopPropagation();
+                            onSelectRow?.(origRowIdx);
                             const textToCopy = formatted.isNull
                               ? 'NULL'
                               : formatted.isEmptyString
                                 ? ''
                                 : formatted.text;
-                            void navigator.clipboard
-                              ?.writeText(textToCopy)
-                              .then(() => toast.success(`已复制 ${colName || '单元格'}`))
-                              .catch(() => toast.warn('无法访问系统剪贴板'));
+                            const effectiveRow = row.original.cells.map(
+                              (c, ci) => stagedSnap?.edits[columns[ci] ?? ''] ?? c,
+                            );
+                            setCellMenu({
+                              x: e.clientX,
+                              y: e.clientY,
+                              title: `${colName || '单元格'} · 行 #${origRowIdx + 1}`,
+                              items: [
+                                {
+                                  id: 'copy-val',
+                                  label: '复制单元格值',
+                                  icon: <IconCopy size={13} />,
+                                  onSelect: () => {
+                                    void navigator.clipboard
+                                      ?.writeText(textToCopy)
+                                      .then(() => toast.success(`已复制 ${colName || '单元格'}`))
+                                      .catch(() => toast.warn('无法访问系统剪贴板'));
+                                  },
+                                },
+                                {
+                                  id: 'copy-insert',
+                                  label: '复制整行为 INSERT SQL',
+                                  icon: <IconCopy size={13} />,
+                                  onSelect: () => {
+                                    void navigator.clipboard
+                                      ?.writeText(formatInsertSqlForRow(effectiveRow))
+                                      .then(() => toast.success('已复制 INSERT 语句'))
+                                      .catch(() => toast.warn('无法访问系统剪贴板'));
+                                  },
+                                },
+                                ...(onQuickFilterByValue && colName
+                                  ? [
+                                      {
+                                        id: 'filter-val',
+                                        label: `按此值筛选 (${colName})`,
+                                        icon: <IconFilter size={13} />,
+                                        onSelect: () => onQuickFilterByValue(colName, effectiveVal),
+                                      },
+                                    ]
+                                  : []),
+                                ...(editable
+                                  ? [
+                                      { id: 'sep-edit', label: '', separator: true },
+                                      ...(cellEditable && onStageCellEdit
+                                        ? [
+                                            {
+                                              id: 'set-null',
+                                              label: '设为 SQL NULL',
+                                              icon: <IconX size={13} />,
+                                              onSelect: () => onStageCellEdit(origRowIdx, colIdx, '', true),
+                                            },
+                                          ]
+                                        : []),
+                                      ...(onCloneRow
+                                        ? [
+                                            {
+                                              id: 'clone-row',
+                                              label: '克隆此行（新增草稿）',
+                                              icon: <IconPlus size={13} />,
+                                              onSelect: () => onCloneRow(origRowIdx),
+                                            },
+                                          ]
+                                        : []),
+                                      ...(onToggleStageDelete
+                                        ? [
+                                            {
+                                              id: 'del-row',
+                                              label: isDeleted ? '撤销删除标记' : '标记删除此行',
+                                              icon: <IconTrash size={13} />,
+                                              danger: !isDeleted,
+                                              onSelect: () => onToggleStageDelete(origRowIdx),
+                                            },
+                                          ]
+                                        : []),
+                                    ]
+                                  : []),
+                              ],
+                            });
                           }}
                         >
                           {isEditing ? (
@@ -518,6 +751,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           )}
         </div>
       </div>
+      <ContextMenu menu={cellMenu} onClose={() => setCellMenu(null)} />
     </div>
   );
 };

@@ -406,8 +406,219 @@ pub fn execute_ddl_with_stores(
     })
 }
 
+/// Async multi-engine DDL execution supporting SQLite, PostgreSQL, and MySQL:
+/// - SQLite delegates directly to `execute_ddl_with_stores` (preserving BEGIN IMMEDIATE + TOCTOU re-check).
+/// - PostgreSQL & MySQL execute the exact `plan_id` from `DdlPlanStore` on the active connection's
+///   live `query_pool`, enforcing destructive table-name confirmation, PROD `ddl` `WriteCapability`,
+///   and AEAD `AuditAction::Ddl` (`pending -> committed | failed`).
+pub async fn execute_ddl_async(
+    window_label: &str,
+    registry: &ConnectionRegistry,
+    plans: &DdlPlanStore,
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    request: DdlExecuteRequest,
+) -> Result<DdlExecuteResponse, ApiError> {
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    let driver = registry.driver_for_lease(&lease)?;
+    if matches!(driver.as_ref(), EngineDriver::Sqlite(_)) {
+        return execute_ddl_with_stores(
+            window_label,
+            registry,
+            plans,
+            capabilities,
+            audit_sink,
+            request,
+        );
+    }
+
+    if request.dry_run {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "ddl_execute rejects dry_run=true; call ddl_plan for previews",
+        ));
+    }
+
+    let cfg = registry.get_config(&lease.conn_id)?;
+    let stored = plans.take_verified(&request.plan_id, &request.conn_id, request.generation)?;
+    let plan = stored.plan;
+
+    if !plan.executable {
+        return Err(ApiError::new(
+            ErrorCode::MigrationInvalid,
+            "migration plan is non-executable (report-only or requires manual table rebuild)",
+        ));
+    }
+
+    let has_destructive = plan.statements.iter().any(|s| s.destructive);
+    if has_destructive {
+        let confirmed = request
+            .confirmed_table_name
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if confirmed != stored.table.name {
+            return Err(ApiError::new(
+                ErrorCode::DangerousSqlConfirmationRequired,
+                format!(
+                    "destructive DDL requires exact table name confirmation '{}'",
+                    stored.table.name
+                ),
+            ));
+        }
+    }
+
+    if cfg.read_only {
+        let token = request.write_capability.as_deref().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::Forbidden,
+                "DDL execution on read-only/PROD connection requires explicit ddl WriteCapability",
+            )
+        })?;
+        capabilities
+            .verify_token(
+                token,
+                &lease,
+                &request.owner_id,
+                window_label,
+                CapabilityScope {
+                    ddl: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(ApiError::from)?;
+    }
+
+    let runnable: Vec<String> = plan
+        .statements
+        .iter()
+        .filter(|s| !s.commented_out)
+        .map(|s| s.sql.clone())
+        .collect();
+    if runnable.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::MigrationInvalid,
+            "migration plan contains zero runnable statements",
+        ));
+    }
+
+    let audit_id = Uuid::new_v4().to_string();
+    let payload_bytes = serde_json::to_vec(&runnable)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let sealed_before = audit_sink
+        .seal_payload(&payload_bytes)
+        .map_err(ApiError::from)?;
+    audit_sink
+        .append(AuditRecordInput {
+            audit_id: audit_id.clone(),
+            conn_id: lease.conn_id.clone(),
+            generation: lease.generation.0,
+            owner_id_hash: hash_audit_field(&request.owner_id),
+            action: AuditAction::Ddl,
+            request_hash: hash_audit_field(&runnable.join("\n")),
+            target: Some(stored.table.clone()),
+            before: Some(sealed_before),
+            after: None,
+            metadata: serde_json::json!({
+                "planId": plan.plan_id,
+                "statementCount": runnable.len(),
+                "engine": format!("{:?}", cfg.engine),
+            }),
+            status: AuditStatus::Pending,
+        })
+        .map_err(ApiError::from)?;
+    audit_sink.flush().map_err(ApiError::from)?;
+
+    let exec_result: Result<(), ApiError> = match driver.as_ref() {
+        EngineDriver::Postgres(pg) => {
+            let pool = pg.query_pool(&lease.conn_id).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ConnectionClosed,
+                    format!("PostgreSQL pool closed for '{}'", lease.conn_id),
+                )
+            })?;
+            let mut conn = pool
+                .acquire()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+            sqlx::Executor::execute(&mut *conn, "BEGIN")
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            let mut res = Ok(());
+            for sql in &runnable {
+                if let Err(e) = sqlx::Executor::execute(&mut *conn, sql.as_str()).await {
+                    let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
+                    res = Err(ApiError::new(
+                        ErrorCode::MigrationInvalid,
+                        format!("PostgreSQL DDL failed and rolled back: {e}"),
+                    ));
+                    break;
+                }
+            }
+            if res.is_ok() {
+                if let Err(e) = sqlx::Executor::execute(&mut *conn, "COMMIT").await {
+                    res = Err(ApiError::new(ErrorCode::Internal, e.to_string()));
+                }
+            }
+            res
+        }
+        EngineDriver::Mysql(my) => {
+            let pool = my.query_pool(&lease.conn_id).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ConnectionClosed,
+                    format!("MySQL pool closed for '{}'", lease.conn_id),
+                )
+            })?;
+            let mut conn = pool
+                .acquire()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+            let mut res = Ok(());
+            for sql in &runnable {
+                if let Err(e) = sqlx::Executor::execute(&mut *conn, sql.as_str()).await {
+                    res = Err(ApiError::new(
+                        ErrorCode::MigrationInvalid,
+                        format!("MySQL DDL failed: {e}"),
+                    ));
+                    break;
+                }
+            }
+            res
+        }
+        EngineDriver::Sqlite(_) => unreachable!(),
+    };
+
+    if let Err(err) = exec_result {
+        let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
+        let _ = audit_sink.flush();
+        return Err(err);
+    }
+
+    let after_bytes = serde_json::to_vec(&serde_json::json!({
+        "executedStatements": runnable.len(),
+        "planId": plan.plan_id,
+    }))
+    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let sealed_after = audit_sink
+        .seal_payload(&after_bytes)
+        .map_err(ApiError::from)?;
+    audit_sink
+        .update_status(&audit_id, AuditStatus::Committed, Some(sealed_after))
+        .map_err(ApiError::from)?;
+    audit_sink.flush().map_err(ApiError::from)?;
+
+    Ok(DdlExecuteResponse {
+        audit_id,
+        plan_id: plan.plan_id,
+        executed_statements: runnable.len(),
+    })
+}
+
 #[tauri::command]
-pub fn ddl_execute(
+pub async fn ddl_execute(
     window: WebviewWindow,
     registry: State<'_, Arc<ConnectionRegistry>>,
     plans: State<'_, Arc<DdlPlanStore>>,
@@ -415,7 +626,7 @@ pub fn ddl_execute(
     audit_store: State<'_, Arc<SqliteAuditStore>>,
     request: DdlExecuteRequest,
 ) -> Result<DdlExecuteResponse, ApiError> {
-    execute_ddl_with_stores(
+    execute_ddl_async(
         window.label(),
         registry.as_ref(),
         plans.as_ref(),
@@ -423,6 +634,7 @@ pub fn ddl_execute(
         audit_store.as_ref(),
         request,
     )
+    .await
 }
 
 #[derive(Debug, Clone, Deserialize)]

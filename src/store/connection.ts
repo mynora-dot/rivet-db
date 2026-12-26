@@ -6,8 +6,12 @@ export interface ConnectionView {
   name: string;
   engine: EngineKind;
   environment: Environment;
+  host?: string | null;
+  port?: number | null;
   database: string;
+  username?: string | null;
   readOnly: boolean;
+  useTls?: boolean;
   serverVersion?: string;
 }
 

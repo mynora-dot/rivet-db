@@ -26,6 +26,12 @@ impl CredentialRef {
         Ok(Self(format!("keyring://{}/{trimmed}", kind.namespace())))
     }
 
+    pub fn parse(raw: impl Into<String>) -> Result<Self, CredentialError> {
+        let candidate = Self(raw.into());
+        candidate.validate()?;
+        Ok(candidate)
+    }
+
     pub fn validate(&self) -> Result<(), CredentialError> {
         if !self.0.starts_with("keyring://") || self.0.len() <= "keyring://".len() {
             return Err(CredentialError::InvalidRef(

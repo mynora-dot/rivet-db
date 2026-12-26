@@ -16,6 +16,21 @@ description = "Allow creating and connecting a database connection using OS Keyr
 commands.allow = ["connection_create"]
 
 [[permission]]
+identifier = "allow-connection-update"
+description = "Allow editing an existing database connection configuration and Keyring credentials"
+commands.allow = ["connection_update"]
+
+[[permission]]
+identifier = "allow-connection-delete"
+description = "Allow permanently deleting a user-created database connection and its Keyring credential"
+commands.allow = ["connection_delete"]
+
+[[permission]]
+identifier = "allow-sql-execute-write"
+description = "Allow executing a single SqlGuard-checked write or DDL statement with PROD capability and AEAD audit"
+commands.allow = ["sql_execute_write"]
+
+[[permission]]
 identifier = "allow-connection-ping"
 description = "Allow pinging a registered database connection lease"
 commands.allow = ["connection_ping"]

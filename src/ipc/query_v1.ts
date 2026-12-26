@@ -290,6 +290,7 @@ export interface MigrationPlanDto {
 
 export interface ConnectionSummaryDto {
   connId: string;
+  name?: string | null;
   engine: 'sqlite' | 'mysql' | 'postgres';
   environment: 'DEV' | 'STAGING' | 'PROD';
   host?: string | null;
@@ -312,6 +313,43 @@ export interface CreateConnectionRequest {
   password?: string | null;
   readOnly?: boolean;
   useTls?: boolean;
+}
+
+export interface UpdateConnectionRequest {
+  connId: string;
+  generation: number;
+  name: string;
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  environment: 'DEV' | 'STAGING' | 'PROD';
+  host?: string | null;
+  port?: number | null;
+  database: string;
+  username?: string | null;
+  password?: string | null;
+  readOnly?: boolean;
+  useTls?: boolean;
+}
+
+export interface DeleteConnectionRequest {
+  connId: string;
+}
+
+export interface SqlExecuteWriteRequest {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  sql: string;
+  writeCapability?: string | null;
+  confirmedTargetName?: string | null;
+}
+
+export interface SqlExecuteWriteResponse {
+  auditId: string;
+  rowsAffected: number;
+  elapsedMs: number;
+  statementKind: string;
+  isDdl: boolean;
+  message: string;
 }
 
 export interface ConnectionLeaseRequest {
@@ -389,6 +427,22 @@ export async function createConnection(
   return invoke<ConnectionSummaryDto>('connection_create', { request });
 }
 
+export async function updateConnection(
+  request: UpdateConnectionRequest,
+): Promise<ConnectionSummaryDto> {
+  return invoke<ConnectionSummaryDto>('connection_update', { request });
+}
+
+export async function deleteConnection(request: DeleteConnectionRequest): Promise<void> {
+  return invoke<void>('connection_delete', { request });
+}
+
+export async function executeSqlWrite(
+  request: SqlExecuteWriteRequest,
+): Promise<SqlExecuteWriteResponse> {
+  return invoke<SqlExecuteWriteResponse>('sql_execute_write', { request });
+}
+
 export async function pingConnection(request: ConnectionLeaseRequest): Promise<PingInfoDto> {
   return invoke<PingInfoDto>('connection_ping', { request });
 }
@@ -410,6 +464,7 @@ export interface RowChangeDto {
   expectedValues: Array<{ column: string; value: ValueEnvelopeV2 }>;
   edits: Array<{ column: string; value: ValueEnvelopeV2 }>;
   delete: boolean;
+  insert?: boolean;
 }
 
 export async function commitGridTx(request: Record<string, unknown>): Promise<Record<string, unknown>> {

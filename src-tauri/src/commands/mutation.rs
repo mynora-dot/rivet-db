@@ -38,6 +38,7 @@ pub struct ColumnEdit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RowChange {
+    #[serde(default)]
     pub primary_key: Vec<KeyValue>,
     #[serde(default)]
     pub version_column: Option<String>,
@@ -49,6 +50,8 @@ pub struct RowChange {
     pub edits: Vec<ColumnEdit>,
     #[serde(default)]
     pub delete: bool,
+    #[serde(default)]
+    pub insert: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +186,45 @@ pub fn build_optimistic_row_sql_for_engine(
             EngineKind::Mysql | EngineKind::Sqlite => "?".to_string(),
         }
     };
+
+    if change.insert {
+        if change.delete {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "row change cannot be both insert and delete",
+            ));
+        }
+        if change.edits.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "row insert requires at least one column value",
+            ));
+        }
+        let mut seen_cols: HashSet<String> = HashSet::with_capacity(change.edits.len());
+        let mut cols = Vec::with_capacity(change.edits.len());
+        let mut placeholders = Vec::with_capacity(change.edits.len());
+        for edit in &change.edits {
+            let norm = edit.column.to_ascii_lowercase();
+            if !seen_cols.insert(norm) {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "duplicate insert column '{}' (case-insensitive) is forbidden",
+                        edit.column
+                    ),
+                ));
+            }
+            ensure_writable_envelope_v2(&edit.value).map_err(ApiError::from)?;
+            cols.push(quote_ident_for_engine(engine, &edit.column)?);
+            placeholders.push(next_placeholder(edit.value.clone()));
+        }
+        let sql = format!(
+            "INSERT INTO {table_ref} ({}) VALUES ({})",
+            cols.join(", "),
+            placeholders.join(", ")
+        );
+        return Ok((sql, params));
+    }
 
     let mut sql = if change.delete {
         format!("DELETE FROM {table_ref} WHERE ")
@@ -410,16 +452,17 @@ pub fn execute_grid_commit_with_policy(
     backend: &dyn GridTxBackend,
     request: GridCommitRequest,
 ) -> Result<CommitResult, ApiError> {
-    if request.primary_key_columns.is_empty() {
-        return Err(ApiError::new(
-            ErrorCode::InvalidRequest,
-            "grid commit requires explicit primary_key_columns (edits disabled without primary key)",
-        ));
-    }
     if request.changes.is_empty() {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
             "grid commit requires at least one row change",
+        ));
+    }
+    let has_non_insert = request.changes.iter().any(|c| !c.insert);
+    if has_non_insert && request.primary_key_columns.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "grid commit requires explicit primary_key_columns (edits/deletes disabled without primary key)",
         ));
     }
 
@@ -451,16 +494,18 @@ pub fn execute_grid_commit_with_policy(
         .map(String::as_str)
         .collect();
     for (idx, change) in request.changes.iter().enumerate() {
-        let provided_pks: HashSet<&str> = change
-            .primary_key
-            .iter()
-            .map(|kv| kv.column.as_str())
-            .collect();
-        if provided_pks != required_pks {
-            return Err(ApiError::new(
-                ErrorCode::InvalidRequest,
-                format!("row change #{idx} has incomplete or mismatched composite primary key"),
-            ));
+        if !change.insert {
+            let provided_pks: HashSet<&str> = change
+                .primary_key
+                .iter()
+                .map(|kv| kv.column.as_str())
+                .collect();
+            if provided_pks != required_pks {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("row change #{idx} has incomplete or mismatched composite primary key"),
+                ));
+            }
         }
         // Validate optimistic SQL generation & precision_unknown bounds up-front
         let _ = build_optimistic_row_sql(&request.table, change)?;
@@ -502,10 +547,12 @@ pub fn execute_grid_commit_with_policy(
             return Err(err);
         }
     };
-    if let Err(err) = tx.verify_primary_key(&request.table, &request.primary_key_columns) {
-        let _ = tx.rollback();
-        let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
-        return Err(err);
+    if has_non_insert {
+        if let Err(err) = tx.verify_primary_key(&request.table, &request.primary_key_columns) {
+            let _ = tx.rollback();
+            let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
+            return Err(err);
+        }
     }
     let mut committed = 0usize;
     let mut conflicts = Vec::new();
@@ -658,6 +705,27 @@ fn apply_change_to_tables(
     let pk_key = canonical_pk_key(&change.primary_key);
 
     let tbl = tables.entry(tbl_key).or_default();
+
+    if change.insert {
+        let mut row = RowMap::new();
+        for edit in &change.edits {
+            row.insert(edit.column.clone(), edit.value.clone());
+        }
+        let key = if change.primary_key.is_empty() {
+            format!("__insert_{}", tbl.len() + 1)
+        } else {
+            pk_key
+        };
+        if tbl.contains_key(&key) {
+            return RowApplyOutcome::Conflict(RowConflict {
+                primary_key: change.primary_key.clone(),
+                reason: ConflictReason::DuplicateKey,
+                current_values: None,
+            });
+        }
+        tbl.insert(key, row);
+        return RowApplyOutcome::Applied;
+    }
     let Some(existing) = tbl.get(&pk_key).cloned() else {
         return RowApplyOutcome::Conflict(RowConflict {
             primary_key: change.primary_key.clone(),
@@ -971,7 +1039,7 @@ impl GridTxSession for SqliteGridTxSession {
         // R4-01: Inspect live SQLite column type & stored value BEFORE building/executing UPDATE
         // so client-supplied Text("1") / Text("01") can NEVER bypass integer affinity rules!
         let mut pre_version_value: Option<SqliteValue> = None;
-        if !change.delete {
+        if !change.delete && !change.insert {
             if let (Some(vcol), Some(expected_ver)) =
                 (&change.version_column, &change.expected_version)
             {
@@ -1069,9 +1137,24 @@ impl GridTxSession for SqliteGridTxSession {
                 let _ = self.conn.execute_batch(
                     "ROLLBACK TO SAVEPOINT rivet_grid_row; RELEASE SAVEPOINT rivet_grid_row",
                 );
+                let msg = e.to_string();
+                if change.insert && (msg.contains("UNIQUE") || msg.contains("PRIMARY KEY")) {
+                    return Ok(RowApplyOutcome::Conflict(RowConflict {
+                        primary_key: change.primary_key.clone(),
+                        reason: ConflictReason::DuplicateKey,
+                        current_values: None,
+                    }));
+                }
+                if change.insert && msg.contains("constraint") {
+                    return Ok(RowApplyOutcome::Conflict(RowConflict {
+                        primary_key: change.primary_key.clone(),
+                        reason: ConflictReason::ConstraintViolation,
+                        current_values: None,
+                    }));
+                }
                 return Err(ApiError::new(
                     ErrorCode::Internal,
-                    format!("SQLite grid mutation failed: {e}"),
+                    format!("SQLite grid mutation failed: {msg}"),
                 ));
             }
         };
@@ -1079,7 +1162,7 @@ impl GridTxSession for SqliteGridTxSession {
         if affected == 1 {
             // R4-01 post-UPDATE storage proof BEFORE releasing SAVEPOINT:
             // Confirm SQLite's actual stored version value genuinely advanced!
-            if !change.delete {
+            if !change.delete && !change.insert {
                 if let (Some(vcol), Some(before_val)) = (&change.version_column, &pre_version_value)
                 {
                     let mut post_pk_preds = Vec::with_capacity(change.primary_key.len());
@@ -1230,10 +1313,433 @@ impl GridTxSession for SqliteGridTxSession {
     }
 }
 
+fn bind_pg_param<'q>(
+    query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    val: &'q ValueEnvelopeV2,
+) -> Result<sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>, ApiError> {
+    match val {
+        ValueEnvelopeV2::Null { .. } => Ok(query.bind(Option::<String>::None)),
+        ValueEnvelopeV2::Int64 { text, .. } => {
+            let n = text.parse::<i64>().map_err(|_| {
+                ApiError::new(ErrorCode::TypeRange, format!("invalid int64 '{text}'"))
+            })?;
+            Ok(query.bind(n))
+        }
+        ValueEnvelopeV2::UInt64 { text } => {
+            if let Ok(n) = text.parse::<i64>() {
+                Ok(query.bind(n))
+            } else {
+                let dec: bigdecimal::BigDecimal = text.parse().map_err(|_| {
+                    ApiError::new(ErrorCode::TypeRange, format!("invalid uint64 '{text}'"))
+                })?;
+                Ok(query.bind(dec))
+            }
+        }
+        ValueEnvelopeV2::Decimal { text, .. } => {
+            let dec: bigdecimal::BigDecimal = text.parse().map_err(|_| {
+                ApiError::new(ErrorCode::TypeRange, format!("invalid decimal '{text}'"))
+            })?;
+            Ok(query.bind(dec))
+        }
+        ValueEnvelopeV2::Float64 {
+            text,
+            precision_unknown,
+            ..
+        } => {
+            if *precision_unknown {
+                return Err(ApiError::new(
+                    ErrorCode::PrecisionLoss,
+                    "refusing to bind precision_unknown float64",
+                ));
+            }
+            let f = text.parse::<f64>().map_err(|_| {
+                ApiError::new(ErrorCode::TypeRange, format!("invalid float64 '{text}'"))
+            })?;
+            Ok(query.bind(f))
+        }
+        ValueEnvelopeV2::Text { text }
+        | ValueEnvelopeV2::Uuid { text }
+        | ValueEnvelopeV2::Timestamp { text, .. }
+        | ValueEnvelopeV2::Json { text, .. } => Ok(query.bind(text.as_str())),
+        ValueEnvelopeV2::Blob { .. } => Err(ApiError::new(
+            ErrorCode::UnsupportedValue,
+            "inline BLOB mutation is not supported in grid commit",
+        )),
+    }
+}
+
+fn bind_mysql_param<'q>(
+    query: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
+    val: &'q ValueEnvelopeV2,
+) -> Result<sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>, ApiError> {
+    match val {
+        ValueEnvelopeV2::Null { .. } => Ok(query.bind(Option::<String>::None)),
+        ValueEnvelopeV2::Int64 { text, .. } => {
+            let n = text.parse::<i64>().map_err(|_| {
+                ApiError::new(ErrorCode::TypeRange, format!("invalid int64 '{text}'"))
+            })?;
+            Ok(query.bind(n))
+        }
+        ValueEnvelopeV2::UInt64 { text } => {
+            let n = text.parse::<u64>().map_err(|_| {
+                ApiError::new(ErrorCode::TypeRange, format!("invalid uint64 '{text}'"))
+            })?;
+            Ok(query.bind(n))
+        }
+        ValueEnvelopeV2::Decimal { text, .. }
+        | ValueEnvelopeV2::Text { text }
+        | ValueEnvelopeV2::Uuid { text }
+        | ValueEnvelopeV2::Timestamp { text, .. }
+        | ValueEnvelopeV2::Json { text, .. } => Ok(query.bind(text.as_str())),
+        ValueEnvelopeV2::Float64 {
+            text,
+            precision_unknown,
+            ..
+        } => {
+            if *precision_unknown {
+                return Err(ApiError::new(
+                    ErrorCode::PrecisionLoss,
+                    "refusing to bind precision_unknown float64",
+                ));
+            }
+            let f = text.parse::<f64>().map_err(|_| {
+                ApiError::new(ErrorCode::TypeRange, format!("invalid float64 '{text}'"))
+            })?;
+            Ok(query.bind(f))
+        }
+        ValueEnvelopeV2::Blob { .. } => Err(ApiError::new(
+            ErrorCode::UnsupportedValue,
+            "inline BLOB mutation is not supported in grid commit",
+        )),
+    }
+}
+
+/// Async remote grid commit executor for PostgreSQL and MySQL with transactional `SAVEPOINT`
+/// isolation, `WriteCapability` enforcement, and AEAD `SqliteAuditStore` logging.
+pub async fn execute_remote_grid_commit(
+    window_label: &str,
+    engine: EngineKind,
+    require_capability: bool,
+    driver: &crate::drivers::EngineDriver,
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    request: GridCommitRequest,
+) -> Result<CommitResult, ApiError> {
+    if request.changes.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "grid commit requires at least one row change",
+        ));
+    }
+    let has_non_insert = request.changes.iter().any(|c| !c.insert);
+    if has_non_insert && request.primary_key_columns.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "grid commit requires explicit primary_key_columns for updates/deletes",
+        ));
+    }
+
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    if require_capability {
+        capabilities
+            .verify_token(
+                &request.write_capability,
+                &lease,
+                &request.owner_id,
+                window_label,
+                CapabilityScope {
+                    grid_write: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(ApiError::from)?;
+    }
+
+    let required_pks: HashSet<&str> = request
+        .primary_key_columns
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut compiled: Vec<(String, Vec<ValueEnvelopeV2>)> =
+        Vec::with_capacity(request.changes.len());
+    for (idx, change) in request.changes.iter().enumerate() {
+        if !change.insert {
+            let provided_pks: HashSet<&str> = change
+                .primary_key
+                .iter()
+                .map(|kv| kv.column.as_str())
+                .collect();
+            if provided_pks != required_pks {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("row change #{idx} has incomplete or mismatched composite primary key"),
+                ));
+            }
+        }
+        compiled.push(build_optimistic_row_sql_for_engine(
+            engine,
+            &request.table,
+            change,
+        )?);
+    }
+
+    let audit_id = Uuid::new_v4().to_string();
+    let intent_bytes = serde_json::to_vec(&request.changes)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let request_hash = hash_audit_field(&String::from_utf8_lossy(&intent_bytes));
+    let before_sealed = audit_sink
+        .seal_payload(&intent_bytes)
+        .map_err(ApiError::from)?;
+    audit_sink
+        .append(AuditRecordInput {
+            audit_id: audit_id.clone(),
+            conn_id: request.conn_id.clone(),
+            generation: request.generation,
+            owner_id_hash: hash_audit_field(&request.owner_id),
+            action: AuditAction::GridCommit,
+            request_hash,
+            target: Some(request.table.clone()),
+            before: Some(before_sealed),
+            after: None,
+            metadata: serde_json::json!({
+                "rowCount": request.changes.len(),
+                "atomic": request.atomic,
+                "engine": format!("{engine:?}"),
+            }),
+            status: AuditStatus::Pending,
+        })
+        .map_err(ApiError::from)?;
+    audit_sink.flush().map_err(ApiError::from)?;
+
+    let mut committed = 0usize;
+    let mut conflicts: Vec<RowConflict> = Vec::new();
+
+    let run_res: Result<(), ApiError> = match driver {
+        crate::drivers::EngineDriver::Postgres(pg) => {
+            let pool = pg.query_pool(&lease.conn_id).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ConnectionClosed,
+                    format!("PostgreSQL pool closed for '{}'", lease.conn_id),
+                )
+            })?;
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+            for (change, (sql, params)) in request.changes.iter().zip(compiled.iter()) {
+                sqlx::Executor::execute(&mut *tx, "SAVEPOINT rivet_grid_row")
+                    .await
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                let mut q = sqlx::query::<sqlx::Postgres>(sql);
+                for p in params {
+                    q = bind_pg_param(q, p)?;
+                }
+                match q.execute(&mut *tx).await {
+                    Ok(done) if done.rows_affected() == 1 => {
+                        sqlx::Executor::execute(&mut *tx, "RELEASE SAVEPOINT rivet_grid_row")
+                            .await
+                            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                        committed += 1;
+                    }
+                    Ok(done) if done.rows_affected() > 1 => {
+                        let _ = sqlx::Executor::execute(
+                            &mut *tx,
+                            "ROLLBACK TO SAVEPOINT rivet_grid_row",
+                        )
+                        .await;
+                        let _ = tx.rollback().await;
+                        return Err(ApiError::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "optimistic grid mutation matched {} rows (expected 1); rolled back",
+                                done.rows_affected()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {
+                        let _ =
+                            sqlx::Executor::execute(&mut *tx, "RELEASE SAVEPOINT rivet_grid_row")
+                                .await;
+                        conflicts.push(RowConflict {
+                            primary_key: change.primary_key.clone(),
+                            reason: if change.version_column.is_some() {
+                                ConflictReason::VersionMismatch
+                            } else {
+                                ConflictReason::ValueChanged
+                            },
+                            current_values: None,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = sqlx::Executor::execute(
+                            &mut *tx,
+                            "ROLLBACK TO SAVEPOINT rivet_grid_row",
+                        )
+                        .await;
+                        let msg = e.to_string();
+                        if change.insert && msg.to_ascii_lowercase().contains("duplicate") {
+                            conflicts.push(RowConflict {
+                                primary_key: change.primary_key.clone(),
+                                reason: ConflictReason::DuplicateKey,
+                                current_values: None,
+                            });
+                        } else {
+                            let _ = tx.rollback().await;
+                            return Err(ApiError::new(
+                                ErrorCode::Internal,
+                                format!("PostgreSQL grid mutation failed: {msg}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            if !conflicts.is_empty() && request.atomic {
+                let _ = tx.rollback().await;
+                committed = 0;
+            } else {
+                tx.commit()
+                    .await
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            }
+            Ok(())
+        }
+        crate::drivers::EngineDriver::Mysql(my) => {
+            let pool = my.query_pool(&lease.conn_id).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ConnectionClosed,
+                    format!("MySQL pool closed for '{}'", lease.conn_id),
+                )
+            })?;
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+            for (change, (sql, params)) in request.changes.iter().zip(compiled.iter()) {
+                sqlx::Executor::execute(&mut *tx, "SAVEPOINT rivet_grid_row")
+                    .await
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                let mut q = sqlx::query::<sqlx::MySql>(sql);
+                for p in params {
+                    q = bind_mysql_param(q, p)?;
+                }
+                match q.execute(&mut *tx).await {
+                    Ok(done) if done.rows_affected() == 1 => {
+                        sqlx::Executor::execute(&mut *tx, "RELEASE SAVEPOINT rivet_grid_row")
+                            .await
+                            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                        committed += 1;
+                    }
+                    Ok(done) if done.rows_affected() > 1 => {
+                        let _ = sqlx::Executor::execute(
+                            &mut *tx,
+                            "ROLLBACK TO SAVEPOINT rivet_grid_row",
+                        )
+                        .await;
+                        let _ = tx.rollback().await;
+                        return Err(ApiError::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "optimistic grid mutation matched {} rows (expected 1); rolled back",
+                                done.rows_affected()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {
+                        let _ =
+                            sqlx::Executor::execute(&mut *tx, "RELEASE SAVEPOINT rivet_grid_row")
+                                .await;
+                        conflicts.push(RowConflict {
+                            primary_key: change.primary_key.clone(),
+                            reason: if change.version_column.is_some() {
+                                ConflictReason::VersionMismatch
+                            } else {
+                                ConflictReason::ValueChanged
+                            },
+                            current_values: None,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = sqlx::Executor::execute(
+                            &mut *tx,
+                            "ROLLBACK TO SAVEPOINT rivet_grid_row",
+                        )
+                        .await;
+                        let msg = e.to_string();
+                        if change.insert && msg.to_ascii_lowercase().contains("duplicate") {
+                            conflicts.push(RowConflict {
+                                primary_key: change.primary_key.clone(),
+                                reason: ConflictReason::DuplicateKey,
+                                current_values: None,
+                            });
+                        } else {
+                            let _ = tx.rollback().await;
+                            return Err(ApiError::new(
+                                ErrorCode::Internal,
+                                format!("MySQL grid mutation failed: {msg}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            if !conflicts.is_empty() && request.atomic {
+                let _ = tx.rollback().await;
+                committed = 0;
+            } else {
+                tx.commit()
+                    .await
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            }
+            Ok(())
+        }
+        crate::drivers::EngineDriver::Sqlite(_) => unreachable!(),
+    };
+
+    if let Err(err) = run_res {
+        let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
+        let _ = audit_sink.flush();
+        return Err(err);
+    }
+
+    if !conflicts.is_empty() && request.atomic {
+        audit_sink
+            .update_status(&audit_id, AuditStatus::Failed, None)
+            .map_err(ApiError::from)?;
+        audit_sink.flush().map_err(ApiError::from)?;
+        return Ok(CommitResult {
+            audit_id,
+            committed: 0,
+            conflicts,
+        });
+    }
+
+    let after_bytes = serde_json::to_vec(&serde_json::json!({
+        "committed": committed,
+        "conflictCount": conflicts.len(),
+    }))
+    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let after_sealed = audit_sink
+        .seal_payload(&after_bytes)
+        .map_err(ApiError::from)?;
+    audit_sink
+        .update_status(&audit_id, AuditStatus::Committed, Some(after_sealed))
+        .map_err(ApiError::from)?;
+    audit_sink.flush().map_err(ApiError::from)?;
+
+    Ok(CommitResult {
+        audit_id,
+        committed,
+        conflicts,
+    })
+}
+
 /// Tauri command wiring staged grid optimistic commits into real database transactions,
-/// `CapabilityStore` verification, and ChaCha20-Poly1305 AEAD `SqliteAuditStore`.
+/// `CapabilityStore` verification, and ChaCha20-Poly1305 AEAD `SqliteAuditStore`
+/// across SQLite, PostgreSQL, and MySQL.
 #[tauri::command]
-pub fn grid_commit_tx(
+pub async fn grid_commit_tx(
     window: tauri::WebviewWindow,
     registry: tauri::State<'_, std::sync::Arc<crate::drivers::lease::ConnectionRegistry>>,
     capabilities: tauri::State<'_, std::sync::Arc<dyn CapabilityStore>>,
@@ -1260,10 +1766,16 @@ pub fn grid_commit_tx(
             )
         }
         crate::drivers::EngineDriver::Postgres(_) | crate::drivers::EngineDriver::Mysql(_) => {
-            Err(ApiError::new(
-                ErrorCode::UnsupportedCapability,
-                "remote PostgreSQL/MySQL grid_commit_tx requires an active live SQL transaction backend",
-            ))
+            execute_remote_grid_commit(
+                window.label(),
+                cfg.engine,
+                cfg.read_only,
+                driver.as_ref(),
+                capabilities.as_ref(),
+                audit_store.as_ref(),
+                request,
+            )
+            .await
         }
     }
 }

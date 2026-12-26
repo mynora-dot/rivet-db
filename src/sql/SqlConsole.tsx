@@ -1,5 +1,7 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
+  IconAlertTriangle,
+  IconCheck,
   IconCpu,
   IconFileCode,
   IconHistory,
@@ -10,6 +12,7 @@ import {
   IconSquare,
   IconTable,
   IconUnlock,
+  IconX,
   IconZap,
 } from '../components/Icons';
 import { CustomSelect } from '../components/Select';
@@ -17,9 +20,12 @@ import { toast } from '../components/Toast';
 import {
   ackQueryV1,
   cancelQueryV1,
+  executeSqlWrite,
   formatIpcError,
   QUERY_PROTOCOL_VERSION,
   startQueryV1,
+  type ApiErrorShape,
+  type SqlExecuteWriteResponse,
 } from '../ipc/query_v1';
 import { DataGrid } from '../grid/DataGrid';
 import {
@@ -32,11 +38,47 @@ import { redactSqlForHistory } from './editor';
 
 export interface SqlConsoleProps {
   tab: TabView;
+  engine?: 'sqlite' | 'mysql' | 'postgres';
   generation: number;
   readOnly: boolean;
+  capabilityToken?: string | null;
   executeSignal?: number;
   onSaveQuery?: (title: string, sqlText: string, saveAsNew?: boolean) => Promise<void>;
   onOpenAiAssistant?: () => void;
+  onSchemaChanged?: () => void;
+  onRequestUnlockProd?: () => void;
+}
+
+function stripLeadingSqlComments(raw: string): string {
+  let s = raw.trim();
+  while (s.length > 0) {
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n');
+      s = nl >= 0 ? s.slice(nl + 1).trimStart() : '';
+    } else if (s.startsWith('#')) {
+      const nl = s.indexOf('\n');
+      s = nl >= 0 ? s.slice(nl + 1).trimStart() : '';
+    } else if (s.startsWith('/*')) {
+      const end = s.indexOf('*/');
+      if (end < 0) break;
+      s = s.slice(end + 2).trimStart();
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+function isLikelyWriteOrDdlSql(sql: string): boolean {
+  const cleaned = stripLeadingSqlComments(sql);
+  const firstWord = cleaned.match(/^([A-Za-z_]+)/)?.[1]?.toUpperCase() ?? '';
+  if (['INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'REPLACE', 'MERGE'].includes(firstWord)) {
+    return true;
+  }
+  if (firstWord === 'WITH' && /\b(INSERT|UPDATE|DELETE)\b/i.test(cleaned)) {
+    return true;
+  }
+  return false;
 }
 
 const SQL_KEYWORDS = new Set([
@@ -109,11 +151,15 @@ function formatBasicSql(raw: string): string {
 
 export const SqlConsole: React.FC<SqlConsoleProps> = ({
   tab,
+  engine = 'sqlite',
   generation,
   readOnly,
+  capabilityToken = null,
   executeSignal = 0,
   onSaveQuery,
   onOpenAiAssistant,
+  onSchemaChanged,
+  onRequestUnlockProd,
 }) => {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
   const [subTab, setSubTab] = useState<'results' | 'explain' | 'history'>('results');
@@ -122,6 +168,17 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const [showSaveBar, setShowSaveBar] = useState(false);
   const [saveTitle, setSaveTitle] = useState('');
   const [savingQuery, setSavingQuery] = useState(false);
+  const [selectedSql, setSelectedSql] = useState('');
+  const [writingExec, setWritingExec] = useState(false);
+  const [lastWriteResult, setLastWriteResult] = useState<SqlExecuteWriteResponse | null>(null);
+  const [dangerousConfirm, setDangerousConfirm] = useState<{
+    sql: string;
+    targetName: string;
+    statementKind: string;
+    message: string;
+  } | null>(null);
+  const [confirmInput, setConfirmInput] = useState('');
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const highlightRef = useRef<HTMLPreElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
 
@@ -137,7 +194,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     tab.activeTaskId ? s.tasks.byId[tab.activeTaskId] ?? null : null,
   );
 
-  const isRunning = activeTask?.status === 'Running' || activeTask?.status === 'Cancelling';
+  const isRunning =
+    writingExec || activeTask?.status === 'Running' || activeTask?.status === 'Cancelling';
 
   const lineNumbers = useMemo(() => {
     const count = Math.max(1, tab.sqlText.split('\n').length);
@@ -146,15 +204,105 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
   const highlightedNodes = useMemo(() => renderHighlightedSql(tab.sqlText), [tab.sqlText]);
 
+  const syncSelection = () => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const raw = el.value.slice(el.selectionStart, el.selectionEnd).trim();
+    setSelectedSql(raw);
+  };
+
+  const runWriteSql = useCallback(
+    async (sql: string, confirmedTargetName?: string) => {
+      const redacted = redactSqlForHistory(sql);
+      setWritingExec(true);
+      setTabError(tab.id, null);
+      setLastWriteResult(null);
+      const t0 = performance.now();
+      try {
+        const res = await executeSqlWrite({
+          connId: tab.connId,
+          generation,
+          ownerId: tab.id,
+          sql,
+          writeCapability: capabilityToken ?? null,
+          confirmedTargetName: confirmedTargetName ?? null,
+        });
+        setElapsedMs(res.elapsedMs || Math.max(1, Math.round(performance.now() - t0)));
+        setLastWriteResult(res);
+        setDangerousConfirm(null);
+        setConfirmInput('');
+        toast.success(res.message);
+        recordHistory({
+          connId: tab.connId,
+          generation,
+          statementHash: redacted.statementHash,
+          sqlRedacted: redacted.sqlRedacted,
+          status: 'completed',
+          rowsReturned: res.rowsAffected,
+        });
+        if (res.isDdl) {
+          onSchemaChanged?.();
+        }
+      } catch (err) {
+        const apiErr = err as Partial<ApiErrorShape> | null;
+        if (apiErr && apiErr.code === 'DANGEROUS_SQL_CONFIRMATION_REQUIRED') {
+          const targetName =
+            typeof apiErr.details?.targetName === 'string' ? apiErr.details.targetName : '';
+          const statementKind =
+            typeof apiErr.details?.statementKind === 'string'
+              ? apiErr.details.statementKind
+              : 'DANGEROUS';
+          if (targetName) {
+            setDangerousConfirm({
+              sql,
+              targetName,
+              statementKind,
+              message: apiErr.message ?? '高危 SQL 需要输入目标表名二次确认',
+            });
+            setConfirmInput('');
+            return;
+          }
+        }
+        const msg = formatIpcError(err);
+        setElapsedMs(Math.max(1, Math.round(performance.now() - t0)));
+        setTabError(tab.id, msg);
+        toast.error(msg);
+        recordHistory({
+          connId: tab.connId,
+          generation,
+          statementHash: redacted.statementHash,
+          sqlRedacted: redacted.sqlRedacted,
+          status: 'blocked',
+          rowsReturned: 0,
+        });
+      } finally {
+        setWritingExec(false);
+      }
+    },
+    [capabilityToken, generation, onSchemaChanged, recordHistory, setTabError, tab.connId, tab.id],
+  );
+
   const executeQuery = useCallback(
     async (sqlOverride?: string, targetSubTab: 'results' | 'explain' = 'results') => {
-      const sql = (sqlOverride ?? tab.sqlText).trim();
+      const effectiveSelection =
+        sqlOverride === undefined && textareaRef.current
+          ? textareaRef.current.value
+              .slice(textareaRef.current.selectionStart, textareaRef.current.selectionEnd)
+              .trim()
+          : '';
+      const sql = (sqlOverride ?? (effectiveSelection || tab.sqlText)).trim();
       if (!sql) return;
+
+      if (targetSubTab !== 'explain' && isLikelyWriteOrDdlSql(sql)) {
+        await runWriteSql(sql);
+        return;
+      }
 
       const redacted = redactSqlForHistory(sql);
       if (!beginTaskStart(tab.id)) return;
       setTabError(tab.id, null);
-      const isExplainSql = /^EXPLAIN\b/i.test(sql);
+      setLastWriteResult(null);
+      const isExplainSql = /^EXPLAIN\b/i.test(stripLeadingSqlComments(sql));
       setSubTab(isExplainSql ? 'explain' : targetSubTab);
       const t0 = performance.now();
 
@@ -243,6 +391,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     pageState,
     recordHistory,
     registerTask,
+    runWriteSql,
     setTabError,
     tab.connId,
     tab.id,
@@ -329,9 +478,12 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   }, [tab.result.columns, tab.result.rows]);
 
   const handleRunExplain = () => {
-    const raw = tab.sqlText.trim().replace(/;+\s*$/, '');
+    const raw = (selectedSql || tab.sqlText).trim().replace(/;+\s*$/, '');
     if (!raw) return;
-    const explainSql = /^EXPLAIN\b/i.test(raw) ? raw : `EXPLAIN QUERY PLAN ${raw}`;
+    const prefix = engine === 'sqlite' ? 'EXPLAIN QUERY PLAN' : 'EXPLAIN';
+    const explainSql = /^EXPLAIN\b/i.test(stripLeadingSqlComments(raw))
+      ? raw
+      : `${prefix} ${raw}`;
     void executeQuery(explainSql, 'explain');
   };
 
@@ -343,11 +495,11 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             type="button"
             className="btn btn-primary"
             disabled={isRunning}
-            title="运行 SQL 查询 (Ctrl+Enter)"
+            title={selectedSql ? '运行当前选中的 SQL (Ctrl+Enter)' : '运行 SQL (Ctrl+Enter)'}
             onClick={() => void executeQuery()}
           >
             <IconPlay size={12} />
-            <span>运行</span>
+            <span>{selectedSql ? '运行选中' : '运行'}</span>
           </button>
           <button
             type="button"
@@ -521,10 +673,17 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             {highlightedNodes}
           </pre>
           <textarea
+            ref={textareaRef}
             className="rv-sql-textarea"
             data-rivet-sql-editor="true"
             value={tab.sqlText}
-            onChange={(e) => updateTabSql(tab.id, e.target.value)}
+            onChange={(e) => {
+              updateTabSql(tab.id, e.target.value);
+              syncSelection();
+            }}
+            onSelect={syncSelection}
+            onKeyUp={syncSelection}
+            onMouseUp={syncSelection}
             onScroll={(e) => {
               const el = e.currentTarget;
               if (gutterRef.current) {
@@ -537,7 +696,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             }}
             spellCheck={false}
             wrap="off"
-            placeholder="输入 SQL 查询（如 SELECT id, snowflake_id, amount_val FROM spike_records LIMIT 100）..."
+            placeholder="输入 SQL（支持 SELECT / CREATE TABLE / INSERT / UPDATE / DELETE，选中局部 SQL 按 Ctrl+Enter 单独运行）..."
           />
         </div>
       </div>
@@ -586,10 +745,90 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         </span>
       </div>
 
+      {lastWriteResult && (
+        <div className="rv-sql-write-banner mono">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <IconCheck size={13} />
+            <span>{lastWriteResult.message}</span>
+          </span>
+          <span className="rv-muted">审计 {lastWriteResult.auditId.slice(0, 8)}</span>
+        </div>
+      )}
+
       {tab.result.lastError && (
-        <div className="rv-error-banner mono">
-          <IconZap size={13} />
-          <span>{tab.result.lastError}</span>
+        <div className="rv-error-banner mono" style={{ justifyContent: 'space-between' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <IconZap size={13} />
+            <span>{tab.result.lastError}</span>
+          </span>
+          {readOnly && onRequestUnlockProd && tab.result.lastError.includes('FORBIDDEN') && (
+            <button type="button" className="btn" onClick={onRequestUnlockProd}>
+              <IconUnlock size={12} />
+              <span>临时解锁</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {dangerousConfirm && (
+        <div className="rv-modal-backdrop" onClick={() => setDangerousConfirm(null)}>
+          <div
+            className="rv-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="高危 SQL 二次确认"
+            style={{ maxWidth: 480 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="rv-modal-header">
+              <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7, color: 'var(--danger)' }}>
+                <IconAlertTriangle size={15} />
+                <span>高危 SQL 静态安全拦截 ({dangerousConfirm.statementKind})</span>
+              </h3>
+              <button
+                type="button"
+                className="rv-icon-btn-xs"
+                onClick={() => setDangerousConfirm(null)}
+                aria-label="关闭"
+              >
+                <IconX size={14} />
+              </button>
+            </div>
+            <div className="rv-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="rv-warn-banner" style={{ borderRadius: 6 }}>
+                <IconAlertTriangle size={13} />
+                <span>{dangerousConfirm.message}</span>
+              </div>
+              <pre className="rv-history-sql mono" style={{ margin: 0, whiteSpace: 'pre-wrap', padding: 8, background: 'var(--bg-canvas)', borderRadius: 6 }}>
+                {dangerousConfirm.sql}
+              </pre>
+              <label className="rv-field">
+                <span>
+                  请输入目标表名 <strong className="mono">{dangerousConfirm.targetName}</strong> 以确认执行：
+                </span>
+                <input
+                  className="rv-input mono"
+                  autoFocus
+                  placeholder={dangerousConfirm.targetName}
+                  value={confirmInput}
+                  onChange={(e) => setConfirmInput(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="rv-modal-footer">
+              <button type="button" className="btn" onClick={() => setDangerousConfirm(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={confirmInput.trim() !== dangerousConfirm.targetName || writingExec}
+                onClick={() => void runWriteSql(dangerousConfirm.sql, confirmInput.trim())}
+              >
+                {writingExec ? '执行中...' : '确认执行高危 SQL'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

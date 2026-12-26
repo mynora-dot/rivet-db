@@ -19,7 +19,9 @@ export interface SchemaDesignerProps {
   connId: string;
   generation: number;
   isProd: boolean;
+  mode?: 'create' | 'alter';
   tableName: string;
+  onChangeTableName?: (nextName: string) => void;
   columns: ColumnDraftDto[];
   plan: MigrationPlanDto | null;
   capability?: CapabilityView;
@@ -46,7 +48,9 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
   connId,
   generation,
   isProd,
+  mode = 'alter',
   tableName,
+  onChangeTableName,
   columns,
   plan,
   capability,
@@ -55,6 +59,7 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
   onExecutePlan,
   onRequestUnlockProd,
 }) => {
+  const isCreate = mode === 'create';
   const [confirmedTableName, setConfirmedTableName] = useState('');
 
   const gate = useMemo(() => {
@@ -102,7 +107,20 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
       <div className="rv-sql-toolbar">
         <div className="rv-grid-toolbar-group">
           <IconColumns size={14} />
-          <strong>{tableName}</strong>
+          {isCreate ? (
+            <label className="rv-inline-label" style={{ gap: 6 }}>
+              <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>新建表名</span>
+              <input
+                className="rv-input mono"
+                style={{ width: 190, height: 26 }}
+                placeholder="例如 users / orders"
+                value={tableName}
+                onChange={(e) => onChangeTableName?.(e.target.value)}
+              />
+            </label>
+          ) : (
+            <strong>{tableName}</strong>
+          )}
           <span className="rv-muted mono">· {columns.length} 列 · Gen #{generation}</span>
         </div>
         <div className="rv-grid-toolbar-group">
@@ -110,9 +128,14 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
             <IconPlus size={13} />
             <span>新增字段</span>
           </button>
-          <button type="button" className="btn btn-primary" onClick={onRunDryRun}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={isCreate && !tableName.trim()}
+            onClick={onRunDryRun}
+          >
             <IconZap size={13} />
-            <span>Dry-Run 生成迁移计划</span>
+            <span>{isCreate ? '预览建表 DDL' : 'Dry-Run 生成迁移计划'}</span>
           </button>
         </div>
       </div>
@@ -311,7 +334,7 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
                 onClick={() => onExecutePlan(plan.planId)}
               >
                 <IconPlay size={12} />
-                <span>执行迁移计划</span>
+                <span>{isCreate ? '执行创建表' : '执行迁移计划'}</span>
               </button>
             </div>
           </div>

@@ -331,6 +331,75 @@ impl MetaStore {
         Ok(gen as u64)
     }
 
+    pub fn update_connection(
+        &self,
+        id: &str,
+        input: NewConnectionRecord,
+    ) -> Result<ConnectionRecord, StorageError> {
+        if let Some(ref cref) = input.credential_ref {
+            if !cref.starts_with("keyring://") {
+                return Err(StorageError::SecretRejected(
+                    "credential_ref must use keyring:// scheme".into(),
+                ));
+            }
+        }
+        reject_plaintext_secrets("tls_config_json", &input.tls_config_json)?;
+        reject_plaintext_secrets("ssh_config_json", &input.ssh_config_json)?;
+        reject_plaintext_secrets("database_name", &input.database_name)?;
+        if let Some(ref host) = input.host {
+            reject_plaintext_secrets("host", host)?;
+        }
+
+        // Security invariant: PROD connections ALWAYS enforce readonly_default = true in meta DB
+        let readonly_default = if input.environment == Environment::Prod {
+            true
+        } else {
+            input.readonly_default
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE connections
+             SET name = ?2,
+                 engine = ?3,
+                 environment = ?4,
+                 group_name = ?5,
+                 host = ?6,
+                 port = ?7,
+                 database_name = ?8,
+                 username = ?9,
+                 credential_ref = ?10,
+                 tls_config_json = ?11,
+                 ssh_config_json = ?12,
+                 readonly_default = ?13,
+                 conn_generation = conn_generation + 1,
+                 updated_at = ?14
+             WHERE id = ?1",
+            params![
+                id,
+                input.name,
+                engine_to_str(input.engine),
+                input.environment.as_db_str(),
+                input.group_name,
+                input.host,
+                input.port.map(i64::from),
+                input.database_name,
+                input.username,
+                input.credential_ref,
+                input.tls_config_json,
+                input.ssh_config_json,
+                if readonly_default { 1i64 } else { 0i64 },
+                now,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StorageError::NotFound(format!("connection '{id}'")));
+        }
+        drop(conn);
+        self.get_connection(id)
+    }
+
     pub fn delete_connection(&self, id: &str) -> Result<(), StorageError> {
         let conn = self.conn.lock().unwrap();
         let deleted = conn.execute("DELETE FROM connections WHERE id = ?1", params![id])?;

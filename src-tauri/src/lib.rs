@@ -112,35 +112,135 @@ pub fn run() {
                     Arc::new(EngineDriver::Sqlite(default_sqlite_driver)),
                 )
                 .expect("failed to register default sqlite connection");
+            registry.set_display_name("sqlite-default", "sample_ecommerce.db".into());
 
-            // R2-06: Restore persisted local SQLite connections with their true Environment across restarts
+            // R2-06: Restore persisted local SQLite connections immediately, and restore saved
+            // remote PostgreSQL/MySQL connections asynchronously using OS Keyring credentials.
+            let mut remote_to_restore = Vec::new();
             if let Ok(saved_conns) = meta_store.list_connections() {
                 for rec in saved_conns {
-                    if rec.id == "sqlite-default" || rec.engine != EngineKind::Sqlite {
+                    if rec.id == "sqlite-default" {
+                        registry.set_display_name("sqlite-default", rec.name);
                         continue;
                     }
-                    let path = PathBuf::from(&rec.database_name);
-                    if path.exists() {
-                        let drv = SqliteDriver::new();
-                        drv.register_local_path(&rec.id, path);
-                        let _ = registry.register_with_environment(
-                            DriverConnectionConfig {
-                                conn_id: rec.id,
-                                engine: EngineKind::Sqlite,
-                                host: rec.host,
-                                port: rec.port,
-                                database: rec.database_name,
-                                username: rec.username,
-                                credential_ref: rec.credential_ref,
-                                ephemeral_uri: None,
-                                read_only: rec.readonly_default
-                                    || rec.environment == Environment::Prod,
-                            },
-                            rec.environment,
-                            Arc::new(EngineDriver::Sqlite(drv)),
-                        );
+                    if rec.engine == EngineKind::Sqlite {
+                        let path = PathBuf::from(&rec.database_name);
+                        if path.exists() {
+                            let drv = SqliteDriver::new();
+                            drv.register_local_path(&rec.id, path);
+                            let cid = rec.id.clone();
+                            let cname = rec.name.clone();
+                            let _ = registry.register_with_environment(
+                                DriverConnectionConfig {
+                                    conn_id: rec.id,
+                                    engine: EngineKind::Sqlite,
+                                    host: rec.host,
+                                    port: rec.port,
+                                    database: rec.database_name,
+                                    username: rec.username,
+                                    credential_ref: rec.credential_ref,
+                                    ephemeral_uri: None,
+                                    read_only: rec.readonly_default
+                                        || rec.environment == Environment::Prod,
+                                },
+                                rec.environment,
+                                Arc::new(EngineDriver::Sqlite(drv)),
+                            );
+                            registry.set_display_name(&cid, cname);
+                        }
+                    } else {
+                        remote_to_restore.push(rec);
                     }
                 }
+            }
+
+            if !remote_to_restore.is_empty() {
+                let reg_clone = Arc::clone(&registry);
+                let cred_clone = Arc::clone(&credentials);
+                tauri::async_runtime::spawn(async move {
+                    use crate::commands::connection::build_remote_ephemeral_uri;
+                    use crate::drivers::mysql::MysqlDriver;
+                    use crate::drivers::postgres::PostgresDriver;
+                    use crate::drivers::RivetDriver;
+                    use crate::security::keyring::{CredentialKind, CredentialRef};
+
+                    for rec in remote_to_restore {
+                        let use_tls =
+                            serde_json::from_str::<serde_json::Value>(&rec.tls_config_json)
+                                .ok()
+                                .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
+                                .unwrap_or(false);
+                        let mut pwd: Option<String> = None;
+                        if let Some(ref cref_str) = rec.credential_ref {
+                            if let Ok(cref) = CredentialRef::parse(cref_str) {
+                                if let Ok(sec) =
+                                    cred_clone.get(CredentialKind::DatabasePassword, &cref)
+                                {
+                                    if let Ok(s) = std::str::from_utf8(sec.as_bytes()) {
+                                        if !s.is_empty() {
+                                            pwd = Some(s.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let Ok(ephemeral_uri) = build_remote_ephemeral_uri(
+                            rec.engine,
+                            rec.host.as_deref(),
+                            rec.port,
+                            &rec.database_name,
+                            rec.username.as_deref(),
+                            pwd.as_deref(),
+                            use_tls,
+                        ) else {
+                            continue;
+                        };
+                        let effective_ro =
+                            rec.readonly_default || rec.environment == Environment::Prod;
+                        let connect_cfg = DriverConnectionConfig {
+                            conn_id: rec.id.clone(),
+                            engine: rec.engine,
+                            host: rec.host.clone(),
+                            port: rec.port,
+                            database: rec.database_name.clone(),
+                            username: rec.username.clone(),
+                            credential_ref: rec.credential_ref.clone(),
+                            ephemeral_uri,
+                            read_only: effective_ro,
+                        };
+                        let connected: Option<Arc<EngineDriver>> = match rec.engine {
+                            EngineKind::Postgres => {
+                                let d = PostgresDriver::new();
+                                if d.connect(connect_cfg.clone()).await.is_ok() {
+                                    Some(Arc::new(EngineDriver::Postgres(d)))
+                                } else {
+                                    None
+                                }
+                            }
+                            EngineKind::Mysql => {
+                                let d = MysqlDriver::new();
+                                if d.connect(connect_cfg.clone()).await.is_ok() {
+                                    Some(Arc::new(EngineDriver::Mysql(d)))
+                                } else {
+                                    None
+                                }
+                            }
+                            EngineKind::Sqlite => None,
+                        };
+                        if let Some(driver) = connected {
+                            let safe_cfg = DriverConnectionConfig {
+                                ephemeral_uri: None,
+                                ..connect_cfg
+                            };
+                            if reg_clone
+                                .register_with_environment(safe_cfg, rec.environment, driver)
+                                .is_ok()
+                            {
+                                reg_clone.set_display_name(&rec.id, rec.name);
+                            }
+                        }
+                    }
+                });
             }
 
             // Wire cascading revocation across TaskManager, CapabilityStore, DefaultMaskingPolicy, and DdlPlanStore
@@ -202,10 +302,13 @@ pub fn run() {
             commands::query::query_v1_start,
             commands::query::query_v1_ack,
             commands::query::query_v1_cancel,
+            commands::query::sql_execute_write,
             // Connection lifecycle, URI parsing, schema introspection, and PROD unlock/relock
             commands::connection::connection_parse_uri,
             commands::connection::connection_list,
             commands::connection::connection_create,
+            commands::connection::connection_update,
+            commands::connection::connection_delete,
             commands::connection::connection_ping,
             commands::connection::connection_close,
             commands::connection::schema_snapshot,
