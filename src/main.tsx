@@ -754,54 +754,58 @@ function GridTabPane({
     });
   }, [stagedChangesResult.changes, tab.tableName]);
 
-  const handleCommitStaged = useCallback(async (): Promise<boolean> => {
-    if (committing) return false;
-    if (stagedChangesResult.error) {
-      toast.error(stagedChangesResult.error);
-      return false;
-    }
-    const changes = stagedChangesResult.changes;
-    if (changes.length === 0) {
-      toast.info('当前表没有待提交的暂存变更（双击任意单元格可原地编辑）');
-      return false;
-    }
-    setCommitting(true);
-    const table = tab.tableName ?? 'spike_records';
-    try {
-      const res = await commitGridTx({
-        connId: tab.connId,
-        generation,
-        ownerId: tab.id,
-        table: { schema: tableMeta?.schema ?? null, name: table },
-        primaryKeyColumns: pkCols,
-        changes,
-        atomic: true,
-        writeCapability: capability?.token ?? '',
-      });
-      const committed = Number(res.committed ?? 0);
-      const conflicts = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
-      if (conflicts > 0) {
-        toast.warn(`提交触发乐观锁冲突：committed=${committed}, conflicts=${conflicts}，已自动回滚`);
+  const handleCommitStaged = useCallback(
+    async (opts?: { skipReload?: boolean }): Promise<boolean> => {
+      if (committing) return false;
+      if (stagedChangesResult.error) {
+        toast.error(stagedChangesResult.error);
         return false;
       }
-      toast.success(`已原子提交 ${committed} 行变更（审计 ${String(res.auditId ?? '').slice(0, 8)}）`);
-      clearStaging();
-      void loadPage(
-        pageState.limit,
-        pageState.sortColumn,
-        pageState.sortDirection,
-        effectiveUseIntegerKeyset ? pageState.cursor : null,
-        pageIndex,
-        effectiveUseIntegerKeyset,
-      );
-      return true;
-    } catch (err) {
-      toast.error(`提交失败: ${formatIpcError(err)}`);
-      return false;
-    } finally {
-      setCommitting(false);
-    }
-  }, [
+      const changes = stagedChangesResult.changes;
+      if (changes.length === 0) {
+        toast.info('当前表没有待提交的暂存变更（双击任意单元格可原地编辑）');
+        return false;
+      }
+      setCommitting(true);
+      const table = tab.tableName ?? 'spike_records';
+      try {
+        const res = await commitGridTx({
+          connId: tab.connId,
+          generation,
+          ownerId: tab.id,
+          table: { schema: tableMeta?.schema ?? null, name: table },
+          primaryKeyColumns: pkCols,
+          changes,
+          atomic: true,
+          writeCapability: capability?.token ?? '',
+        });
+        const committed = Number(res.committed ?? 0);
+        const conflicts = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
+        if (conflicts > 0) {
+          toast.warn(`提交触发乐观锁冲突：committed=${committed}, conflicts=${conflicts}，已自动回滚`);
+          return false;
+        }
+        toast.success(`已原子提交 ${committed} 行变更（审计 ${String(res.auditId ?? '').slice(0, 8)}）`);
+        clearStaging();
+        if (!opts?.skipReload) {
+          void loadPage(
+            pageState.limit,
+            pageState.sortColumn,
+            pageState.sortDirection,
+            effectiveUseIntegerKeyset ? pageState.cursor : null,
+            pageIndex,
+            effectiveUseIntegerKeyset,
+          );
+        }
+        return true;
+      } catch (err) {
+        toast.error(`提交失败: ${formatIpcError(err)}`);
+        return false;
+      } finally {
+        setCommitting(false);
+      }
+    },
+    [
     capability?.token,
     clearStaging,
     committing,
@@ -912,7 +916,7 @@ function GridTabPane({
             disabled={committing}
             onClick={() => {
               const action = pendingNavGuard.run;
-              void handleCommitStaged().then((ok) => {
+              void handleCommitStaged({ skipReload: true }).then((ok) => {
                 if (ok) {
                   setPendingNavGuard(null);
                   action();
@@ -1274,6 +1278,8 @@ function App() {
     generation: number;
     ownerId: string;
   } | null>(null);
+  const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
+  const [closingTabCommitting, setClosingTabCommitting] = useState(false);
   const tabbarRef = useRef<HTMLDivElement | null>(null);
   const transferSessionIdRef = useRef(0);
   const transferStageSeqRef = useRef(0);
@@ -1284,7 +1290,24 @@ function App() {
   const selectConnection = useWorkspaceStore((s) => s.selectConnection);
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
   const setTabSavedQuery = useWorkspaceStore((s) => s.setTabSavedQuery);
+  const updateTabGridState = useWorkspaceStore((s) => s.updateTabGridState);
   const closeTab = useWorkspaceStore((s) => s.closeTab);
+
+  // R6-03: Unified tab-close guard — prevents silently discarding staged edits via close button or Mod+W
+  const requestCloseTab = useCallback(
+    (tabId: string) => {
+      const targetTab = useWorkspaceStore.getState().tabs.tabs.find((t) => t.id === tabId);
+      const stagedCount = countStagedChanges(targetTab?.gridState?.stagedRows ?? {}).total;
+      if (targetTab && stagedCount > 0) {
+        setActiveTab(tabId);
+        setPendingCloseTabId(tabId);
+        toast.warn(`标签「${targetTab.title}」存在 ${stagedCount} 处未提交暂存变更，请确认后再关闭`);
+        return;
+      }
+      void closeTab(tabId);
+    },
+    [closeTab, setActiveTab],
+  );
   const openModal = useWorkspaceStore((s) => s.openModal);
   const toggleCommandPalette = useWorkspaceStore((s) => s.toggleCommandPalette);
   const closeTopModal = useWorkspaceStore((s) => s.closeTopModal);
@@ -1410,7 +1433,7 @@ function App() {
         },
         {
           activeTabKind: activeTab?.kind ?? null,
-          modalStack,
+          modalStack: pendingCloseTabId ? [...modalStack, 'export'] : modalStack,
           aiEnabled,
           isTextInputFocused,
           isSqlEditorFocused,
@@ -1425,7 +1448,11 @@ function App() {
       } else if (action === 'EXECUTE_SQL') {
         setExecuteSignal((n) => n + 1);
       } else if (action === 'CLOSE_MODAL_OR_CANCEL') {
-        if (modalStack.length > 0) closeTopModal();
+        if (pendingCloseTabId) {
+          setPendingCloseTabId(null);
+        } else if (modalStack.length > 0) {
+          closeTopModal();
+        }
       } else if (action === 'NEW_SQL_TAB') {
         const connId = activeConn?.id ?? 'sqlite-default';
         openTab({
@@ -1445,7 +1472,7 @@ function App() {
           );
         }
       } else if (action === 'CLOSE_ACTIVE_TAB' && activeTab) {
-        void closeTab(activeTab.id);
+        requestCloseTab(activeTab.id);
       }
     };
 
@@ -1455,10 +1482,11 @@ function App() {
     activeConn?.id,
     activeTab,
     aiEnabled,
-    closeTab,
     closeTopModal,
     modalStack,
     openTab,
+    pendingCloseTabId,
+    requestCloseTab,
     toggleCommandPalette,
   ]);
 
@@ -2039,7 +2067,7 @@ function App() {
                     aria-label={`关闭 ${tab.title}`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void closeTab(tab.id);
+                      requestCloseTab(tab.id);
                     }}
                   >
                     <IconX size={11} />
@@ -2197,6 +2225,136 @@ function App() {
           {activeTask ? `Task ${activeTask.status}` : 'Idle'}
         </span>
       </footer>
+
+      {pendingCloseTabId && (() => {
+        const closingTab = tabs.find((t) => t.id === pendingCloseTabId);
+        if (!closingTab) return null;
+        const stagedRows = closingTab.gridState?.stagedRows ?? {};
+        const stagedCount = countStagedChanges(stagedRows).total;
+        const tabGen = generationById[closingTab.connId] ?? 1;
+        const tabTable = closingTab.tableName ?? 'spike_records';
+        const tabTableMeta = schemasByConnId[closingTab.connId]?.tables.find(
+          (t) => t.name === tabTable,
+        );
+        const tabPkCols = (() => {
+          const pks = tabTableMeta?.columns.filter((c) => c.isPrimaryKey).map((c) => c.name) ?? [];
+          return pks.length > 0 ? pks : ['id'];
+        })();
+        const tabCap = capabilityByConnId[closingTab.connId];
+
+        const handleCommitAndClose = async () => {
+          if (closingTabCommitting) return;
+          const built = buildRowChangesFromSnapshots(stagedRows, closingTab.connId, tabGen, tabTable);
+          if (built.error) {
+            toast.error(built.error);
+            return;
+          }
+          if (built.changes.length === 0) {
+            setPendingCloseTabId(null);
+            await closeTab(closingTab.id);
+            return;
+          }
+          setClosingTabCommitting(true);
+          try {
+            const res = await commitGridTx({
+              connId: closingTab.connId,
+              generation: tabGen,
+              ownerId: closingTab.id,
+              table: { schema: tabTableMeta?.schema ?? null, name: tabTable },
+              primaryKeyColumns: tabPkCols,
+              changes: built.changes,
+              atomic: true,
+              writeCapability: tabCap?.token ?? '',
+            });
+            const committed = Number(res.committed ?? 0);
+            const conflicts = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
+            if (conflicts > 0) {
+              toast.warn(
+                `提交触发乐观锁冲突：committed=${committed}, conflicts=${conflicts}，已保留标签页与暂存草稿`,
+              );
+              setPendingCloseTabId(null);
+              return;
+            }
+            toast.success(`已提交 ${committed} 行变更并关闭标签「${closingTab.title}」`);
+            updateTabGridState(closingTab.id, (prev) => ({ ...prev, stagedRows: {} }));
+            setPendingCloseTabId(null);
+            await closeTab(closingTab.id);
+          } catch (err) {
+            toast.error(`提交失败（已保留标签与草稿）: ${formatIpcError(err)}`);
+            setPendingCloseTabId(null);
+          } finally {
+            setClosingTabCommitting(false);
+          }
+        };
+
+        return (
+          <div
+            className="rv-modal-backdrop"
+            onClick={() => {
+              if (!closingTabCommitting) setPendingCloseTabId(null);
+            }}
+          >
+            <div
+              className="rv-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`关闭标签确认 ${closingTab.title}`}
+              style={{ maxWidth: 460 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="rv-modal-header">
+                <h3>存在未提交暂存变更</h3>
+                <button
+                  type="button"
+                  className="rv-icon-btn-xs"
+                  aria-label="取消关闭"
+                  disabled={closingTabCommitting}
+                  onClick={() => setPendingCloseTabId(null)}
+                >
+                  <IconX size={14} />
+                </button>
+              </div>
+              <div className="rv-modal-body">
+                <p style={{ margin: 0, lineHeight: 1.6, fontSize: 13 }}>
+                  标签页 <strong className="mono">{closingTab.title}</strong> 当前有{' '}
+                  <strong className="warn mono">{stagedCount}</strong> 处未提交的暂存变更。
+                  直接关闭会丢失这些草稿，请选择后续操作：
+                </p>
+              </div>
+              <div className="rv-modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={closingTabCommitting}
+                  onClick={() => setPendingCloseTabId(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={closingTabCommitting}
+                  onClick={() => {
+                    updateTabGridState(closingTab.id, (prev) => ({ ...prev, stagedRows: {} }));
+                    setPendingCloseTabId(null);
+                    void closeTab(closingTab.id);
+                  }}
+                >
+                  放弃暂存并关闭
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={closingTabCommitting}
+                  onClick={() => void handleCommitAndClose()}
+                >
+                  {closingTabCommitting ? '提交中...' : '先提交并关闭'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {showUnlockModal && (unlockTargetOverride || activeConn) && (
         <UnlockProdModal

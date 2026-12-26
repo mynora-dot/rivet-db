@@ -401,28 +401,44 @@ impl RivetDriver for SqliteDriver {
             let conn = open_readonly_worker_conn(&path)
                 .map_err(|e| DriverError::ConnectionFailed(e.to_string()))?;
             let mut stmt = conn
-                .prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
                 .map_err(|e| DriverError::Internal(e.to_string()))?;
-            let table_defs: Vec<(String, Option<String>)> = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                })
+            let table_names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| DriverError::Internal(e.to_string()))?
                 .filter_map(Result::ok)
                 .collect();
+
+            // R6-06: Read authoritative WITHOUT ROWID bit (`wr`) from `PRAGMA table_list`
+            // instead of substring-searching `sqlite_master.sql` (which can false-positive on defaults).
+            let mut without_rowid_by_table: HashMap<String, bool> = HashMap::new();
+            if let Ok(mut tl_stmt) = conn.prepare("PRAGMA table_list") {
+                if let Ok(rows) = tl_stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                }) {
+                    for (schema, tbl_name, wr) in rows.filter_map(Result::ok) {
+                        if schema.eq_ignore_ascii_case("main") {
+                            without_rowid_by_table.insert(tbl_name.to_ascii_lowercase(), wr != 0);
+                        }
+                    }
+                }
+            }
 
             // First pass: collect columns & ordered primary-key column lists per table so
             // implicit foreign keys (`REFERENCES ParentTable` with NULL `to` column) can be
             // accurately paired by PK ordinal rather than fabricating `"id"`.
             let mut pk_cols_by_table: HashMap<String, Vec<String>> = HashMap::new();
             let mut cols_by_table: Vec<(String, Vec<ColumnMeta>)> =
-                Vec::with_capacity(table_defs.len());
+                Vec::with_capacity(table_names.len());
 
-            for (name, create_sql) in &table_defs {
-                let is_without_rowid = create_sql
-                    .as_deref()
-                    .map(|s| s.to_ascii_uppercase().contains("WITHOUT ROWID"))
-                    .unwrap_or(false);
+            for name in &table_names {
+                let is_without_rowid = *without_rowid_by_table
+                    .get(&name.to_ascii_lowercase())
+                    .unwrap_or(&false);
 
                 // R5-08: In SQLite, `INTEGER PRIMARY KEY DESC` (on a rowid table) is NOT a rowid
                 // alias — SQLite creates an `origin = 'pk'` autoindex and allows NULL values!
@@ -497,7 +513,8 @@ impl RivetDriver for SqliteDriver {
                 cols_by_table.push((name.clone(), cols));
             }
 
-            // Second pass: resolve foreign keys using parent PK ordinal when `to` column is omitted
+            // Second pass: resolve foreign keys preserving constraint group `id`, `seq`,
+            // parent PK ordinal resolution, and `on_update` / `on_delete` referential actions (R6-01, R6-02).
             let mut tables = Vec::with_capacity(cols_by_table.len());
             for (name, cols) in cols_by_table {
                 let fk_pragma =
@@ -508,10 +525,13 @@ impl RivetDriver for SqliteDriver {
                     .map(|mut fstmt| {
                         fstmt
                             .query_map([], |r| {
+                                let constraint_id = r.get::<_, i64>(0)?;
                                 let seq = r.get::<_, i64>(1)?;
                                 let to_table = r.get::<_, String>(2)?;
                                 let from_column = r.get::<_, String>(3)?;
                                 let raw_to_col = r.get::<_, Option<String>>(4)?;
+                                let raw_on_update = r.get::<_, Option<String>>(5)?;
+                                let raw_on_delete = r.get::<_, Option<String>>(6)?;
                                 let to_column = match raw_to_col.filter(|s| !s.is_empty()) {
                                     Some(explicit) => explicit,
                                     None => pk_cols_by_table
@@ -522,10 +542,26 @@ impl RivetDriver for SqliteDriver {
                                         .cloned()
                                         .unwrap_or_else(|| "(unknown)".to_string()),
                                 };
+                                let norm_upd =
+                                    crate::drivers::normalize_fk_action(raw_on_update.as_deref());
+                                let norm_del =
+                                    crate::drivers::normalize_fk_action(raw_on_delete.as_deref());
                                 Ok(ForeignKeyMeta {
                                     to_table,
                                     from_column,
                                     to_column,
+                                    constraint_id: Some(constraint_id),
+                                    seq,
+                                    on_update: if norm_upd == "NO ACTION" {
+                                        None
+                                    } else {
+                                        Some(norm_upd)
+                                    },
+                                    on_delete: if norm_del == "NO ACTION" {
+                                        None
+                                    } else {
+                                        Some(norm_del)
+                                    },
                                 })
                             })
                             .ok()
@@ -542,8 +578,8 @@ impl RivetDriver for SqliteDriver {
                 });
             }
 
-            // R5-04: Deterministic, versioned, field-delimited schema_hash covering table names,
-            // column names, types, nullability, primary-key flags, and foreign keys.
+            // R5-04 + R6-01/02: Deterministic, versioned, field-delimited schema_hash covering table names,
+            // column names, types, nullability, primary-key flags, grouped composite FKs, and referential actions.
             let schema_hash =
                 crate::api::schema::compute_stable_schema_hash(EngineKind::Sqlite, &tables);
             Ok(SchemaSnapshot {

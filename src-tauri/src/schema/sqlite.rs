@@ -2,21 +2,12 @@ use crate::api::protocol_v1::ApiError;
 use crate::api::schema::{
     ColumnDraft, MigrationWarning, PlannedStatement, SchemaDraft, WarningSeverity,
 };
-use crate::drivers::ForeignKeyMeta;
+use crate::drivers::{group_foreign_keys, GroupedForeignKey};
 use crate::schema::planner::make_drop_statement;
 use std::collections::{BTreeMap, HashMap};
 
 fn q(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-fn fk_norm_key(fk: &ForeignKeyMeta) -> String {
-    format!(
-        "{}->{}({})",
-        fk.from_column.to_ascii_lowercase(),
-        fk.to_table.to_ascii_lowercase(),
-        fk.to_column.to_ascii_lowercase()
-    )
 }
 
 fn format_sqlite_column_def(col: &ColumnDraft, single_pk_autoinc: bool) -> String {
@@ -64,24 +55,53 @@ pub fn plan_sqlite_ddl(
             defs.push(format!("PRIMARY KEY ({pk_list})"));
         }
 
-        for fk in &draft.desired_foreign_keys {
-            if fk.to_column == "(unknown)" {
+        for fk in group_foreign_keys(&draft.desired_foreign_keys) {
+            if fk.to_columns.iter().any(|c| c == "(unknown)")
+                || fk.from_columns.len() != fk.to_columns.len()
+            {
                 executable = false;
                 warnings.push(MigrationWarning {
                     severity: WarningSeverity::Warning,
                     code: "SQLITE_FK_TARGET_UNKNOWN".into(),
                     message: format!(
-                        "Foreign key on '{}' -> '{}' has unresolved target column and cannot be emitted automatically",
-                        fk.from_column, fk.to_table
+                        "Foreign key ({}) -> {} has unresolved or mismatched target columns and cannot be emitted automatically",
+                        fk.from_columns.join(", "),
+                        fk.to_table
                     ),
                 });
-            } else {
-                defs.push(format!(
-                    "FOREIGN KEY ({}) REFERENCES {} ({})",
-                    q(&fk.from_column),
-                    q(&fk.to_table),
-                    q(&fk.to_column)
-                ));
+                continue;
+            }
+            match fk.format_actions_sql() {
+                Ok(actions_sql) => {
+                    let from_cols = fk
+                        .from_columns
+                        .iter()
+                        .map(|c| q(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let to_cols = fk
+                        .to_columns
+                        .iter()
+                        .map(|c| q(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    defs.push(format!(
+                        "FOREIGN KEY ({from_cols}) REFERENCES {} ({to_cols}){actions_sql}",
+                        q(&fk.to_table),
+                    ));
+                }
+                Err(reason) => {
+                    executable = false;
+                    warnings.push(MigrationWarning {
+                        severity: WarningSeverity::Warning,
+                        code: "SQLITE_FK_ACTION_UNSUPPORTED".into(),
+                        message: format!(
+                            "Foreign key ({}) -> {}: {reason}",
+                            fk.from_columns.join(", "),
+                            fk.to_table
+                        ),
+                    });
+                }
             }
         }
 
@@ -172,16 +192,16 @@ pub fn plan_sqlite_ddl(
         }
     }
 
-    let existing_fks: BTreeMap<String, &ForeignKeyMeta> = draft
-        .existing_foreign_keys
-        .iter()
-        .map(|f| (fk_norm_key(f), f))
-        .collect();
-    let desired_fks: BTreeMap<String, &ForeignKeyMeta> = draft
-        .desired_foreign_keys
-        .iter()
-        .map(|f| (fk_norm_key(f), f))
-        .collect();
+    let existing_fks: BTreeMap<String, GroupedForeignKey> =
+        group_foreign_keys(&draft.existing_foreign_keys)
+            .into_iter()
+            .map(|f| (f.canonical_key(), f))
+            .collect();
+    let desired_fks: BTreeMap<String, GroupedForeignKey> =
+        group_foreign_keys(&draft.desired_foreign_keys)
+            .into_iter()
+            .map(|f| (f.canonical_key(), f))
+            .collect();
 
     for (k, fk) in &desired_fks {
         if !existing_fks.contains_key(k) {
@@ -190,8 +210,12 @@ pub fn plan_sqlite_ddl(
                 severity: WarningSeverity::Warning,
                 code: "SQLITE_FK_REBUILD_REQUIRED".into(),
                 message: format!(
-                    "SQLite does not support adding foreign key ({} -> {}({})) via ALTER TABLE; explicit table rebuild migration is required",
-                    fk.from_column, fk.to_table, fk.to_column
+                    "SQLite does not support adding/modifying foreign key (({}) -> {}({}) ON DELETE {} ON UPDATE {}) via ALTER TABLE; explicit table rebuild migration is required",
+                    fk.from_columns.join(", "),
+                    fk.to_table,
+                    fk.to_columns.join(", "),
+                    fk.on_delete,
+                    fk.on_update
                 ),
             });
         }
@@ -203,8 +227,12 @@ pub fn plan_sqlite_ddl(
                 severity: WarningSeverity::Warning,
                 code: "SQLITE_FK_REBUILD_REQUIRED".into(),
                 message: format!(
-                    "SQLite does not support dropping foreign key ({} -> {}({})) via ALTER TABLE; explicit table rebuild migration is required",
-                    fk.from_column, fk.to_table, fk.to_column
+                    "SQLite does not support dropping/modifying foreign key (({}) -> {}({}) ON DELETE {} ON UPDATE {}) via ALTER TABLE; explicit table rebuild migration is required",
+                    fk.from_columns.join(", "),
+                    fk.to_table,
+                    fk.to_columns.join(", "),
+                    fk.on_delete,
+                    fk.on_update
                 ),
             });
         }

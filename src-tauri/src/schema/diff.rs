@@ -4,7 +4,9 @@ use crate::api::schema::{
     WarningSeverity,
 };
 use crate::commands::mutation::quote_ident_for_engine;
-use crate::drivers::{ColumnMeta, EngineKind, ForeignKeyMeta, SchemaSnapshot, TableMeta};
+use crate::drivers::{
+    group_foreign_keys, ColumnMeta, EngineKind, GroupedForeignKey, SchemaSnapshot, TableMeta,
+};
 use crate::schema::planner::plan_ddl_migration;
 use crate::security::sql_guard::QualifiedName;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,10 @@ pub struct ForeignKeyDiffEntry {
     pub from_column: String,
     pub to_table: String,
     pub to_column: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,13 +109,23 @@ fn col_to_draft(c: &ColumnMeta) -> ColumnDraft {
     }
 }
 
-fn fk_key(fk: &ForeignKeyMeta) -> String {
-    format!(
-        "{}->{}({})",
-        fk.from_column.to_ascii_lowercase(),
-        fk.to_table.to_ascii_lowercase(),
-        fk.to_column.to_ascii_lowercase()
-    )
+fn grouped_fk_to_diff(kind: &str, fk: &GroupedForeignKey) -> ForeignKeyDiffEntry {
+    ForeignKeyDiffEntry {
+        kind: kind.to_string(),
+        from_column: fk.from_columns.join(", "),
+        to_table: fk.to_table.clone(),
+        to_column: fk.to_columns.join(", "),
+        on_update: if fk.on_update == "NO ACTION" {
+            None
+        } else {
+            Some(fk.on_update.clone())
+        },
+        on_delete: if fk.on_delete == "NO ACTION" {
+            None
+        } else {
+            Some(fk.on_delete.clone())
+        },
+    }
 }
 
 /// Computes a structured Schema Diff comparing `source` (desired) against `target` (existing).
@@ -214,15 +230,9 @@ pub fn diff_schema_snapshots(
                         target_detail: None,
                     })
                     .collect();
-                let fk_diffs = src_tbl
-                    .foreign_keys
+                let fk_diffs = group_foreign_keys(&src_tbl.foreign_keys)
                     .iter()
-                    .map(|fk| ForeignKeyDiffEntry {
-                        kind: "added".into(),
-                        from_column: fk.from_column.clone(),
-                        to_table: fk.to_table.clone(),
-                        to_column: fk.to_column.clone(),
-                    })
+                    .map(|fk| grouped_fk_to_diff("added", fk))
                     .collect();
                 table_diffs.push(TableDiffEntry {
                     table_name: src_tbl.name.clone(),
@@ -365,35 +375,25 @@ pub fn diff_schema_snapshots(
                     }
                 }
 
-                let src_fks: BTreeMap<String, &ForeignKeyMeta> = src_tbl
-                    .foreign_keys
-                    .iter()
-                    .map(|f| (fk_key(f), f))
-                    .collect();
-                let tgt_fks: BTreeMap<String, &ForeignKeyMeta> = tgt_tbl
-                    .foreign_keys
-                    .iter()
-                    .map(|f| (fk_key(f), f))
-                    .collect();
+                let src_fks: BTreeMap<String, GroupedForeignKey> =
+                    group_foreign_keys(&src_tbl.foreign_keys)
+                        .into_iter()
+                        .map(|f| (f.canonical_key(), f))
+                        .collect();
+                let tgt_fks: BTreeMap<String, GroupedForeignKey> =
+                    group_foreign_keys(&tgt_tbl.foreign_keys)
+                        .into_iter()
+                        .map(|f| (f.canonical_key(), f))
+                        .collect();
                 let mut fk_diffs = Vec::new();
                 for (fkey, sfk) in &src_fks {
                     if !tgt_fks.contains_key(fkey) {
-                        fk_diffs.push(ForeignKeyDiffEntry {
-                            kind: "added".into(),
-                            from_column: sfk.from_column.clone(),
-                            to_table: sfk.to_table.clone(),
-                            to_column: sfk.to_column.clone(),
-                        });
+                        fk_diffs.push(grouped_fk_to_diff("added", sfk));
                     }
                 }
                 for (fkey, tfk) in &tgt_fks {
                     if !src_fks.contains_key(fkey) {
-                        fk_diffs.push(ForeignKeyDiffEntry {
-                            kind: "removed".into(),
-                            from_column: tfk.from_column.clone(),
-                            to_table: tfk.to_table.clone(),
-                            to_column: tfk.to_column.clone(),
-                        });
+                        fk_diffs.push(grouped_fk_to_diff("removed", tfk));
                     }
                 }
 

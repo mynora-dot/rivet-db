@@ -1,8 +1,18 @@
 use crate::api::protocol_v1::{ApiError, ErrorCode};
 use crate::storage::meta::{MetaStore, SavedQueryRecord};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 use tauri::State;
+
+/// Distinguishes omitted JSON field (`None`) from explicit JSON `null` (`Some(None)`)
+/// and explicit value (`Some(Some(val))`) so partial updates never overwrite omitted metadata (R6-04).
+fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,9 +50,10 @@ pub struct SaveQueryRequest {
     pub conn_id: Option<String>,
     pub title: String,
     pub sql_text: String,
-    pub folder: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub folder: Option<Option<String>>,
     #[serde(default)]
-    pub pinned: bool,
+    pub pinned: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,22 +101,24 @@ pub fn saved_query_save(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let rec = if let Some(id) = existing_id {
+        let folder_patch: Option<Option<&str>> = request.folder.as_ref().map(|opt| opt.as_deref());
         meta.update_saved_query(
             id,
             request.conn_id.as_deref(),
             title,
             sql_text,
-            request.folder.as_deref(),
+            folder_patch,
             request.pinned,
         )
         .map_err(ApiError::from)?
     } else {
+        let folder_init = request.folder.as_ref().and_then(|opt| opt.as_deref());
         meta.insert_saved_query(
             request.conn_id.as_deref(),
             title,
             sql_text,
-            request.folder.as_deref(),
-            request.pinned,
+            folder_init,
+            request.pinned.unwrap_or(false),
         )
         .map_err(ApiError::from)?
     };

@@ -101,6 +101,128 @@ pub struct ForeignKeyMeta {
     pub from_column: String,
     pub to_table: String,
     pub to_column: String,
+    /// Optional constraint group identifier (e.g. SQLite `PRAGMA foreign_key_list` col 0 `id`)
+    /// so multi-column composite foreign keys stay grouped into a single constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint_id: Option<i64>,
+    /// 0-based column ordinal within a composite foreign key (SQLite `seq`).
+    #[serde(default)]
+    pub seq: i64,
+    /// Referential action on parent UPDATE (omitted/None when default "NO ACTION").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update: Option<String>,
+    /// Referential action on parent DELETE (omitted/None when default "NO ACTION").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<String>,
+}
+
+/// Canonical grouped representation of a single-column or composite foreign key constraint
+/// including normalized referential actions (`ON UPDATE` / `ON DELETE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupedForeignKey {
+    pub to_table: String,
+    pub from_columns: Vec<String>,
+    pub to_columns: Vec<String>,
+    pub on_update: String,
+    pub on_delete: String,
+}
+
+/// Normalizes a SQL referential action string (`"no action"` / `None` -> `"NO ACTION"`).
+pub fn normalize_fk_action(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return "NO ACTION".to_string();
+    }
+    trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+pub fn is_valid_sql_fk_action(action: &str) -> bool {
+    matches!(
+        action,
+        "NO ACTION" | "RESTRICT" | "CASCADE" | "SET NULL" | "SET DEFAULT"
+    )
+}
+
+impl GroupedForeignKey {
+    pub fn canonical_key(&self) -> String {
+        let from_part = self
+            .from_columns
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(",");
+        let to_part = self
+            .to_columns
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "({})->{}({})|u:{}|d:{}",
+            from_part,
+            self.to_table.to_ascii_lowercase(),
+            to_part,
+            self.on_update,
+            self.on_delete
+        )
+    }
+
+    pub fn format_actions_sql(&self) -> Result<String, String> {
+        if !is_valid_sql_fk_action(&self.on_delete) {
+            return Err(format!("unsupported ON DELETE action '{}'", self.on_delete));
+        }
+        if !is_valid_sql_fk_action(&self.on_update) {
+            return Err(format!("unsupported ON UPDATE action '{}'", self.on_update));
+        }
+        let mut clause = String::new();
+        if self.on_delete != "NO ACTION" {
+            clause.push_str(&format!(" ON DELETE {}", self.on_delete));
+        }
+        if self.on_update != "NO ACTION" {
+            clause.push_str(&format!(" ON UPDATE {}", self.on_update));
+        }
+        Ok(clause)
+    }
+}
+
+/// Groups raw per-column `ForeignKeyMeta` entries by `constraint_id` (preserving exact `seq` order)
+/// so composite foreign keys stay atomic across hashing, diffing, and DDL generation.
+pub fn group_foreign_keys(fks: &[ForeignKeyMeta]) -> Vec<GroupedForeignKey> {
+    use std::collections::BTreeMap;
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum GroupKey {
+        Explicit(i64),
+        Single(usize),
+    }
+
+    let mut groups: BTreeMap<GroupKey, Vec<&ForeignKeyMeta>> = BTreeMap::new();
+    for (idx, fk) in fks.iter().enumerate() {
+        let key = match fk.constraint_id {
+            Some(cid) => GroupKey::Explicit(cid),
+            None => GroupKey::Single(idx),
+        };
+        groups.entry(key).or_default().push(fk);
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for (_, mut members) in groups {
+        members.sort_by_key(|m| m.seq);
+        let first = members[0];
+        out.push(GroupedForeignKey {
+            to_table: first.to_table.clone(),
+            from_columns: members.iter().map(|m| m.from_column.clone()).collect(),
+            to_columns: members.iter().map(|m| m.to_column.clone()).collect(),
+            on_update: normalize_fk_action(first.on_update.as_deref()),
+            on_delete: normalize_fk_action(first.on_delete.as_deref()),
+        });
+    }
+    out.sort_by_key(|g| g.canonical_key());
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

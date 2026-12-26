@@ -1221,6 +1221,10 @@ async fn t4_01_sqlite_foreign_keys_saved_queries_and_schema_hash_keyed_er_layout
             from_column: "user_id".into(),
             to_table: "users".into(),
             to_column: "id".into(),
+            constraint_id: Some(0),
+            seq: 0,
+            on_update: None,
+            on_delete: None,
         }]
     );
 
@@ -1356,6 +1360,10 @@ async fn r5_regressions_fk_diff_saved_query_update_schema_hash_implicit_fk_desc_
             from_column: "ref".into(),
             to_table: "Fparent".into(),
             to_column: "code".into(),
+            constraint_id: Some(0),
+            seq: 0,
+            on_update: None,
+            on_delete: None,
         }]
     );
 
@@ -1503,7 +1511,14 @@ async fn r5_regressions_fk_diff_saved_query_update_schema_hash_implicit_fk_desc_
         .insert_saved_query(Some(&c.id), "r5-saved", "SELECT 1;", None, false)
         .unwrap();
     let q1_updated = meta
-        .update_saved_query(&q1.id, Some(&c.id), "r5-saved", "SELECT 2;", None, true)
+        .update_saved_query(
+            &q1.id,
+            Some(&c.id),
+            "r5-saved",
+            "SELECT 2;",
+            None,
+            Some(true),
+        )
         .unwrap();
     assert_eq!(q1_updated.id, q1.id);
     assert_eq!(q1_updated.sql_text, "SELECT 2;");
@@ -1607,4 +1622,295 @@ async fn r5_regressions_fk_diff_saved_query_update_schema_hash_implicit_fk_desc_
     .await
     .expect("SET with valid PROD capability must succeed");
     assert_eq!(ok_write.output, "OK");
+}
+
+#[tokio::test]
+async fn r6_regressions_composite_fk_cascade_actions_table_list_wr_and_saved_query_partial_update()
+{
+    use rivet_db_lib::commands::workspace::SaveQueryRequest;
+    use rivet_db_lib::drivers::RivetDriver;
+    use rivet_db_lib::schema::diff::diff_schema_snapshots;
+
+    let tmp = tempdir().unwrap();
+    let src_db = tmp.path().join("r6_src.db");
+    let dst_db = tmp.path().join("r6_dst.db");
+    let action_src_db = tmp.path().join("r6_act_src.db");
+    let action_dst_db = tmp.path().join("r6_act_dst.db");
+    let meta_db = tmp.path().join("r6_meta.db");
+
+    // 1. R6-01 (Composite FK grouped cleanly) + R6-02 (ON DELETE CASCADE / ON UPDATE RESTRICT)
+    //    + R6-06 (Default string containing 'WITHOUT ROWID' MUST NOT be treated as WITHOUT ROWID!)
+    {
+        let conn = rusqlite::Connection::open(&src_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE t (a TEXT NOT NULL, b INTEGER NOT NULL, PRIMARY KEY (a, b));
+             CREATE TABLE child (
+               id INTEGER PRIMARY KEY,
+               x TEXT,
+               y INTEGER,
+               FOREIGN KEY (x, y) REFERENCES t (a, b) ON DELETE CASCADE ON UPDATE RESTRICT
+             );
+             CREATE TABLE Ktext (id TEXT PRIMARY KEY, note TEXT DEFAULT 'WITHOUT ROWID');
+             INSERT INTO Ktext VALUES (NULL, 'ok');
+             CREATE TABLE Wreal (id TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID;",
+        )
+        .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&dst_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE t (a TEXT NOT NULL, b INTEGER NOT NULL, PRIMARY KEY (a, b));
+             CREATE TABLE Ktext (id TEXT PRIMARY KEY, note TEXT DEFAULT 'WITHOUT ROWID');
+             CREATE TABLE Wreal (id TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID;",
+        )
+        .unwrap();
+    }
+
+    let drv = SqliteDriver::new();
+    drv.register_local_path("r6-src", src_db.clone());
+    drv.register_local_path("r6-dst", dst_db.clone());
+
+    let src_snap = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r6-src".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+    let dst_snap = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r6-dst".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+
+    // R6-06: Ktext has `DEFAULT 'WITHOUT ROWID'` (wr=0) -> nullable MUST be true; Wreal (wr=1) -> nullable MUST be false!
+    let ktext = src_snap.tables.iter().find(|t| t.name == "Ktext").unwrap();
+    assert!(
+        ktext.columns[0].nullable,
+        "Ktext with DEFAULT 'WITHOUT ROWID' has wr=0 and MUST report nullable=true"
+    );
+    let wreal = src_snap.tables.iter().find(|t| t.name == "Wreal").unwrap();
+    assert!(
+        !wreal.columns[0].nullable,
+        "Genuine WITHOUT ROWID table has wr=1 and MUST report nullable=false"
+    );
+
+    // R6-01 & R6-02: Schema Diff emits ONE grouped composite FK with ON DELETE CASCADE ON UPDATE RESTRICT
+    let report =
+        diff_schema_snapshots(EngineKind::Sqlite, EngineKind::Sqlite, &src_snap, &dst_snap)
+            .unwrap();
+    assert!(report.executable);
+    assert!(report.warnings.is_empty());
+    let create_sql = report
+        .statements
+        .iter()
+        .find(|s| s.sql.contains("CREATE TABLE \"child\""))
+        .expect("must emit CREATE TABLE child")
+        .sql
+        .clone();
+    assert!(
+        create_sql.contains(
+            "FOREIGN KEY (\"x\", \"y\") REFERENCES \"t\" (\"a\", \"b\") ON DELETE CASCADE ON UPDATE RESTRICT"
+        ),
+        "expected grouped composite FK with cascade/restrict actions, got:\n{create_sql}"
+    );
+
+    // Execute generated SQL in target DB and verify real DML under PRAGMA foreign_keys = ON!
+    {
+        let conn = rusqlite::Connection::open(&dst_db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(&create_sql).unwrap();
+
+        // Valid composite FK insert succeeds (previously failed with `foreign key mismatch`!)
+        conn.execute("INSERT INTO t (a, b) VALUES ('blue', 2)", [])
+            .unwrap();
+        conn.execute("INSERT INTO child (id, x, y) VALUES (5, 'blue', 2)", [])
+            .unwrap();
+
+        // Invalid composite FK insert MUST fail
+        let bad_insert = conn.execute("INSERT INTO child (id, x, y) VALUES (6, 'blue', 99)", []);
+        assert!(
+            bad_insert.is_err(),
+            "invalid composite FK row must be rejected"
+        );
+
+        // ON DELETE CASCADE MUST delete child row cleanly when parent row is deleted!
+        conn.execute("DELETE FROM t WHERE a = 'blue' AND b = 2", [])
+            .unwrap();
+        let remaining_children: i64 = conn
+            .query_row("SELECT COUNT(*) FROM child", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            remaining_children, 0,
+            "ON DELETE CASCADE must remove child rows when parent is deleted"
+        );
+    }
+
+    // Re-diff converges to 0 changes AND exact same schema_hash!
+    let dst_after = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r6-dst".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(src_snap.schema_hash, dst_after.schema_hash);
+    let rediff = diff_schema_snapshots(
+        EngineKind::Sqlite,
+        EngineKind::Sqlite,
+        &src_snap,
+        &dst_after,
+    )
+    .unwrap();
+    assert_eq!(rediff.summary.added_tables, 0);
+    assert_eq!(rediff.summary.modified_tables, 0);
+
+    // 2. R6-02 existing table action-only change MUST change schema_hash, mark modified_tables=1,
+    //    executable=false, and emit SQLITE_FK_REBUILD_REQUIRED!
+    {
+        let c1 = rusqlite::Connection::open(&action_src_db).unwrap();
+        c1.execute_batch(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p(id) ON DELETE CASCADE);",
+        )
+        .unwrap();
+        let c2 = rusqlite::Connection::open(&action_dst_db).unwrap();
+        c2.execute_batch(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p(id));",
+        )
+        .unwrap();
+    }
+    drv.register_local_path("r6-act-src", action_src_db.clone());
+    drv.register_local_path("r6-act-dst", action_dst_db.clone());
+    let asrc = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r6-act-src".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+    let adst = drv
+        .schema_snapshot(ConnectionLease {
+            conn_id: "r6-act-dst".into(),
+            generation: ConnectionGeneration(1),
+        })
+        .await
+        .unwrap();
+    assert_ne!(
+        asrc.schema_hash, adst.schema_hash,
+        "ON DELETE CASCADE vs NO ACTION MUST produce distinct schema_hash"
+    );
+    let act_diff =
+        diff_schema_snapshots(EngineKind::Sqlite, EngineKind::Sqlite, &asrc, &adst).unwrap();
+    assert_eq!(act_diff.summary.modified_tables, 1);
+    assert!(!act_diff.executable);
+    assert!(act_diff
+        .warnings
+        .iter()
+        .any(|w| w.code == "SQLITE_FK_REBUILD_REQUIRED"));
+
+    // 3. R6-04: Saved query partial update preserves omitted `folder` & `pinned`, while allowing
+    //    explicit clear (`folder: null`) / move (`folder: "Ops"`) / unpin (`pinned: false`)!
+    let meta = MetaStore::open(&meta_db).unwrap();
+    let conn_rec = meta
+        .insert_connection(NewConnectionRecord {
+            name: "R6 Saved Meta".into(),
+            engine: EngineKind::Sqlite,
+            environment: Environment::Dev,
+            group_name: None,
+            host: None,
+            port: None,
+            database_name: src_db.to_string_lossy().into_owned(),
+            username: None,
+            credential_ref: None,
+            tls_config_json: "{}".into(),
+            ssh_config_json: "{}".into(),
+            readonly_default: false,
+        })
+        .unwrap();
+    let created = meta
+        .insert_saved_query(
+            Some(&conn_rec.id),
+            "pinned-edge",
+            "SELECT 3;",
+            Some("QA6"),
+            true,
+        )
+        .unwrap();
+
+    // Deserialize partial JSON omitting `folder` and `pinned` (just like UI overwrite!)
+    let partial_req: SaveQueryRequest = serde_json::from_value(serde_json::json!({
+        "id": created.id,
+        "connId": conn_rec.id,
+        "title": "pinned-edge",
+        "sqlText": "SELECT 4;"
+    }))
+    .unwrap();
+    assert!(partial_req.folder.is_none());
+    assert!(partial_req.pinned.is_none());
+
+    let updated_preserve = meta
+        .update_saved_query(
+            partial_req.id.as_deref().unwrap(),
+            partial_req.conn_id.as_deref(),
+            &partial_req.title,
+            &partial_req.sql_text,
+            partial_req.folder.as_ref().map(|o| o.as_deref()),
+            partial_req.pinned,
+        )
+        .unwrap();
+    assert_eq!(updated_preserve.id, created.id);
+    assert_eq!(updated_preserve.sql_text, "SELECT 4;");
+    assert_eq!(updated_preserve.folder.as_deref(), Some("QA6"));
+    assert!(updated_preserve.pinned);
+
+    // Explicit folder move & unpin
+    let move_req: SaveQueryRequest = serde_json::from_value(serde_json::json!({
+        "id": created.id,
+        "connId": conn_rec.id,
+        "title": "pinned-edge",
+        "sqlText": "SELECT 5;",
+        "folder": "Ops",
+        "pinned": false
+    }))
+    .unwrap();
+    let updated_moved = meta
+        .update_saved_query(
+            move_req.id.as_deref().unwrap(),
+            move_req.conn_id.as_deref(),
+            &move_req.title,
+            &move_req.sql_text,
+            move_req.folder.as_ref().map(|o| o.as_deref()),
+            move_req.pinned,
+        )
+        .unwrap();
+    assert_eq!(updated_moved.folder.as_deref(), Some("Ops"));
+    assert!(!updated_moved.pinned);
+
+    // Explicit folder clear (`folder: null`) while preserving pinned
+    let clear_req: SaveQueryRequest = serde_json::from_value(serde_json::json!({
+        "id": created.id,
+        "connId": conn_rec.id,
+        "title": "pinned-edge",
+        "sqlText": "SELECT 6;",
+        "folder": null
+    }))
+    .unwrap();
+    let updated_cleared = meta
+        .update_saved_query(
+            clear_req.id.as_deref().unwrap(),
+            clear_req.conn_id.as_deref(),
+            &clear_req.title,
+            &clear_req.sql_text,
+            clear_req.folder.as_ref().map(|o| o.as_deref()),
+            clear_req.pinned,
+        )
+        .unwrap();
+    assert_eq!(updated_cleared.folder, None);
+    assert!(!updated_cleared.pinned);
 }

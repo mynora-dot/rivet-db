@@ -376,17 +376,36 @@ impl MetaStore {
         })
     }
 
+    /// Updates an existing saved query in-place (R5-03 & R6-04).
+    /// - `folder: None` preserves existing folder; `Some(None)` clears folder to NULL;
+    ///   `Some(Some(val))` moves the query to `val`.
+    /// - `pinned: None` preserves existing pinned state; `Some(b)` explicitly sets/clears pinned.
     pub fn update_saved_query(
         &self,
         id: &str,
         connection_id: Option<&str>,
         title: &str,
         sql_text: &str,
-        folder: Option<&str>,
-        pinned: bool,
+        folder: Option<Option<&str>>,
+        pinned: Option<bool>,
     ) -> Result<SavedQueryRecord, StorageError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
+        let existing: SavedQueryRecord = conn
+            .query_row(
+                "SELECT id, connection_id, title, sql_text, folder, pinned, created_at, updated_at
+                 FROM saved_queries WHERE id = ?1",
+                params![id],
+                map_saved_query_row,
+            )
+            .map_err(|_| StorageError::NotFound(format!("saved query '{id}'")))?;
+
+        let next_folder: Option<&str> = match folder {
+            Some(explicit) => explicit,
+            None => existing.folder.as_deref(),
+        };
+        let next_pinned: bool = pinned.unwrap_or(existing.pinned);
+
         let updated = match connection_id {
             Some(cid) => conn.execute(
                 "UPDATE saved_queries
@@ -396,8 +415,8 @@ impl MetaStore {
                     id,
                     title,
                     sql_text,
-                    folder,
-                    if pinned { 1i64 } else { 0i64 },
+                    next_folder,
+                    if next_pinned { 1i64 } else { 0i64 },
                     now,
                     cid,
                 ],
@@ -410,8 +429,8 @@ impl MetaStore {
                     id,
                     title,
                     sql_text,
-                    folder,
-                    if pinned { 1i64 } else { 0i64 },
+                    next_folder,
+                    if next_pinned { 1i64 } else { 0i64 },
                     now,
                 ],
             )?,

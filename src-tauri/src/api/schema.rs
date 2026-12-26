@@ -121,7 +121,7 @@ pub fn compute_stable_schema_hash(engine: EngineKind, tables: &[TableMeta]) -> S
         EngineKind::Mysql => "mysql",
         EngineKind::Postgres => "postgres",
     };
-    feed(b"schema-v2");
+    feed(b"schema-v3");
     feed(prefix.as_bytes());
 
     for t in &sorted {
@@ -132,17 +132,10 @@ pub fn compute_stable_schema_hash(engine: EngineKind, tables: &[TableMeta]) -> S
             feed(c.data_type.as_bytes());
             feed(&[u8::from(c.nullable), u8::from(c.is_primary_key)]);
         }
-        let mut sorted_fks: Vec<&ForeignKeyMeta> = t.foreign_keys.iter().collect();
-        sorted_fks.sort_by(|a, b| {
-            a.from_column
-                .cmp(&b.from_column)
-                .then_with(|| a.to_table.cmp(&b.to_table))
-                .then_with(|| a.to_column.cmp(&b.to_column))
-        });
-        for fk in sorted_fks {
-            feed(fk.from_column.as_bytes());
-            feed(fk.to_table.as_bytes());
-            feed(fk.to_column.as_bytes());
+        let grouped_fks = crate::drivers::group_foreign_keys(&t.foreign_keys);
+        for fk in grouped_fks {
+            feed(b"fk");
+            feed(fk.canonical_key().as_bytes());
         }
     }
 
