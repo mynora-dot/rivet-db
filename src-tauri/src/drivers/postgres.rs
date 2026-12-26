@@ -704,12 +704,51 @@ pub fn pg_row_value_to_envelope_v2(
             })
         }
         "NUMERIC" => {
-            let v: BigDecimal = row
+            // PostgreSQL binary NUMERIC encodes base-10000 digits alongside an explicit 2-byte
+            // display scale (`dscale`) and special sign flags (NaN/+Inf/-Inf). Applying `dscale`
+            // removes base-10000 trailing padding zeros without losing any precision.
+            let mut wire_dscale: Option<u16> = None;
+            if raw.format() == sqlx::postgres::PgValueFormat::Binary {
+                if let Ok(bytes) = raw.as_bytes() {
+                    if bytes.len() >= 8 {
+                        let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+                        if sign == 0xC000 {
+                            return Ok(ValueEnvelopeV2::Float64 {
+                                text: "NaN".into(),
+                                special: Some(FloatSpecial::NaN),
+                                precision_unknown: false,
+                            });
+                        }
+                        if sign == 0xD000 {
+                            return Ok(ValueEnvelopeV2::Float64 {
+                                text: "Infinity".into(),
+                                special: Some(FloatSpecial::PositiveInfinity),
+                                precision_unknown: false,
+                            });
+                        }
+                        if sign == 0xF000 {
+                            return Ok(ValueEnvelopeV2::Float64 {
+                                text: "-Infinity".into(),
+                                special: Some(FloatSpecial::NegativeInfinity),
+                                precision_unknown: false,
+                            });
+                        }
+                        wire_dscale = Some(u16::from_be_bytes([bytes[6], bytes[7]]) & 0x3FFF);
+                    }
+                }
+            }
+            let raw_dec: BigDecimal = row
                 .try_get(idx)
                 .map_err(|e| DriverError::Internal(e.to_string()))?;
-            let scale = u16::try_from(v.fractional_digit_count().max(0)).ok();
+            let (final_dec, scale) = match wire_dscale {
+                Some(ds) => (raw_dec.with_scale(i64::from(ds)), Some(ds)),
+                None => {
+                    let s = u16::try_from(raw_dec.fractional_digit_count().max(0)).ok();
+                    (raw_dec, s)
+                }
+            };
             Ok(ValueEnvelopeV2::Decimal {
-                text: v.to_string(),
+                text: final_dec.to_string(),
                 precision: None,
                 scale,
             })

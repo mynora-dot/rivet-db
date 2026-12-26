@@ -136,27 +136,61 @@ async fn pg_cancel_rejects_closed_lease_and_runs_live_cancel_when_url_provided()
         .expect("schema snapshot");
     assert!(snap.schema_hash.starts_with("postgres-"));
 
-    // Confirm cancel on idle/active session returns clean CancelResult without corrupting pool
-    let res = driver
-        .cancel_backend(&lease, &target)
+    // Real active long-running query (`pg_sleep(5)`) cancelled mid-flight on same pinned physical session!
+    let driver = std::sync::Arc::new(driver);
+    let session = driver
+        .begin_query_session(&lease, "task-active-pg-sleep")
         .await
-        .expect("cancel_backend on owned session");
+        .expect("begin pinned PG session");
+    let active_target = session.cancel_target().clone();
+    let t0 = std::time::Instant::now();
+    let query_handle = tokio::spawn(async move {
+        session
+            .execute_readonly_stream("SELECT pg_sleep(5)", |_cols, _cells| Ok(()))
+            .await
+    });
+
+    // Give the query a short window to enter active sleep on the server, then signal pg_cancel_backend
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let res = driver
+        .cancel_backend(&lease, &active_target)
+        .await
+        .expect("cancel_backend on active pg_sleep");
     assert!(matches!(
         res.status,
         CancelStatus::Signaled | CancelStatus::AlreadyTerminal
     ));
 
+    let query_res = query_handle.await.expect("join query task");
+    assert!(
+        query_res.is_err(),
+        "active pg_sleep(5) MUST be aborted by pg_cancel_backend"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "pg_sleep(5) must abort well before 5s, elapsed={:?}",
+        t0.elapsed()
+    );
+
     let confirmed = driver
-        .confirm_backend_terminated(&lease, &target, Duration::from_secs(2))
+        .confirm_backend_terminated(&lease, &active_target, Duration::from_secs(2))
         .await
         .expect("confirm termination");
     assert!(confirmed.confirmed_terminated);
 
-    // Pool remains reusable after cancel
+    // Pool remains reusable and healthy after active query cancel & rollback
+    let (cols, rows) = driver
+        .execute_readonly_query(&lease, "SELECT 42::bigint AS answer")
+        .await
+        .expect("readonly query after cancel");
+    assert_eq!(cols, vec!["answer".to_string()]);
+    assert_eq!(rows.len(), 1);
+
     let ping = driver.ping(lease.clone()).await.expect("ping after cancel");
     assert!(ping
         .server_version
         .to_ascii_lowercase()
         .contains("postgres"));
     driver.disconnect(lease).await.expect("disconnect");
+    let _ = target;
 }

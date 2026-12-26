@@ -67,8 +67,9 @@ impl MysqlQuerySession {
             })
             .map_err(|e| DriverError::InvalidRequest(e.to_string()))?;
 
-        sqlx::query("START TRANSACTION READ ONLY")
-            .execute(&mut *self.conn)
+        // MySQL 8.x rejects `START TRANSACTION READ ONLY` in binary prepared statement protocol
+        // with error 1295 (HY000); execute via unprepared text protocol (`Executor::execute(&str)`).
+        sqlx::Executor::execute(&mut *self.conn, "START TRANSACTION READ ONLY")
             .await
             .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
 
@@ -331,10 +332,9 @@ impl MysqlDriver {
             ));
         }
 
-        // Safe fixed control command using verified u64 processlist_id
+        // Safe fixed control command using verified u64 processlist_id via unprepared text protocol
         let kill_sql = format!("KILL QUERY {}", target.processlist_id);
-        sqlx::query(&kill_sql)
-            .execute(&control_pool)
+        sqlx::Executor::execute(&control_pool, kill_sql.as_str())
             .await
             .map_err(|e| {
                 DriverError::CancelSignalFailed(redact_connection_error(&e.to_string()))
@@ -399,12 +399,10 @@ impl MysqlDriver {
 pub async fn reset_mysql_session_after_query(
     conn: &mut MySqlConnection,
 ) -> Result<(), DriverError> {
-    sqlx::query("ROLLBACK")
-        .execute(&mut *conn)
+    sqlx::Executor::execute(&mut *conn, "ROLLBACK")
         .await
         .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
-    sqlx::query("SET autocommit = 1")
-        .execute(&mut *conn)
+    sqlx::Executor::execute(&mut *conn, "SET autocommit = 1")
         .await
         .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
     Ok(())

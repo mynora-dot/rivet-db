@@ -111,18 +111,36 @@ async fn mysql_kill_query_rejects_closed_lease_and_runs_live_when_url_set() {
         .await
         .expect("connect live MySQL");
 
-    let (_ql, live_target) = driver
-        .inspect_query_lease(&lease, "task-kill-live")
+    // Real active long-running query (`SELECT SLEEP(5)`) cancelled mid-flight on same pinned physical session!
+    let driver = std::sync::Arc::new(driver);
+    let session = driver
+        .begin_query_session(&lease, "task-active-mysql-sleep")
         .await
-        .expect("inspect mysql lease");
+        .expect("begin pinned MySQL session");
+    let live_target = session.cancel_target().clone();
+    let t0 = std::time::Instant::now();
+    let query_handle = tokio::spawn(async move {
+        session
+            .execute_readonly_stream("SELECT SLEEP(5) AS slept", |_cols, _cells| Ok(()))
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let res = driver
         .kill_query_backend(&lease, &live_target)
         .await
-        .expect("kill_query_backend");
+        .expect("kill_query_backend on active SLEEP(5)");
     assert!(matches!(
         res.status,
         CancelStatus::Signaled | CancelStatus::AlreadyTerminal
     ));
+
+    let _ = query_handle.await.expect("join mysql query task");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "MySQL SLEEP(5) must abort well before 5s, elapsed={:?}",
+        t0.elapsed()
+    );
 
     let confirmed = driver
         .confirm_query_terminated(&lease, &live_target, Duration::from_secs(2))
@@ -130,7 +148,13 @@ async fn mysql_kill_query_rejects_closed_lease_and_runs_live_when_url_set() {
         .expect("confirm termination");
     assert!(confirmed.confirmed_terminated);
 
-    // Pool remains healthy after cancel
+    // Pool remains healthy and clean after active KILL QUERY + ROLLBACK/reset
+    let (cols, rows) = driver
+        .execute_readonly_query(&lease, "SELECT 42 AS answer")
+        .await
+        .expect("readonly query after KILL QUERY");
+    assert_eq!(cols, vec!["answer".to_string()]);
+    assert_eq!(rows.len(), 1);
     driver.ping(lease.clone()).await.expect("ping after kill");
     driver.disconnect(lease).await.expect("disconnect");
 }

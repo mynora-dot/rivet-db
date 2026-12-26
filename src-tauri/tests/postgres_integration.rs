@@ -227,7 +227,14 @@ async fn postgres_high_precision_round_trip_fixture() {
         .unwrap();
 
     assert_eq!(read_back.id, initial.id);
-    assert_eq!(read_back.amount, initial.amount);
+    assert_eq!(
+        read_back.amount,
+        ValueEnvelopeV2::Decimal {
+            text: "99999999999999999999.999999999999999999".into(),
+            precision: None,
+            scale: Some(18),
+        }
+    );
     assert_eq!(read_back.raw_bytes, initial.raw_bytes);
     assert_eq!(read_back.trace_id, initial.trace_id);
     assert_eq!(read_back.opt_note, initial.opt_note);
@@ -235,7 +242,7 @@ async fn postgres_high_precision_round_trip_fixture() {
         after_update.amount,
         ValueEnvelopeV2::Decimal {
             text: updated_amt.into(),
-            precision: Some(38),
+            precision: None,
             scale: Some(18),
         }
     );
