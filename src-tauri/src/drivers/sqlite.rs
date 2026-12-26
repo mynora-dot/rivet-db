@@ -570,11 +570,18 @@ impl RivetDriver for SqliteDriver {
                     })
                     .unwrap_or_default();
 
+                let count_sql = format!("SELECT COUNT(*) FROM \"{}\"", name.replace('"', "\"\""));
+                let row_count_estimate = conn
+                    .query_row(&count_sql, [], |r| r.get::<_, i64>(0))
+                    .ok()
+                    .and_then(|n| u64::try_from(n).ok());
+
                 tables.push(TableMeta {
                     schema: Some("main".into()),
                     name,
                     columns: cols,
                     foreign_keys,
+                    row_count_estimate,
                 });
             }
 

@@ -10,7 +10,6 @@ import {
   IconChevronRight,
   IconColumns,
   IconDatabase,
-  IconEdit,
   IconFileCode,
   IconFilter,
   IconGitCompare,
@@ -109,6 +108,204 @@ import { SpikeStreamSession, StreamMetrics } from './stream';
 import { TransferWizard } from './transfer/TransferWizard';
 import type { ImportRowError } from './transfer/types';
 import './styles.css';
+
+const isTauriRuntime =
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in (window as unknown as Record<string, unknown>);
+
+const BROWSER_PREVIEW_SCHEMA: SchemaSnapshotDto = {
+  connId: 'sqlite-default',
+  generation: 1,
+  schemaHash: 'preview-ecommerce-v1',
+  tables: [
+    {
+      schema: 'main',
+      name: 'orders',
+      rowCountEstimate: 6,
+      columns: [
+        { name: 'id', dataType: 'INTEGER', nullable: false, isPrimaryKey: true },
+        { name: 'snowflake_id', dataType: 'INTEGER', nullable: false, isPrimaryKey: false },
+        { name: 'order_no', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'user_id', dataType: 'INTEGER', nullable: false, isPrimaryKey: false },
+        { name: 'total_amount', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'status', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'coupon_code', dataType: 'TEXT', nullable: true, isPrimaryKey: false },
+        { name: 'metadata', dataType: 'TEXT', nullable: true, isPrimaryKey: false },
+        { name: 'version', dataType: 'INTEGER', nullable: false, isPrimaryKey: false },
+        { name: 'created_at', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+      ],
+      foreignKeys: [{ fromColumn: 'user_id', toTable: 'users', toColumn: 'id' }],
+    },
+    {
+      schema: 'main',
+      name: 'users',
+      rowCountEstimate: 5,
+      columns: [
+        { name: 'id', dataType: 'INTEGER', nullable: false, isPrimaryKey: true },
+        { name: 'username', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'email', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'phone', dataType: 'TEXT', nullable: true, isPrimaryKey: false },
+        { name: 'tier', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'balance', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'created_at', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+      ],
+      foreignKeys: [],
+    },
+    {
+      schema: 'main',
+      name: 'products',
+      rowCountEstimate: 4,
+      columns: [
+        { name: 'id', dataType: 'INTEGER', nullable: false, isPrimaryKey: true },
+        { name: 'sku', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'name', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'category', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'price', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'stock', dataType: 'INTEGER', nullable: false, isPrimaryKey: false },
+        { name: 'specs', dataType: 'TEXT', nullable: true, isPrimaryKey: false },
+      ],
+      foreignKeys: [],
+    },
+    {
+      schema: 'main',
+      name: 'order_items',
+      rowCountEstimate: 8,
+      columns: [
+        { name: 'id', dataType: 'INTEGER', nullable: false, isPrimaryKey: true },
+        { name: 'order_id', dataType: 'INTEGER', nullable: false, isPrimaryKey: false },
+        { name: 'product_id', dataType: 'INTEGER', nullable: false, isPrimaryKey: false },
+        { name: 'qty', dataType: 'INTEGER', nullable: false, isPrimaryKey: false },
+        { name: 'unit_price', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+      ],
+      foreignKeys: [
+        { fromColumn: 'order_id', toTable: 'orders', toColumn: 'id' },
+        { fromColumn: 'product_id', toTable: 'products', toColumn: 'id' },
+      ],
+    },
+  ],
+};
+
+const BROWSER_PREVIEW_ROWS: Record<string, { columns: string[]; rows: ValueEnvelopeV2[][] }> = {
+  orders: {
+    columns: [
+      'id',
+      'snowflake_id',
+      'order_no',
+      'user_id',
+      'total_amount',
+      'status',
+      'coupon_code',
+      'metadata',
+      'version',
+      'created_at',
+    ],
+    rows: [
+      [
+        { kind: 'int64', text: '1', signed: true },
+        { kind: 'int64', text: '1871549203847192576', signed: true },
+        { kind: 'text', text: 'ORD-2026-1001' },
+        { kind: 'int64', text: '101', signed: true },
+        { kind: 'decimal', text: '4398.00', precision: 10, scale: 2 },
+        { kind: 'text', text: 'PAID' },
+        { kind: 'text', text: 'WELCOME10' },
+        { kind: 'json', text: '{"channel":"macos","region":"cn-shanghai","express":true}', binary: false },
+        { kind: 'int64', text: '1', signed: true },
+        { kind: 'text', text: '2026-12-20 10:12:04' },
+      ],
+      [
+        { kind: 'int64', text: '2', signed: true },
+        { kind: 'int64', text: '1871549203847192577', signed: true },
+        { kind: 'text', text: 'ORD-2026-1002' },
+        { kind: 'int64', text: '102', signed: true },
+        { kind: 'decimal', text: '1299.00', precision: 10, scale: 2 },
+        { kind: 'text', text: 'SHIPPED' },
+        { kind: 'null', nullable: true },
+        { kind: 'json', text: '{"channel":"windows","carrier":"SF-Express"}', binary: false },
+        { kind: 'int64', text: '1', signed: true },
+        { kind: 'text', text: '2026-12-21 15:44:19' },
+      ],
+      [
+        { kind: 'int64', text: '3', signed: true },
+        { kind: 'int64', text: '1871549203847192578', signed: true },
+        { kind: 'text', text: 'ORD-2026-1003' },
+        { kind: 'int64', text: '104', signed: true },
+        { kind: 'decimal', text: '5698.00', precision: 10, scale: 2 },
+        { kind: 'text', text: 'SETTLED' },
+        { kind: 'text', text: 'VIP2026' },
+        { kind: 'json', text: '{"channel":"macos","invoice":true,"priority":"high"}', binary: false },
+        { kind: 'int64', text: '2', signed: true },
+        { kind: 'text', text: '2026-12-22 09:03:52' },
+      ],
+      [
+        { kind: 'int64', text: '4', signed: true },
+        { kind: 'int64', text: '1871549203847192579', signed: true },
+        { kind: 'text', text: 'ORD-2026-1004' },
+        { kind: 'int64', text: '103', signed: true },
+        { kind: 'decimal', text: '899.00', precision: 10, scale: 2 },
+        { kind: 'text', text: 'PENDING' },
+        { kind: 'null', nullable: true },
+        { kind: 'json', text: '{"channel":"web","retryCount":0}', binary: false },
+        { kind: 'int64', text: '1', signed: true },
+        { kind: 'text', text: '2026-12-23 19:27:10' },
+      ],
+      [
+        { kind: 'int64', text: '5', signed: true },
+        { kind: 'int64', text: '1871549203847192580', signed: true },
+        { kind: 'text', text: 'ORD-2026-1005' },
+        { kind: 'int64', text: '101', signed: true },
+        { kind: 'decimal', text: '2199.00', precision: 10, scale: 2 },
+        { kind: 'text', text: 'PAID' },
+        { kind: 'text', text: 'WINTER50' },
+        { kind: 'json', text: '{"channel":"macos","giftWrap":false}', binary: false },
+        { kind: 'int64', text: '1', signed: true },
+        { kind: 'text', text: '2026-12-24 11:51:33' },
+      ],
+      [
+        { kind: 'int64', text: '6', signed: true },
+        { kind: 'int64', text: '1871549203847192581', signed: true },
+        { kind: 'text', text: 'ORD-2026-1006' },
+        { kind: 'int64', text: '105', signed: true },
+        { kind: 'decimal', text: '899.00', precision: 10, scale: 2 },
+        { kind: 'text', text: 'REFUNDED' },
+        { kind: 'null', nullable: true },
+        { kind: 'json', text: '{"reason":"duplicate_order","refundedBy":"ops"}', binary: false },
+        { kind: 'int64', text: '1', signed: true },
+        { kind: 'text', text: '2026-12-25 16:08:21' },
+      ],
+    ],
+  },
+  users: {
+    columns: ['id', 'username', 'email', 'phone', 'tier', 'balance', 'created_at'],
+    rows: [
+      [
+        { kind: 'int64', text: '101', signed: true },
+        { kind: 'text', text: 'lin_chen' },
+        { kind: 'text', text: 'li***@acme.dev' },
+        { kind: 'text', text: '138****8001' },
+        { kind: 'text', text: 'VIP' },
+        { kind: 'decimal', text: '12840.50', precision: 10, scale: 2 },
+        { kind: 'text', text: '2026-09-12 09:20:00' },
+      ],
+      [
+        { kind: 'int64', text: '102', signed: true },
+        { kind: 'text', text: 'maya_wu' },
+        { kind: 'text', text: 'ma***@studio.io' },
+        { kind: 'text', text: '139****3344' },
+        { kind: 'text', text: 'PRO' },
+        { kind: 'decimal', text: '4920.00', precision: 10, scale: 2 },
+        { kind: 'text', text: '2026-10-03 14:05:11' },
+      ],
+      [
+        { kind: 'int64', text: '103', signed: true },
+        { kind: 'text', text: 'ethan_zhou' },
+        { kind: 'text', text: 'et***@cloud.cn' },
+        { kind: 'null', nullable: true },
+        { kind: 'text', text: 'STANDARD' },
+        { kind: 'decimal', text: '320.80', precision: 10, scale: 2 },
+        { kind: 'text', text: '2026-11-18 18:42:30' },
+      ],
+    ],
+  },
+};
 
 const DEFAULT_SPIKE_SQL =
   'SELECT id, snowflake_id, amount_val, payload FROM spike_records ORDER BY id ASC';
@@ -443,6 +640,32 @@ function GridTabPane({
         sql = `SELECT ${selectColumnsSql} FROM "${table.replace(/"/g, '""')}" ${whereClause} ORDER BY ${orderTerms.join(', ')} LIMIT ${limit} OFFSET ${offset}`;
       }
       setTabError(tab.id, null);
+
+      if (!isTauriRuntime) {
+        const preview = BROWSER_PREVIEW_ROWS[table] ?? BROWSER_PREVIEW_ROWS.orders!;
+        useWorkspaceStore.setState((s) => ({
+          tabs: {
+            ...s.tabs,
+            tabs: s.tabs.tabs.map((t) =>
+              t.id === tab.id
+                ? {
+                    ...t,
+                    result: {
+                      columns: preview.columns,
+                      rows: preview.rows,
+                      totalRows: preview.rows.length,
+                      totalChunks: 1,
+                      lastError: null,
+                      elapsedMs: 2,
+                    },
+                  }
+                : t,
+            ),
+          },
+        }));
+        endTaskStart(tab.id);
+        return;
+      }
 
       try {
         const res = await startQueryV1(
@@ -950,7 +1173,7 @@ function GridTabPane({
 
       {filterableColumns.length > 0 && (
         <form className="rv-where-bar" onSubmit={handleApplyWhere}>
-          <span className="rv-muted mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <span className="rv-where-label mono">
             <IconFilter size={12} />
             <span>WHERE</span>
           </span>
@@ -1011,6 +1234,7 @@ function GridTabPane({
         <DataGrid
           columns={tab.result.columns}
           columnMeta={tableMeta?.columns}
+          foreignKeys={tableMeta?.foreignKeys}
           pkCols={pkCols}
           rows={tab.result.rows}
           totalRows={tab.result.totalRows}
@@ -1036,6 +1260,7 @@ function GridTabPane({
             rowIndex={selectedRowIndex}
             columns={tab.result.columns}
             columnMeta={tableMeta?.columns}
+            foreignKeys={tableMeta?.foreignKeys}
             row={inspectedRow}
             stagedRow={inspectedStagedRow}
             onClose={() => setInspectorOpen(false)}
@@ -1047,7 +1272,7 @@ function GridTabPane({
       {stagedChangeCount > 0 && (
         <div className="rv-staging-bar">
           <span className="rv-staging-badge">
-            <IconEdit size={13} />
+            <span className="rv-staging-dot" />
             <span>
               {stagedCounts.editedCells > 0 && `${stagedCounts.editedCells} 处修改`}
               {stagedCounts.editedCells > 0 && stagedCounts.deletedRows > 0 && ' · '}
@@ -1380,6 +1605,12 @@ function App() {
     } catch {
       // Ignore restricted storage environments
     }
+    if (!isTauriRuntime) {
+      setSchemasByConnId({ 'sqlite-default': BROWSER_PREVIEW_SCHEMA });
+      setSecurityNotice('浏览器 UI 预览模式（完整数据库能力请通过 Tauri 桌面端启动）');
+      return;
+    }
+
     void refreshSavedQueries();
     getSpikeDatasetInfo()
       .then(setDataset)
@@ -1547,12 +1778,14 @@ function App() {
       kind: 'sql',
       title: 'SQL 查询',
       connId,
-      sqlText: 'SELECT id, snowflake_id, amount_val\nFROM spike_records\nORDER BY id ASC\nLIMIT 100;',
+      sqlText:
+        'SELECT o.id, o.snowflake_id, o.order_no, u.username, o.total_amount, o.status\nFROM orders o\nJOIN users u ON u.id = o.user_id\nORDER BY o.id ASC\nLIMIT 100;',
     });
   }, [activeConn?.id, openTab]);
 
   return (
-    <div className="rv-app">
+    <div className={`rv-app ${activeConn?.environment === 'PROD' ? 'is-prod' : ''}`}>
+      <div className="rv-prod-accent-line" />
       {/* Titlebar (44px) */}
       <header className="rv-titlebar">
         <div className="rv-titlebar-left">
@@ -1564,7 +1797,7 @@ function App() {
           {activeConn && (
             <div className="rv-conn-breadcrumb">
               <span className={`rv-env-dot ${envClass}`} />
-              <span className="rv-truncate" title={activeConn.database}>
+              <span className="rv-truncate" style={{ color: 'var(--text-primary)', fontWeight: 500 }} title={activeConn.database}>
                 {activeConn.name}
               </span>
               <span className={`rv-env-tag mono ${envClass}`}>{activeConn.environment}</span>
@@ -1572,12 +1805,12 @@ function App() {
                 isProdUnlocked ? (
                   <button
                     type="button"
-                    className="rv-lock-chip is-unlocked is-clickable mono"
+                    className="rv-lock-chip is-temp-unlocked is-clickable mono"
                     onClick={handleRelockProd}
-                    title="点击立即复锁为只读"
+                    title="临时写入已解锁；点击立即复锁为只读"
                   >
                     <IconUnlock size={11} />
-                    <span>UNLOCKED · 复锁</span>
+                    <span>临时解锁 · 复锁</span>
                   </button>
                 ) : (
                   <button
@@ -1587,13 +1820,13 @@ function App() {
                     title="生产只读保护已启用；点击申请临时解锁"
                   >
                     <IconLock size={11} />
-                    <span>RO · 解锁</span>
+                    <span>只读保护</span>
                   </button>
                 )
               ) : (
                 <span className={`rv-lock-chip mono ${effectiveReadOnly ? 'is-ro' : 'is-unlocked'}`}>
                   {effectiveReadOnly ? <IconLock size={11} /> : <IconUnlock size={11} />}
-                  <span>{effectiveReadOnly ? 'RO' : 'RW'}</span>
+                  <span>{effectiveReadOnly ? '只读' : '可读写'}</span>
                 </span>
               )}
             </div>
@@ -1650,7 +1883,13 @@ function App() {
             className={`rv-rail-btn ${railPanel === 'saved' ? 'is-active' : ''}`}
             onClick={() => {
               setRailPanel('saved');
-              void refreshSavedQueries();
+              if (!isTauriRuntime) {
+      setSchemasByConnId({ 'sqlite-default': BROWSER_PREVIEW_SCHEMA });
+      setSecurityNotice('浏览器 UI 预览模式（完整数据库能力请通过 Tauri 桌面端启动）');
+      return;
+    }
+
+    void refreshSavedQueries();
             }}
             title="已保存的查询"
           >
@@ -1694,21 +1933,6 @@ function App() {
           </button>
           <button
             type="button"
-            className="rv-rail-btn"
-            onClick={() =>
-              openTab({
-                kind: 'schema',
-                title: `结构 · ${activeTab?.tableName ?? activeConnTables[0] ?? 'spike_records'}`,
-                connId: activeConn?.id ?? 'sqlite-default',
-                tableName: activeTab?.tableName ?? activeConnTables[0] ?? 'spike_records',
-              })
-            }
-            title="表结构设计器"
-          >
-            <IconColumns size={16} />
-          </button>
-          <button
-            type="button"
             className={`rv-rail-btn ${activeTab?.kind === 'redis' ? 'is-active' : ''}`}
             onClick={() =>
               openTab({
@@ -1721,6 +1945,7 @@ function App() {
           >
             <IconLayers size={16} />
           </button>
+          <div className="rv-rail-spacer" />
           <button
             type="button"
             className="rv-rail-btn"
@@ -1728,21 +1953,6 @@ function App() {
             title="AI SQL 助手（Schema-Only）"
           >
             <IconSparkles size={16} />
-          </button>
-          <div className="rv-rail-spacer" />
-          <button
-            type="button"
-            className={`rv-rail-btn ${activeTab?.kind === 'spike1' ? 'is-active' : ''}`}
-            onClick={() =>
-              openTab({
-                kind: 'spike1',
-                title: 'Spike 1 流式诊断',
-                connId: 'sqlite-default',
-              })
-            }
-            title="Spike 1 100k 流式背压诊断"
-          >
-            <IconActivity size={16} />
           </button>
         </nav>
 
@@ -1877,48 +2087,64 @@ function App() {
                             </div>
                           )
                         ) : (
-                          connTables.map((tbl) => {
-                            const isActiveTbl =
-                              activeTab?.kind === 'grid' &&
-                              activeTab.connId === conn.id &&
-                              activeTab.tableName === tbl.name;
-                            return (
-                              <div
-                                key={`${conn.id}-${tbl.name}`}
-                                className={`rv-tree-table-row ${isActiveTbl ? 'is-active' : ''}`}
-                                onClick={() =>
-                                  openTab({
-                                    kind: 'grid',
-                                    title: tbl.name,
-                                    connId: conn.id,
-                                    tableName: tbl.name,
-                                  })
-                                }
-                              >
-                                <IconTable size={12} />
-                                <span className="rv-truncate mono">{tbl.name}</span>
-                                <span className="rv-tree-table-meta">
-                                  <span className="rv-tree-col-count mono">{tbl.columns.length}c</span>
-                                  <button
-                                    type="button"
-                                    className="rv-icon-btn-xs rv-tree-hover-btn"
-                                    title={`设计 ${tbl.name} 表结构`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      openTab({
-                                        kind: 'schema',
-                                        title: `结构 · ${tbl.name}`,
-                                        connId: conn.id,
-                                        tableName: tbl.name,
-                                      });
-                                    }}
-                                  >
-                                    <IconColumns size={11} />
-                                  </button>
-                                </span>
-                              </div>
-                            );
-                          })
+                          <>
+                            <div className="rv-tree-db-row">
+                              <IconDatabase size={12} />
+                              <span className="rv-truncate mono">
+                                {connTables[0]?.schema || 'main'}
+                              </span>
+                            </div>
+                            <div className="rv-tree-section-row">
+                              <span>TABLES</span>
+                              <span className="mono">{connTables.length}</span>
+                            </div>
+                            {connTables.map((tbl) => {
+                              const isActiveTbl =
+                                activeTab?.kind === 'grid' &&
+                                activeTab.connId === conn.id &&
+                                activeTab.tableName === tbl.name;
+                              const rowCountLabel =
+                                typeof tbl.rowCountEstimate === 'number'
+                                  ? tbl.rowCountEstimate.toLocaleString()
+                                  : `${tbl.columns.length} 列`;
+                              return (
+                                <div
+                                  key={`${conn.id}-${tbl.name}`}
+                                  className={`rv-tree-table-row ${isActiveTbl ? 'is-active' : ''}`}
+                                  onClick={() =>
+                                    openTab({
+                                      kind: 'grid',
+                                      title: tbl.name,
+                                      connId: conn.id,
+                                      tableName: tbl.name,
+                                    })
+                                  }
+                                >
+                                  <IconTable size={12} />
+                                  <span className="rv-truncate mono">{tbl.name}</span>
+                                  <span className="rv-tree-table-meta">
+                                    <span className="rv-tree-col-count mono">{rowCountLabel}</span>
+                                    <button
+                                      type="button"
+                                      className="rv-icon-btn-xs rv-tree-hover-btn"
+                                      title={`设计 ${tbl.name} 表结构`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openTab({
+                                          kind: 'schema',
+                                          title: `结构 · ${tbl.name}`,
+                                          connId: conn.id,
+                                          tableName: tbl.name,
+                                        });
+                                      }}
+                                    >
+                                      <IconColumns size={11} />
+                                    </button>
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </>
                         ))}
                     </div>
                   );
@@ -1969,7 +2195,13 @@ function App() {
                             void deleteSavedQuery(sq.id)
                               .then(() => {
                                 toast.info(`已删除查询「${sq.title}」`);
-                                void refreshSavedQueries();
+                                if (!isTauriRuntime) {
+      setSchemasByConnId({ 'sqlite-default': BROWSER_PREVIEW_SCHEMA });
+      setSecurityNotice('浏览器 UI 预览模式（完整数据库能力请通过 Tauri 桌面端启动）');
+      return;
+    }
+
+    void refreshSavedQueries();
                               })
                               .catch((err) => toast.error(`删除失败: ${formatIpcError(err)}`));
                           }}
@@ -2033,13 +2265,15 @@ function App() {
             {tabs.map((tab) => {
               const isActive = activeTab?.id === tab.id;
               const isDirty = (dirtyTabs[tab.id] ?? 0) > 0;
+              const tabConn = connectionsById[tab.connId];
+              const isProdTab = tabConn?.environment === 'PROD';
               return (
                 <div
                   key={tab.id}
                   data-tab-id={tab.id}
                   role="tab"
                   aria-selected={isActive}
-                  className={`rv-tab ${isActive ? 'is-active' : ''}`}
+                  className={`rv-tab ${isActive ? 'is-active' : ''} ${isProdTab ? 'is-prod-tab' : ''}`}
                   onClick={() => setActiveTab(tab.id)}
                 >
                   <span style={{ color: 'var(--text-muted)', display: 'inline-flex', flexShrink: 0 }}>
@@ -2075,6 +2309,15 @@ function App() {
                 </div>
               );
             })}
+            <button
+              type="button"
+              className="rv-tab-add-btn"
+              onClick={openNewSqlTab}
+              title="新建 SQL 查询标签页 (Ctrl+T)"
+              aria-label="新建标签页"
+            >
+              <IconPlus size={13} />
+            </button>
           </div>
 
           <div className="rv-pane">
@@ -2216,13 +2459,29 @@ function App() {
 
       {/* Statusbar (24px) */}
       <footer className="rv-statusbar mono">
-        <span className="rv-truncate">
-          {activeConn ? `${activeConn.engine.toUpperCase()} · ${activeConn.database}` : '无活动连接'}
+        <span className="rv-truncate" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+          {activeConn ? (
+            <>
+              <span className={`rv-env-dot ${envClass}`} />
+              <span>{activeConn.name}</span>
+              <span style={{ opacity: 0.45 }}>·</span>
+              <span>{activeConn.engine.toUpperCase()}</span>
+              <span style={{ opacity: 0.45 }}>·</span>
+              <span>{effectiveReadOnly ? '只读保护' : '可读写'}</span>
+            </>
+          ) : (
+            '无活动连接'
+          )}
           {lastSecurityNotice ? ` · ${lastSecurityNotice}` : ''}
         </span>
-        <span style={{ flexShrink: 0 }}>
-          Gen #{activeGen} · {effectiveReadOnly ? 'ReadOnly' : 'Writable'} ·{' '}
-          {activeTask ? `Task ${activeTask.status}` : 'Idle'}
+        <span style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+          {activeTab && activeTab.result.rows.length > 0 && (
+            <span>{activeTab.result.rows.length.toLocaleString()} 行</span>
+          )}
+          {activeTab && activeTab.result.elapsedMs > 0 && (
+            <span>{activeTab.result.elapsedMs} ms</span>
+          )}
+          <span>{activeTask?.status === 'Running' ? '查询执行中...' : '就绪'}</span>
         </span>
       </footer>
 

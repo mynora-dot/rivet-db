@@ -1,5 +1,6 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
+  IconCpu,
   IconFileCode,
   IconHistory,
   IconLock,
@@ -115,7 +116,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   onOpenAiAssistant,
 }) => {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
-  const [subTab, setSubTab] = useState<'results' | 'history'>('results');
+  const [subTab, setSubTab] = useState<'results' | 'explain' | 'history'>('results');
   const [editorHeight, setEditorHeight] = useState(190);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [showSaveBar, setShowSaveBar] = useState(false);
@@ -145,15 +146,17 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
   const highlightedNodes = useMemo(() => renderHighlightedSql(tab.sqlText), [tab.sqlText]);
 
-  const executeQuery = useCallback(async () => {
-    const sql = tab.sqlText.trim();
-    if (!sql) return;
+  const executeQuery = useCallback(
+    async (sqlOverride?: string, targetSubTab: 'results' | 'explain' = 'results') => {
+      const sql = (sqlOverride ?? tab.sqlText).trim();
+      if (!sql) return;
 
-    const redacted = redactSqlForHistory(sql);
-    if (!beginTaskStart(tab.id)) return;
-    setTabError(tab.id, null);
-    setSubTab('results');
-    const t0 = performance.now();
+      const redacted = redactSqlForHistory(sql);
+      if (!beginTaskStart(tab.id)) return;
+      setTabError(tab.id, null);
+      const isExplainSql = /^EXPLAIN\b/i.test(sql);
+      setSubTab(isExplainSql ? 'explain' : targetSubTab);
+      const t0 = performance.now();
 
     const finalizeEvent = (event: import('../ipc/query_v1').QueryStreamEventV1) => {
       if (event.event === 'chunk') {
@@ -293,6 +296,45 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     }
   }, [executeQuery, executeSignal, isRunning]);
 
+  const explainPlanSteps = useMemo(() => {
+    const detailIdx = tab.result.columns.findIndex((c) => c.toLowerCase() === 'detail');
+    if (detailIdx < 0) {
+      // Fallback: if single-column EXPLAIN text (e.g. Postgres EXPLAIN)
+      if (
+        tab.result.columns.length === 1 &&
+        tab.result.columns[0]?.toLowerCase().includes('plan')
+      ) {
+        return tab.result.rows.map((r, idx) => {
+          const text = r[0] && 'text' in r[0] ? r[0].text : '';
+          return {
+            step: idx + 1,
+            detail: text,
+            usesIndex: /index/i.test(text),
+            isFullScan: /seq scan|\bscan\b/i.test(text) && !/index/i.test(text),
+          };
+        });
+      }
+      return [];
+    }
+    return tab.result.rows.map((r, idx) => {
+      const detailCell = r[detailIdx];
+      const text = detailCell && 'text' in detailCell ? detailCell.text : '';
+      return {
+        step: idx + 1,
+        detail: text,
+        usesIndex: /using\s+(?:covering\s+)?index|search\b/i.test(text),
+        isFullScan: /\bscan\b/i.test(text) && !/using\s+(?:covering\s+)?index/i.test(text),
+      };
+    });
+  }, [tab.result.columns, tab.result.rows]);
+
+  const handleRunExplain = () => {
+    const raw = tab.sqlText.trim().replace(/;+\s*$/, '');
+    if (!raw) return;
+    const explainSql = /^EXPLAIN\b/i.test(raw) ? raw : `EXPLAIN QUERY PLAN ${raw}`;
+    void executeQuery(explainSql, 'explain');
+  };
+
   return (
     <div className="rv-sql-workspace">
       <div className="rv-sql-toolbar">
@@ -306,6 +348,16 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           >
             <IconPlay size={12} />
             <span>运行</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={isRunning}
+            title="分析当前 SQL 的 EXPLAIN QUERY PLAN 执行计划"
+            onClick={handleRunExplain}
+          >
+            <IconCpu size={13} />
+            <span>EXPLAIN</span>
           </button>
           {isRunning && (
             <button
@@ -510,17 +562,27 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           </button>
           <button
             type="button"
+            className={`rv-seg-btn ${subTab === 'explain' ? 'is-active' : ''}`}
+            onClick={() => setSubTab('explain')}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <IconCpu size={12} />
+              EXPLAIN 执行计划 ({explainPlanSteps.length})
+            </span>
+          </button>
+          <button
+            type="button"
             className={`rv-seg-btn ${subTab === 'history' ? 'is-active' : ''}`}
             onClick={() => setSubTab('history')}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
               <IconHistory size={12} />
-              脱敏历史 ({history.length})
+              消息与历史 ({history.length})
             </span>
           </button>
         </div>
         <span className="rv-muted mono" style={{ fontSize: 11 }}>
-          快捷键：Ctrl+Enter 运行
+          Ctrl+Enter 运行 · EXPLAIN 分析扫描方式
         </span>
       </div>
 
@@ -542,6 +604,38 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             onChangePageSize={handlePageSizeChange}
             onRefresh={() => void executeQuery()}
           />
+        ) : subTab === 'explain' ? (
+          <div className="rv-explain-list">
+            {explainPlanSteps.length === 0 ? (
+              <div className="rv-grid-empty">
+                <IconCpu size={22} />
+                <span>点击上方「EXPLAIN」按钮或执行 EXPLAIN QUERY PLAN 查看可视化执行计划</span>
+                <button type="button" className="btn" onClick={handleRunExplain} disabled={isRunning}>
+                  立即分析当前 SQL
+                </button>
+              </div>
+            ) : (
+              explainPlanSteps.map((s) => (
+                <div key={s.step} className="rv-explain-card">
+                  <div className="rv-explain-head">
+                    <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                      Step #{s.step}
+                    </span>
+                    <span
+                      className={`rv-explain-badge mono ${
+                        s.usesIndex ? 'is-index' : s.isFullScan ? 'is-scan' : 'is-info'
+                      }`}
+                    >
+                      {s.usesIndex ? 'INDEX / SEARCH' : s.isFullScan ? 'FULL TABLE SCAN' : 'PLAN STEP'}
+                    </span>
+                  </div>
+                  <div className="mono" style={{ fontSize: 12, color: 'var(--text-primary)' }}>
+                    {s.detail}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
         ) : (
           <div className="rv-history-list">
             {history.length === 0 ? (

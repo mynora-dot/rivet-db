@@ -394,6 +394,7 @@ fn t4_02_schema_diff_same_engine_vs_cross_engine_report_only() {
                     },
                 ],
                 foreign_keys: vec![],
+                row_count_estimate: None,
             },
             TableMeta {
                 schema: None,
@@ -421,6 +422,7 @@ fn t4_02_schema_diff_same_engine_vs_cross_engine_report_only() {
                     on_update: None,
                     on_delete: None,
                 }],
+                row_count_estimate: None,
             },
         ],
     };
@@ -448,6 +450,7 @@ fn t4_02_schema_diff_same_engine_vs_cross_engine_report_only() {
                     },
                 ],
                 foreign_keys: vec![],
+                row_count_estimate: None,
             },
             TableMeta {
                 schema: None,
@@ -459,6 +462,7 @@ fn t4_02_schema_diff_same_engine_vs_cross_engine_report_only() {
                     is_primary_key: true,
                 }],
                 foreign_keys: vec![],
+                row_count_estimate: None,
             },
         ],
     };

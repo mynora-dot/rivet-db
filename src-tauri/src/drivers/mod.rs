@@ -233,6 +233,9 @@ pub struct TableMeta {
     pub columns: Vec<ColumnMeta>,
     #[serde(default)]
     pub foreign_keys: Vec<ForeignKeyMeta>,
+    /// Approximate or exact row count for sidebar display (never included in `schema_hash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_count_estimate: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

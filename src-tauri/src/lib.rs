@@ -20,7 +20,7 @@ use crate::protocol::SPIKE_DATASET_ROWS;
 use crate::security::capability::{CapabilityStore, InMemoryCapabilityStore};
 use crate::security::keyring::{CredentialStore, OsKeyringStore};
 use crate::security::masking::DefaultMaskingPolicy;
-use crate::sqlite::ensure_spike_dataset;
+use crate::sqlite::{ensure_sample_ecommerce_tables, ensure_spike_dataset};
 use crate::storage::audit_store::SqliteAuditStore;
 use crate::storage::meta::{Environment, MetaStore, NewConnectionRecord};
 use crate::storage::paths::ScopedFileRegistry;
@@ -42,6 +42,7 @@ pub fn run() {
             let db_path = base_dir.join("spike_100k.db");
             ensure_spike_dataset(&db_path, SPIKE_DATASET_ROWS)
                 .expect("failed to initialize Spike 1 100k-row SQLite dataset");
+            let _ = ensure_sample_ecommerce_tables(&db_path);
 
             let meta_db_path = base_dir.join("rivet_meta.db");
             let meta_store =
@@ -76,7 +77,7 @@ pub fn run() {
             let _ = meta_store.ensure_connection_with_id(
                 "sqlite-default",
                 NewConnectionRecord {
-                    name: "sample_ecommerce.db (Spike 100k)".into(),
+                    name: "sample_ecommerce.db".into(),
                     engine: EngineKind::Sqlite,
                     environment: Environment::Dev,
                     group_name: None,

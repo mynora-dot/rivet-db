@@ -48,6 +48,92 @@ pub fn ensure_spike_dataset(db_path: &Path, row_count: i64) -> Result<i64, rusql
     Ok(row_count)
 }
 
+/// Idempotently seeds realistic e-commerce sample tables (`users`, `products`, `orders`, `order_items`)
+/// alongside `spike_records` for the desktop out-of-box experience (ER diagram, FK icons,
+/// 19-digit Snowflake IDs, JSON payloads, NULL badges, PII masking, and versioned optimistic edits).
+/// Never modifies `spike_records` or affects isolated Spike 1 unit/integration test databases.
+pub fn ensure_sample_ecommerce_tables(db_path: &Path) -> Result<(), rusqlite::Error> {
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE IF NOT EXISTS users (
+             id INTEGER PRIMARY KEY,
+             username TEXT NOT NULL,
+             email TEXT NOT NULL,
+             phone TEXT,
+             tier TEXT NOT NULL DEFAULT 'STANDARD',
+             balance TEXT NOT NULL DEFAULT '0.00',
+             active INTEGER NOT NULL DEFAULT 1,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS products (
+             id INTEGER PRIMARY KEY,
+             sku TEXT NOT NULL,
+             name TEXT NOT NULL,
+             category TEXT NOT NULL,
+             price TEXT NOT NULL,
+             stock INTEGER NOT NULL DEFAULT 0,
+             specs TEXT
+         );
+         CREATE TABLE IF NOT EXISTS orders (
+             id INTEGER PRIMARY KEY,
+             snowflake_id INTEGER NOT NULL,
+             order_no TEXT NOT NULL,
+             user_id INTEGER NOT NULL REFERENCES users(id),
+             total_amount TEXT NOT NULL,
+             status TEXT NOT NULL,
+             coupon_code TEXT,
+             metadata TEXT,
+             version INTEGER NOT NULL DEFAULT 1,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS order_items (
+             id INTEGER PRIMARY KEY,
+             order_id INTEGER NOT NULL REFERENCES orders(id),
+             product_id INTEGER NOT NULL REFERENCES products(id),
+             qty INTEGER NOT NULL,
+             unit_price TEXT NOT NULL
+         );",
+    )?;
+
+    let user_count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+    if user_count == 0 {
+        conn.execute_batch(
+            "INSERT INTO users (id, username, email, phone, tier, balance, active, created_at) VALUES
+             (101, 'lin_chen', 'lin.chen@acme.dev', '13800138001', 'VIP', '12840.50', 1, '2026-09-12 09:20:00'),
+             (102, 'maya_wu', 'maya.wu@studio.io', '13911223344', 'PRO', '4920.00', 1, '2026-10-03 14:05:11'),
+             (103, 'ethan_zhou', 'ethan.zhou@cloud.cn', NULL, 'STANDARD', '320.80', 1, '2026-11-18 18:42:30'),
+             (104, 'claire_xu', 'claire.xu@rivet.dev', '13699887766', 'VIP', '29100.00', 1, '2026-12-01 08:15:44'),
+             (105, 'david_sun', 'david.sun@ops.net', '13755664433', 'STANDARD', '0.00', 0, '2026-12-19 21:00:05');
+
+             INSERT INTO products (id, sku, name, category, price, stock, specs) VALUES
+             (201, 'RV-KB-01', 'Rivet Mechanical 75% Keyboard', 'Hardware', '899.00', 42, '{\"switch\":\"tactile\",\"layout\":\"ANSI\",\"wireless\":true}'),
+             (202, 'RV-MN-04', 'UltraSharp 27 4K Studio Display', 'Display', '3499.00', 18, '{\"panel\":\"IPS Black\",\"ppi\":163,\"usbC\":\"96W\"}'),
+             (203, 'RV-DK-09', 'Thunderbolt 4 Pro Dock', 'Accessory', '1299.00', 65, '{\"ports\":11,\"ethernet\":\"2.5GbE\"}'),
+             (204, 'RV-CH-02', 'Ergonomic Mesh Task Chair', 'Workspace', '2199.00', 9, '{\"lumbar\":\"dynamic\",\"warrantyYears\":5}');
+
+             INSERT INTO orders (id, snowflake_id, order_no, user_id, total_amount, status, coupon_code, metadata, version, created_at) VALUES
+             (1, 1871549203847192576, 'ORD-2026-1001', 101, '4398.00', 'PAID', 'WELCOME10', '{\"channel\":\"macos\",\"region\":\"cn-shanghai\",\"express\":true}', 1, '2026-12-20 10:12:04'),
+             (2, 1871549203847192577, 'ORD-2026-1002', 102, '1299.00', 'SHIPPED', NULL, '{\"channel\":\"windows\",\"carrier\":\"SF-Express\"}', 1, '2026-12-21 15:44:19'),
+             (3, 1871549203847192578, 'ORD-2026-1003', 104, '5698.00', 'SETTLED', 'VIP2026', '{\"channel\":\"macos\",\"invoice\":true,\"priority\":\"high\"}', 2, '2026-12-22 09:03:52'),
+             (4, 1871549203847192579, 'ORD-2026-1004', 103, '899.00', 'PENDING', NULL, '{\"channel\":\"web\",\"retryCount\":0}', 1, '2026-12-23 19:27:10'),
+             (5, 1871549203847192580, 'ORD-2026-1005', 101, '2199.00', 'PAID', 'WINTER50', '{\"channel\":\"macos\",\"giftWrap\":false}', 1, '2026-12-24 11:51:33'),
+             (6, 1871549203847192581, 'ORD-2026-1006', 105, '899.00', 'REFUNDED', NULL, '{\"reason\":\"duplicate_order\",\"refundedBy\":\"ops\"}', 1, '2026-12-25 16:08:21');
+
+             INSERT INTO order_items (id, order_id, product_id, qty, unit_price) VALUES
+             (1, 1, 201, 1, '899.00'),
+             (2, 1, 202, 1, '3499.00'),
+             (3, 2, 203, 1, '1299.00'),
+             (4, 3, 202, 1, '3499.00'),
+             (5, 3, 204, 1, '2199.00'),
+             (6, 4, 201, 1, '899.00'),
+             (7, 5, 204, 1, '2199.00'),
+             (8, 6, 201, 1, '899.00');",
+        )?;
+    }
+    Ok(())
+}
+
 /// Opens a dedicated, strictly read-only SQLite connection meant to stay confined
 /// to a single worker OS thread (respecting `rusqlite::Connection`'s `!Sync` contract).
 pub fn open_readonly_worker_conn(db_path: &Path) -> Result<Connection, rusqlite::Error> {

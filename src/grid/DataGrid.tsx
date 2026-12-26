@@ -8,6 +8,7 @@ import {
   IconChevronRight,
   IconCopy,
   IconKey,
+  IconLink,
   IconPanelRight,
   IconRefresh,
   IconSearch,
@@ -15,7 +16,7 @@ import {
 } from '../components/Icons';
 import { CustomSelect } from '../components/Select';
 import { toast } from '../components/Toast';
-import type { SchemaColumnDto, ValueEnvelopeV2 } from '../ipc/query_v1';
+import type { ForeignKeyMetaDto, SchemaColumnDto, ValueEnvelopeV2 } from '../ipc/query_v1';
 import { buildGridColumns, GRID_FEATURES, type GridFeatures, type GridRowRecord } from './columns';
 import {
   ALLOWED_PAGE_SIZES,
@@ -29,6 +30,7 @@ import { buildRowPkIdentity, type StagedRowSnapshot } from './staging';
 export interface DataGridProps {
   columns: string[];
   columnMeta?: SchemaColumnDto[];
+  foreignKeys?: ForeignKeyMetaDto[];
   pkCols?: string[];
   rows: ValueEnvelopeV2[][];
   totalRows: number;
@@ -55,16 +57,27 @@ const COL_MIN_WIDTH = 152;
 function compactTypeName(dataType: string): string {
   const up = dataType.trim().toUpperCase();
   if (!up) return '';
-  if (up.startsWith('INTEGER') || up === 'INT' || up === 'BIGINT') return up.slice(0, 6);
+  if (up === 'INTEGER' || up === 'INT') return 'INT';
+  if (up.startsWith('BIGINT')) return 'BIGINT';
+  if (up.startsWith('SMALLINT') || up.startsWith('TINYINT')) return up.slice(0, 5);
   if (up.startsWith('CHARACTER VARYING') || up.startsWith('VARCHAR')) return 'VARCHAR';
   if (up.startsWith('TIMESTAMP')) return 'TIMESTMP';
   if (up.startsWith('NUMERIC') || up.startsWith('DECIMAL')) return 'DECIMAL';
   return up.slice(0, 8);
 }
 
+function columnMinWidth(colName: string): number {
+  const lower = colName.toLowerCase();
+  if (lower === 'id' || lower === 'version' || lower === 'qty' || lower === 'stock') return 92;
+  if (lower.includes('snowflake') || lower.includes('metadata') || lower.includes('specs')) return 196;
+  if (lower.includes('created_at') || lower.includes('email') || lower.includes('order_no')) return 168;
+  return COL_MIN_WIDTH;
+}
+
 export const DataGrid: React.FC<DataGridProps> = ({
   columns,
   columnMeta,
+  foreignKeys,
   pkCols = ['id'],
   rows,
   totalRows,
@@ -99,6 +112,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
     }
     return map;
   }, [columnMeta]);
+
+  const fkByColumn = useMemo(() => {
+    const map = new Map<string, ForeignKeyMetaDto>();
+    for (const fk of foreignKeys ?? []) {
+      if (!map.has(fk.fromColumn)) {
+        map.set(fk.fromColumn, fk);
+      }
+    }
+    return map;
+  }, [foreignKeys]);
 
   const records = useMemo<GridRowRecord[]>(() => {
     const q = filterText.trim().toLowerCase();
@@ -143,10 +166,15 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
   const virtualItems = rowVirtualizer.getVirtualItems();
   const totalHeight = rowVirtualizer.getTotalSize();
-  const gridTemplateColumns = useMemo(() => {
-    const colCount = Math.max(columns.length, 1);
-    return `62px repeat(${colCount}, minmax(${COL_MIN_WIDTH}px, 1fr))`;
-  }, [columns.length]);
+  const { gridTemplateColumns, totalMinWidth } = useMemo(() => {
+    if (columns.length === 0) {
+      return { gridTemplateColumns: `62px minmax(${COL_MIN_WIDTH}px, 1fr)`, totalMinWidth: 62 + COL_MIN_WIDTH };
+    }
+    const widths = columns.map(columnMinWidth);
+    const tracks = widths.map((w) => `minmax(${w}px, 1fr)`).join(' ');
+    const sum = widths.reduce((acc, w) => acc + w, 62);
+    return { gridTemplateColumns: `62px ${tracks}`, totalMinWidth: sum };
+  }, [columns]);
 
   const handleHeaderClick = (colName: string) => {
     if (!onSortChange) return;
@@ -239,7 +267,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       <div ref={scrollRef} className="rv-grid-viewport" role="grid" aria-rowcount={tableRows.length}>
         <div
           className="rv-grid-inner"
-          style={{ minWidth: `${62 + Math.max(columns.length, 1) * COL_MIN_WIDTH}px` }}
+          style={{ minWidth: `${totalMinWidth}px` }}
         >
           <div className="rv-grid-header" style={{ gridTemplateColumns }} role="row">
             <div className="rv-grid-th rv-grid-rownum mono" role="columnheader">
@@ -249,22 +277,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
               const colName = columns[idx] ?? header.id;
               const isSorted = pageState.sortColumn === colName;
               const meta = metaByName.get(colName);
+              const fk = fkByColumn.get(colName);
               const shortType = meta?.dataType ? compactTypeName(meta.dataType) : '';
               return (
                 <button
                   key={header.id}
                   type="button"
-                  className="rv-grid-th rv-grid-th-btn mono"
+                  className="rv-grid-th rv-grid-th-btn"
                   onClick={() => handleHeaderClick(colName)}
                   role="columnheader"
-                  title={`${colName}${meta?.dataType ? ` (${meta.dataType})` : ''}${meta?.isPrimaryKey ? ' · PRIMARY KEY' : ''}`}
+                  title={`${colName}${meta?.dataType ? ` (${meta.dataType})` : ''}${meta?.isPrimaryKey ? ' · PRIMARY KEY' : ''}${fk ? ` · FK → ${fk.toTable}(${fk.toColumn})` : ''}`}
                 >
                   <span className="rv-th-left">
                     {meta?.isPrimaryKey && <IconKey size={11} className="rv-th-pk-icon" />}
+                    {fk && <IconLink size={11} className="rv-th-fk-icon" />}
                     <span className="rv-truncate">{colName}</span>
                   </span>
                   <span className="rv-th-left" style={{ gap: 4 }}>
-                    {shortType && <span className="rv-th-type">{shortType}</span>}
+                    {shortType && <span className="rv-th-type mono">{shortType}</span>}
                     {isSorted && (
                       <span className="rv-sort-indicator">
                         {pageState.sortDirection === 'asc' ? (
@@ -417,27 +447,66 @@ export const DataGrid: React.FC<DataGridProps> = ({
                               </button>
                             </div>
                           ) : (
-                            <>
-                              <span className="rv-truncate">{formatted.text}</span>
-                              {formatted.badge && (
-                                <span className="rv-cell-badge">{formatted.badge}</span>
-                              )}
-                              {!formatted.badge && isSelected && !formatted.isNull && (
-                                <button
-                                  type="button"
-                                  className="rv-icon-btn-xs"
-                                  title="复制"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void navigator.clipboard
-                                      ?.writeText(formatted.isEmptyString ? '' : formatted.text)
-                                      .then(() => toast.success(`已复制 ${colName}`));
-                                  }}
-                                >
-                                  <IconCopy size={10} />
-                                </button>
-                              )}
-                            </>
+                            (() => {
+                              const trimmed = formatted.text.trim();
+                              const looksJson =
+                                effectiveVal.kind === 'json' ||
+                                (!formatted.isNull &&
+                                  ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+                                    (trimmed.startsWith('[') && trimmed.endsWith(']'))));
+                              const isStatusCol =
+                                colName.toLowerCase() === 'status' ||
+                                colName.toLowerCase() === 'tier';
+                              const statusClass = (() => {
+                                if (!isStatusCol || formatted.isNull) return null;
+                                const up = trimmed.toUpperCase();
+                                if (['PAID', 'SETTLED', 'COMPLETED', 'VIP', 'ACTIVE'].includes(up)) {
+                                  return 'is-ok';
+                                }
+                                if (['SHIPPED', 'PRO', 'PROCESSING'].includes(up)) return 'is-info';
+                                if (['PENDING', 'STANDARD'].includes(up)) return 'is-warn';
+                                if (['REFUNDED', 'FAILED', 'CANCELLED', 'BLOCKED'].includes(up)) {
+                                  return 'is-danger';
+                                }
+                                return null;
+                              })();
+
+                              return (
+                                <>
+                                  {formatted.isNull ? (
+                                    <span className="rv-val-null">NULL</span>
+                                  ) : formatted.isEmptyString ? (
+                                    <span className="rv-val-empty">""</span>
+                                  ) : statusClass ? (
+                                    <span className={`rv-val-status ${statusClass}`}>
+                                      {formatted.text}
+                                    </span>
+                                  ) : (
+                                    <span className={`rv-truncate ${looksJson ? 'rv-val-json' : ''}`}>
+                                      {formatted.text}
+                                    </span>
+                                  )}
+                                  {formatted.badge && (
+                                    <span className="rv-cell-badge">{formatted.badge}</span>
+                                  )}
+                                  {!formatted.badge && isSelected && !formatted.isNull && (
+                                    <button
+                                      type="button"
+                                      className="rv-icon-btn-xs"
+                                      title="复制"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void navigator.clipboard
+                                          ?.writeText(formatted.isEmptyString ? '' : formatted.text)
+                                          .then(() => toast.success(`已复制 ${colName}`));
+                                      }}
+                                    >
+                                      <IconCopy size={10} />
+                                    </button>
+                                  )}
+                                </>
+                              );
+                            })()
                           )}
                         </div>
                       );

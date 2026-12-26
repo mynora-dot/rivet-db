@@ -23,7 +23,7 @@ export interface ConnectionSlice {
 
 export const DEFAULT_SQLITE_CONNECTION: ConnectionView = {
   id: 'sqlite-default',
-  name: 'sample_ecommerce.db (Spike 100k)',
+  name: 'sample_ecommerce.db',
   engine: 'sqlite',
   environment: 'DEV',
   database: 'spike_100k.db',

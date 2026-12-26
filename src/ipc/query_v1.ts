@@ -342,6 +342,7 @@ export interface SchemaTableDto {
   name: string;
   columns: SchemaColumnDto[];
   foreignKeys?: ForeignKeyMetaDto[];
+  rowCountEstimate?: number | null;
 }
 
 export interface SchemaSnapshotDto {

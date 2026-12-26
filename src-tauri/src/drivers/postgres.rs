@@ -624,6 +624,7 @@ impl RivetDriver for PostgresDriver {
                     name,
                     columns,
                     foreign_keys: vec![],
+                    row_count_estimate: None,
                 })
                 .collect();
 

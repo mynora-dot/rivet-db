@@ -567,6 +567,7 @@ impl RivetDriver for MysqlDriver {
                     name,
                     columns,
                     foreign_keys: vec![],
+                    row_count_estimate: None,
                 })
                 .collect();
 

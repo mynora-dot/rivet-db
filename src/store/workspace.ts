@@ -184,10 +184,10 @@ export function createWorkspaceStore(
   const initialTab: TabView = {
     id: 'tab-sqlite-grid-1',
     kind: 'grid',
-    title: 'spike_records',
+    title: 'orders',
     connId: DEFAULT_SQLITE_CONNECTION.id,
-    tableName: 'spike_records',
-    sqlText: 'SELECT id, snowflake_id, amount_val, payload FROM spike_records ORDER BY id ASC LIMIT 500',
+    tableName: 'orders',
+    sqlText: 'SELECT * FROM orders ORDER BY id ASC LIMIT 500',
     gridState: createInitialGridTabState(),
     activeTaskId: null,
     result: emptyResult(),
@@ -198,17 +198,8 @@ export function createWorkspaceStore(
     kind: 'sql',
     title: 'SQL 控制台',
     connId: DEFAULT_SQLITE_CONNECTION.id,
-    sqlText: 'SELECT id, snowflake_id, amount_val, payload FROM spike_records ORDER BY id ASC LIMIT 100',
-    activeTaskId: null,
-    result: emptyResult(),
-  };
-
-  const initialSpikeTab: TabView = {
-    id: 'tab-spike1-compat',
-    kind: 'spike1',
-    title: 'Spike 1 诊断',
-    connId: DEFAULT_SQLITE_CONNECTION.id,
-    sqlText: 'SELECT id, snowflake_id, amount_val, payload FROM spike_records ORDER BY id ASC',
+    sqlText:
+      'SELECT o.id, o.snowflake_id, o.order_no, u.username, o.total_amount, o.status\nFROM orders o\nJOIN users u ON u.id = o.user_id\nORDER BY o.id ASC\nLIMIT 100;',
     activeTaskId: null,
     result: emptyResult(),
   };
@@ -216,7 +207,7 @@ export function createWorkspaceStore(
   return create<WorkspaceStore>((set, get) => ({
     connections: createInitialConnectionSlice(),
     tabs: {
-      tabs: [initialTab, initialSqlTab, initialSpikeTab],
+      tabs: [initialTab, initialSqlTab],
       activeTabId: initialTab.id,
     },
     tasks: createInitialTaskRegistrySlice(),
