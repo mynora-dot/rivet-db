@@ -16,6 +16,16 @@ description = "Allow deleting a saved SQL query from local rivet_meta.db"
 commands.allow = ["saved_query_delete"]
 
 [[permission]]
+identifier = "allow-query-history-list"
+description = "Allow listing redacted persisted SQL query history from local rivet_meta.db"
+commands.allow = ["query_history_list"]
+
+[[permission]]
+identifier = "allow-query-history-record"
+description = "Allow recording a Rust-redacted SQL execution history entry into local rivet_meta.db"
+commands.allow = ["query_history_record"]
+
+[[permission]]
 identifier = "allow-er-layout-get"
 description = "Allow loading schema-hash-keyed ER diagram layout coordinates"
 commands.allow = ["er_layout_get"]

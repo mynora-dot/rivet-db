@@ -216,7 +216,8 @@ export const ErDiagram: React.FC<ErDiagramProps> = ({ connId, snapshot, onOpenTa
           <IconShare2 size={14} />
           <strong>交互式 ER 关系图</strong>
           <span className="rv-muted mono">
-            · {tables.length} 表 · {edges.length} 条外键
+            · {tables.length} 表 · {snapshot?.views?.length ?? 0} 视图 ·{' '}
+            {snapshot?.indexes?.length ?? 0} 索引 · {edges.length} 条外键
             {schemaHash ? ` · ${schemaHash}` : ''}
           </span>
         </div>

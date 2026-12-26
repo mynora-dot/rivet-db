@@ -1,9 +1,12 @@
 pub mod ai;
 pub mod connection;
+pub mod grid;
 pub mod mutation;
+pub mod ops;
 pub mod query;
 pub mod redis;
 pub mod schema;
+pub mod transaction;
 pub mod transfer;
 pub mod workspace;
 

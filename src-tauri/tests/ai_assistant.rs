@@ -85,6 +85,7 @@ async fn t4_03_ai_enforces_schema_only_keyring_endpoint_ssrf_and_sql_guard() {
                 credential_ref: None,
                 ephemeral_uri: None,
                 read_only: true,
+                ..Default::default()
             },
             Environment::Prod,
             Arc::new(EngineDriver::Sqlite(drv)),

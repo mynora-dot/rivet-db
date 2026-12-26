@@ -11,6 +11,16 @@ description = "Allow listing registered live connections and generations"
 commands.allow = ["connection_list"]
 
 [[permission]]
+identifier = "allow-connection-pick-file"
+description = "Allow opening native OS file picker dialog returning path metadata only"
+commands.allow = ["connection_pick_file"]
+
+[[permission]]
+identifier = "allow-connection-test"
+description = "Allow testing a database connection configuration with structured failure diagnostics"
+commands.allow = ["connection_test"]
+
+[[permission]]
 identifier = "allow-connection-create"
 description = "Allow creating and connecting a database connection using OS Keyring"
 commands.allow = ["connection_create"]
@@ -21,9 +31,34 @@ description = "Allow editing an existing database connection configuration and K
 commands.allow = ["connection_update"]
 
 [[permission]]
+identifier = "allow-connection-update-meta"
+description = "Allow updating connection group, favorite, and sort order metadata"
+commands.allow = ["connection_update_meta"]
+
+[[permission]]
+identifier = "allow-connection-reorder"
+description = "Allow persisting manual connection sort ordering"
+commands.allow = ["connection_reorder"]
+
+[[permission]]
+identifier = "allow-connection-duplicate"
+description = "Allow duplicating a connection configuration with isolated Keyring credentials"
+commands.allow = ["connection_duplicate"]
+
+[[permission]]
+identifier = "allow-connection-reconnect"
+description = "Allow reconnecting or recovering a degraded/closed connection and bumping generation"
+commands.allow = ["connection_reconnect"]
+
+[[permission]]
 identifier = "allow-connection-delete"
 description = "Allow permanently deleting a user-created database connection and its Keyring credential"
 commands.allow = ["connection_delete"]
+
+[[permission]]
+identifier = "allow-connection-discover-catalog"
+description = "Allow listing databases and schemas for a registered connection lease"
+commands.allow = ["connection_discover_catalog"]
 
 [[permission]]
 identifier = "allow-sql-execute-write"
@@ -46,6 +81,16 @@ description = "Allow reading schema metadata snapshot for a registered connectio
 commands.allow = ["schema_snapshot"]
 
 [[permission]]
+identifier = "allow-schema-list-objects"
+description = "Allow on-demand listing of schema objects by schema and kind"
+commands.allow = ["schema_list_objects"]
+
+[[permission]]
+identifier = "allow-schema-object-detail"
+description = "Allow inspecting and refreshing a single schema object's metadata and DDL"
+commands.allow = ["schema_object_detail"]
+
+[[permission]]
 identifier = "allow-conn-unlock-prod"
 description = "Allow requesting a short-lived WriteCapability for a PROD connection after re-auth"
 commands.allow = ["conn_unlock_prod"]
@@ -59,6 +104,21 @@ commands.allow = ["conn_relock_prod"]
 identifier = "allow-grid-commit-tx"
 description = "Allow committing staged optimistic-lock grid row mutations with AEAD audit"
 commands.allow = ["grid_commit_tx"]
+
+[[permission]]
+identifier = "allow-grid-fk-peek"
+description = "Allow read-only foreign key target row peek enforced by MaskingPolicy"
+commands.allow = ["grid_fk_peek"]
+
+[[permission]]
+identifier = "allow-grid-read-blob"
+description = "Allow on-demand primary-key-scoped BLOB inspection enforced by MaskingPolicy"
+commands.allow = ["grid_read_blob"]
+
+[[permission]]
+identifier = "allow-grid-table-count"
+description = "Allow exact SqlGuard-checked SELECT COUNT(*) for table pagination"
+commands.allow = ["grid_table_count"]
 
 [[permission]]
 identifier = "allow-transfer-register-scoped-file"

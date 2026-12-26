@@ -1,5 +1,9 @@
 use crate::api::protocol_v1::{ApiError, ErrorCode};
-use crate::storage::meta::{MetaStore, SavedQueryRecord};
+use crate::drivers::EngineKind;
+use crate::security::sql_guard::{redact_sql_literals, SqlDialect};
+use crate::storage::meta::{
+    MetaStore, NewQueryHistoryRecord, QueryHistoryRecord, SavedQueryRecord,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 use tauri::State;
@@ -165,4 +169,103 @@ pub fn er_layout_save(
     })?;
     meta.save_er_layout(&request.conn_id, &request.schema_hash, &request.layout_json)
         .map_err(ApiError::from)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryHistoryDto {
+    pub id: String,
+    pub conn_id: Option<String>,
+    pub task_id: Option<String>,
+    pub generation: u64,
+    pub statement_hash: String,
+    pub sql_redacted: String,
+    pub status: String,
+    pub duration_ms: Option<i64>,
+    pub rows_returned: Option<i64>,
+    pub created_at: String,
+}
+
+impl From<QueryHistoryRecord> for QueryHistoryDto {
+    fn from(r: QueryHistoryRecord) -> Self {
+        Self {
+            id: r.id,
+            conn_id: r.connection_id,
+            task_id: r.task_id,
+            generation: r.generation,
+            statement_hash: r.statement_hash,
+            sql_redacted: r.sql_redacted.unwrap_or_default(),
+            status: r.status,
+            duration_ms: r.duration_ms,
+            rows_returned: r.rows_returned,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryHistoryRecordRequest {
+    pub conn_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub generation: u64,
+    #[serde(default)]
+    pub engine: Option<EngineKind>,
+    pub sql: String,
+    pub status: String,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub rows_returned: Option<i64>,
+}
+
+pub fn record_query_history_with_meta(
+    meta: &MetaStore,
+    request: &QueryHistoryRecordRequest,
+) -> Result<QueryHistoryDto, ApiError> {
+    let status = match request.status.as_str() {
+        "completed" | "cancelled" | "failed" | "blocked" => request.status.as_str(),
+        _ => "failed",
+    };
+    let dialect = match request.engine.unwrap_or(EngineKind::Sqlite) {
+        EngineKind::Sqlite => SqlDialect::Sqlite,
+        EngineKind::Mysql => SqlDialect::Mysql,
+        EngineKind::Postgres => SqlDialect::Postgres,
+    };
+    // Always re-redact literals in Rust so raw PII literals can never enter rivet_meta.db.
+    let (sql_redacted, statement_hash) = redact_sql_literals(dialect, &request.sql);
+    let rec = meta
+        .insert_query_history(NewQueryHistoryRecord {
+            connection_id: request.conn_id.as_deref(),
+            task_id: request.task_id.as_deref(),
+            generation: request.generation,
+            statement_hash: &statement_hash,
+            sql_redacted: Some(&sql_redacted),
+            status,
+            duration_ms: request.duration_ms,
+            rows_returned: request.rows_returned,
+        })
+        .map_err(ApiError::from)?;
+    Ok(QueryHistoryDto::from(rec))
+}
+
+#[tauri::command]
+pub fn query_history_list(
+    meta: State<'_, Arc<MetaStore>>,
+    conn_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<QueryHistoryDto>, ApiError> {
+    let items = meta
+        .list_query_history_for_conn(conn_id.as_deref(), limit.unwrap_or(100))
+        .map_err(ApiError::from)?;
+    Ok(items.into_iter().map(QueryHistoryDto::from).collect())
+}
+
+#[tauri::command]
+pub fn query_history_record(
+    meta: State<'_, Arc<MetaStore>>,
+    request: QueryHistoryRecordRequest,
+) -> Result<QueryHistoryDto, ApiError> {
+    record_query_history_with_meta(meta.as_ref(), &request)
 }

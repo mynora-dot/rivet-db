@@ -17,9 +17,9 @@ fn meta_store_initializes_restarts_enforces_prod_readonly_and_fk_policies() {
     paths.ensure_parent_dir().unwrap();
     let db_path = paths.meta_db_path();
 
-    // 1. Empty DB initialization
+    // 1. Empty DB initialization (v2 schema)
     let store = MetaStore::open(&db_path).expect("open empty meta store");
-    assert_eq!(store.schema_version(), MetaSchemaVersion(1));
+    assert_eq!(store.schema_version(), MetaSchemaVersion(2));
 
     // Verify all 7 required tables exist
     {
@@ -48,7 +48,7 @@ fn meta_store_initializes_restarts_enforces_prod_readonly_and_fk_policies() {
     // 2. Repeated startup is idempotent
     drop(store);
     let store = MetaStore::open(&db_path).expect("reopen meta store");
-    assert_eq!(store.schema_version(), MetaSchemaVersion(1));
+    assert_eq!(store.schema_version(), MetaSchemaVersion(2));
 
     // 3. Reject plaintext secret or raw URI in meta DB
     let bad_secret = store
@@ -57,6 +57,9 @@ fn meta_store_initializes_restarts_enforces_prod_readonly_and_fk_policies() {
             engine: EngineKind::Postgres,
             environment: Environment::Dev,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: Some("localhost".into()),
             port: Some(5432),
             database_name: "app".into(),
@@ -64,6 +67,7 @@ fn meta_store_initializes_restarts_enforces_prod_readonly_and_fk_policies() {
             credential_ref: Some("raw-plaintext-password".into()),
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         })
         .unwrap_err();
@@ -76,6 +80,9 @@ fn meta_store_initializes_restarts_enforces_prod_readonly_and_fk_policies() {
             engine: EngineKind::Postgres,
             environment: Environment::Prod,
             group_name: Some("Core".into()),
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: Some("db.prod.internal".into()),
             port: Some(5432),
             database_name: "orders".into(),
@@ -83,6 +90,7 @@ fn meta_store_initializes_restarts_enforces_prod_readonly_and_fk_policies() {
             credential_ref: Some("keyring://db-password/prod-orders".into()),
             tls_config_json: r#"{"mode":"verify-full"}"#.into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         })
         .expect("insert prod connection");
@@ -132,17 +140,17 @@ fn migrations_support_upgrade_reject_checksum_corruption_and_rollback_on_failure
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("rivet_meta_mig.db");
 
-    // 1. Initialize v1
+    // 1. Initialize v2
     let mut conn = Connection::open(&db_path).unwrap();
     let mut specs = default_migrations();
-    let v1 = migrate_meta_db_with(&mut conn, &specs).unwrap();
-    assert_eq!(v1, MetaSchemaVersion(1));
+    let v2_init = migrate_meta_db_with(&mut conn, &specs).unwrap();
+    assert_eq!(v2_init, MetaSchemaVersion(2));
 
-    // 2. Failing v2 migration rolls back cleanly (leaves version at 1 and no partial table)
+    // 2. Failing v3 migration rolls back cleanly (leaves version at 2 and no partial table)
     let mut bad_specs = specs.clone();
     bad_specs.push(MigrationSpec {
-        version: 2,
-        name: "002_bad_migration",
+        version: 3,
+        name: "003_bad_migration",
         sql: "CREATE TABLE partial_table (id INTEGER); THIS IS INVALID SQL;",
         checksum: "",
     });
@@ -161,17 +169,17 @@ fn migrations_support_upgrade_reject_checksum_corruption_and_rollback_on_failure
     let cur_ver: i64 = conn
         .query_row("SELECT MAX(version) FROM meta_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(cur_ver, 1);
+    assert_eq!(cur_ver, 2);
 
-    // 3. Valid v2 upgrade succeeds
+    // 3. Valid v3 upgrade succeeds
     specs.push(MigrationSpec {
-        version: 2,
-        name: "002_add_tags",
+        version: 3,
+        name: "003_add_tags",
         sql: "CREATE TABLE connection_tags (connection_id TEXT NOT NULL, tag TEXT NOT NULL);",
         checksum: "",
     });
-    let v2 = migrate_meta_db_with(&mut conn, &specs).unwrap();
-    assert_eq!(v2, MetaSchemaVersion(2));
+    let v3 = migrate_meta_db_with(&mut conn, &specs).unwrap();
+    assert_eq!(v3, MetaSchemaVersion(3));
 
     // 4. Corrupt checksum in meta_migrations -> blocked with MIGRATION_INVALID
     conn.execute(

@@ -1,6 +1,6 @@
 use crate::security::audit::{
-    generate_audit_key, seal_audit_payload, AuditAction, AuditError, AuditRecordInput, AuditSink,
-    AuditStatus, EncryptedPayload,
+    generate_audit_key, open_audit_payload, redact_log_message, seal_audit_payload, AuditAction,
+    AuditError, AuditRecordInput, AuditSink, AuditStatus, EncryptedPayload,
 };
 use crate::security::keyring::{
     CredentialError, CredentialKind, CredentialRef, CredentialStore, SecretBytes,
@@ -8,10 +8,65 @@ use crate::security::keyring::{
 use crate::storage::migrations::migrate_meta_db;
 use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditRecordRow {
+    pub id: String,
+    pub conn_id: Option<String>,
+    pub generation: u64,
+    pub owner_id_hash: String,
+    pub action: String,
+    pub request_hash: String,
+    pub target_object: Option<String>,
+    pub metadata_json: String,
+    pub encryption_key_ref: Option<String>,
+    pub has_before_payload: bool,
+    pub has_after_payload: bool,
+    pub status: String,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditListFilter {
+    #[serde(default)]
+    pub conn_id: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditListPage {
+    pub records: Vec<AuditRecordRow>,
+    pub total_count: usize,
+    pub key_ref: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditRecordDetail {
+    pub record: AuditRecordRow,
+    pub integrity_verified: bool,
+    pub verification_error: Option<String>,
+    pub before_preview: Option<String>,
+    pub after_preview: Option<String>,
+}
 
 pub const AUDIT_MASTER_KEY_REF: &str = "keyring://audit-key/v1";
 
@@ -215,6 +270,219 @@ impl SqliteAuditStore {
         } else {
             Ok(None)
         }
+    }
+
+    /// Queries audit records with optional connection/action/status/search filters.
+    /// Never exposes raw AEAD key material or unverified plaintext.
+    pub fn list_records(&self, filter: &AuditListFilter) -> Result<AuditListPage, AuditError> {
+        let limit = filter.limit.unwrap_or(100).clamp(1, 500) as i64;
+        let offset = filter.offset.unwrap_or(0) as i64;
+        let conn_filter = filter
+            .conn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let action_filter = filter
+            .action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let status_filter = filter
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let search_like = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+
+        let conn = self.conn.lock().unwrap();
+        let total_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit_records
+                 WHERE (?1 IS NULL OR connection_id = ?1)
+                   AND (?2 IS NULL OR action = ?2)
+                   AND (?3 IS NULL OR status = ?3)
+                   AND (?4 IS NULL OR lower(COALESCE(target_object, '')) LIKE ?4
+                        OR lower(metadata_json) LIKE ?4
+                        OR lower(id) LIKE ?4
+                        OR lower(action) LIKE ?4)",
+                params![conn_filter, action_filter, status_filter, search_like],
+                |r| r.get(0),
+            )
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, connection_id, generation, owner_id_hash, action, request_hash,
+                        target_object, metadata_json, encryption_key_ref,
+                        before_ciphertext IS NOT NULL, after_ciphertext IS NOT NULL,
+                        status, created_at, expires_at
+                 FROM audit_records
+                 WHERE (?1 IS NULL OR connection_id = ?1)
+                   AND (?2 IS NULL OR action = ?2)
+                   AND (?3 IS NULL OR status = ?3)
+                   AND (?4 IS NULL OR lower(COALESCE(target_object, '')) LIKE ?4
+                        OR lower(metadata_json) LIKE ?4
+                        OR lower(id) LIKE ?4
+                        OR lower(action) LIKE ?4)
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?5 OFFSET ?6",
+            )
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(
+                params![
+                    conn_filter,
+                    action_filter,
+                    status_filter,
+                    search_like,
+                    limit,
+                    offset
+                ],
+                |r| {
+                    Ok(AuditRecordRow {
+                        id: r.get(0)?,
+                        conn_id: r.get(1)?,
+                        generation: r.get::<_, i64>(2)? as u64,
+                        owner_id_hash: r.get(3)?,
+                        action: r.get(4)?,
+                        request_hash: r.get(5)?,
+                        target_object: r.get(6)?,
+                        metadata_json: r.get(7)?,
+                        encryption_key_ref: r.get(8)?,
+                        has_before_payload: r.get::<_, i64>(9)? != 0,
+                        has_after_payload: r.get::<_, i64>(10)? != 0,
+                        status: r.get(11)?,
+                        created_at: r.get(12)?,
+                        expires_at: r.get(13)?,
+                    })
+                },
+            )
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row.map_err(|e| AuditError::WriteFailed(e.to_string()))?);
+        }
+
+        Ok(AuditListPage {
+            records,
+            total_count: total_count.max(0) as usize,
+            key_ref: self.key_ref.clone(),
+        })
+    }
+
+    /// Inspects a single audit record and cryptographically verifies its ChaCha20-Poly1305 AEAD
+    /// tag & `encryption_key_ref` AAD. Any decrypted payload preview is passed through
+    /// `redact_log_message` so raw secrets/tokens/emails never leak into the UI.
+    pub fn inspect_record(&self, audit_id: &str) -> Result<Option<AuditRecordDetail>, AuditError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, connection_id, generation, owner_id_hash, action, request_hash,
+                        target_object, metadata_json, encryption_key_ref,
+                        before_ciphertext, after_ciphertext, status, created_at, expires_at
+                 FROM audit_records WHERE id = ?1",
+            )
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![audit_id])
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        let Some(r) = rows
+            .next()
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+
+        let before_ct: Option<Vec<u8>> = r
+            .get(9)
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        let after_ct: Option<Vec<u8>> = r
+            .get(10)
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+        let key_ref: Option<String> = r
+            .get(8)
+            .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
+
+        let record = AuditRecordRow {
+            id: r.get(0).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            conn_id: r.get(1).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            generation: r
+                .get::<_, i64>(2)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))? as u64,
+            owner_id_hash: r.get(3).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            action: r.get(4).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            request_hash: r.get(5).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            target_object: r.get(6).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            metadata_json: r.get(7).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            encryption_key_ref: key_ref.clone(),
+            has_before_payload: before_ct.is_some(),
+            has_after_payload: after_ct.is_some(),
+            status: r.get(11).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            created_at: r.get(12).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            expires_at: r.get(13).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+        };
+
+        let aad_ref = key_ref.unwrap_or_else(|| self.key_ref.clone());
+        let mut integrity_verified = true;
+        let mut verification_error: Option<String> = None;
+
+        let decrypt_redacted = |ct_opt: Option<Vec<u8>>,
+                                verified: &mut bool,
+                                err_slot: &mut Option<String>|
+         -> Option<String> {
+            let ct = ct_opt?;
+            let payload = EncryptedPayload {
+                key_ref: aad_ref.clone(),
+                ciphertext: ct,
+            };
+            match open_audit_payload(&payload, &self.key_material) {
+                Ok(plain) => {
+                    let raw = String::from_utf8_lossy(&plain);
+                    let preview = if raw.len() > 8_192 {
+                        format!("{}...(truncated)", &raw[..8_192])
+                    } else {
+                        raw.into_owned()
+                    };
+                    // If the decrypted payload is JSON, recursively mask secret/token/PII fields
+                    // first before applying SQL/log redaction so compact JSON never leaks tokens.
+                    let json_safe = if preview.trim_start().starts_with('{')
+                        || preview.trim_start().starts_with('[')
+                    {
+                        crate::security::masking::mask_json_string(&preview)
+                    } else {
+                        preview
+                    };
+                    Some(redact_log_message(&json_safe))
+                }
+                Err(e) => {
+                    *verified = false;
+                    if err_slot.is_none() {
+                        *err_slot = Some(e.to_string());
+                    }
+                    None
+                }
+            }
+        };
+
+        let before_preview =
+            decrypt_redacted(before_ct, &mut integrity_verified, &mut verification_error);
+        let after_preview =
+            decrypt_redacted(after_ct, &mut integrity_verified, &mut verification_error);
+
+        Ok(Some(AuditRecordDetail {
+            record,
+            integrity_verified,
+            verification_error,
+            before_preview,
+            after_preview,
+        }))
     }
 }
 

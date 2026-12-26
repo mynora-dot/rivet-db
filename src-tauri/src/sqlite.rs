@@ -131,6 +131,24 @@ pub fn ensure_sample_ecommerce_tables(db_path: &Path) -> Result<(), rusqlite::Er
              (8, 6, 201, 1, '899.00');",
         )?;
     }
+
+    // Idempotently seed sample indexes, view, and trigger for Object Explorer v2 (P0-B)
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_orders_user_status ON orders(user_id, status);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_products_sku ON products(sku);
+         CREATE VIEW IF NOT EXISTS v_vip_orders AS
+         SELECT o.id, o.order_no, u.username, o.total_amount, o.status, o.created_at
+         FROM orders o
+         JOIN users u ON u.id = o.user_id
+         WHERE u.tier = 'VIP';
+         CREATE TRIGGER IF NOT EXISTS trg_orders_bump_version
+         AFTER UPDATE OF status, total_amount ON orders
+         FOR EACH ROW
+         WHEN NEW.version = OLD.version
+         BEGIN
+             UPDATE orders SET version = OLD.version + 1 WHERE id = NEW.id;
+         END;",
+    )?;
     Ok(())
 }
 

@@ -8,6 +8,14 @@ pub enum DriverError {
     ConnectionFailed(String),
     #[error("connection closed: {0}")]
     ConnectionClosed(String),
+    #[error("SSH tunnel failed: {0}")]
+    SshTunnelFailed(String),
+    #[error("proxy failed: {0}")]
+    ProxyFailed(String),
+    #[error("TLS configuration invalid: {0}")]
+    TlsConfigInvalid(String),
+    #[error("file not found: {0}")]
+    FileNotFound(String),
     #[error("stale connection generation: expected {expected}, got {actual}")]
     StaleGeneration { expected: u64, actual: u64 },
     #[error("cancel not supported: {0}")]
@@ -33,6 +41,10 @@ impl DriverError {
         match self {
             Self::ConnectionFailed(_) => ErrorCode::ConnectionFailed,
             Self::ConnectionClosed(_) => ErrorCode::ConnectionClosed,
+            Self::SshTunnelFailed(_) => ErrorCode::SshTunnelFailed,
+            Self::ProxyFailed(_) => ErrorCode::ProxyFailed,
+            Self::TlsConfigInvalid(_) => ErrorCode::TlsConfigInvalid,
+            Self::FileNotFound(_) => ErrorCode::FileNotFound,
             Self::StaleGeneration { .. } => ErrorCode::StaleGeneration,
             Self::CancelNotSupported(_) => ErrorCode::CancelNotSupported,
             Self::CancelSignalFailed(_) => ErrorCode::CancelSignalFailed,

@@ -4,7 +4,7 @@ import mainCap from '../../src-tauri/capabilities/main.json';
 import tauriConf from '../../src-tauri/tauri.conf.json';
 import type { MigrationPlanDto } from '../ipc/query_v1';
 import type { CapabilityView } from '../store/security';
-import { evaluateMigrationExecutionGate } from './types';
+import { evaluateMigrationExecutionGate, extractDdlFailureRecovery } from './types';
 
 function makePlan(overrides: Partial<MigrationPlanDto> = {}): MigrationPlanDto {
   return {
@@ -189,5 +189,54 @@ describe('SchemaDesigner Execution Gate (T3-07)', () => {
     ]) {
       expect(mainCap.permissions).toContain(perm);
     }
+    for (const perm of [
+      'allow-sql-analyze',
+      'allow-sql-tx-begin',
+      'allow-sql-tx-commit',
+      'allow-sql-tx-rollback',
+      'allow-sql-tx-savepoint',
+      'allow-sql-tx-exec',
+      'allow-query-history-list',
+      'allow-query-history-record',
+      'allow-schema-list-objects',
+      'allow-schema-object-detail',
+      'allow-grid-fk-peek',
+      'allow-grid-read-blob',
+      'allow-grid-table-count',
+    ]) {
+      expect(mainCap.permissions).toContain(perm);
+    }
+  });
+
+  it('blocks expired DDL plans by TTL and extracts retained failure recovery details (P0-E)', () => {
+    const expiredPlan = makePlan({
+      expiresAtEpochMs: 1_000_000,
+    });
+    const gate = evaluateMigrationExecutionGate({
+      plan: expiredPlan,
+      tableName: 'orders',
+      isProd: false,
+      connId: 'pg-dev',
+      generation: 1,
+      confirmedTableName: 'orders',
+      nowMs: 1_000_001,
+    });
+    expect(gate.canExecute).toBe(false);
+    expect(gate.reason).toBe('PLAN_EXPIRED');
+
+    const recovery = extractDdlFailureRecovery({
+      code: 'MIGRATION_INVALID',
+      message: 'DDL execution failed and rolled back',
+      details: {
+        planId: 'plan-1',
+        planRetained: true,
+        auditId: 'aud-99',
+        auditStatus: 'failed',
+        recoverySteps: ['事务已回滚', '原计划已保留'],
+      },
+    });
+    expect(recovery.planRetained).toBe(true);
+    expect(recovery.auditId).toBe('aud-99');
+    expect(recovery.recoverySteps).toEqual(['事务已回滚', '原计划已保留']);
   });
 });

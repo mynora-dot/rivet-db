@@ -11,7 +11,8 @@ use crate::security::audit::{
 use crate::security::capability::{CapabilityScope, CapabilityStore};
 use crate::security::masking::{DefaultMaskingPolicy, MaskingPolicy};
 use crate::security::sql_guard::{
-    DefaultSqlGuard, SqlDialect, SqlExecutionMode, SqlGuard, SqlGuardRequest, StatementKind,
+    analyze_sql_for_console, DefaultSqlGuard, SqlAnalyzeResponse, SqlDialect, SqlExecutionMode,
+    SqlGuard, SqlGuardRequest, StatementKind,
 };
 use crate::storage::audit_store::SqliteAuditStore;
 use crate::tasks::TaskManager;
@@ -412,6 +413,42 @@ pub async fn execute_sql_write_with_stores(
         is_ddl: stmt.is_ddl,
         message,
     })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlAnalyzeRequest {
+    pub conn_id: String,
+    pub generation: u64,
+    pub sql: String,
+}
+
+/// Authoritative Rust SQL console analyzer: validates lease/config, splits statements with exact
+/// UTF-16 & line/col spans, and returns per-statement guard verdicts + diagnostics for CodeMirror.
+pub fn analyze_sql_with_registry(
+    registry: &ConnectionRegistry,
+    request: &SqlAnalyzeRequest,
+) -> Result<SqlAnalyzeResponse, ApiError> {
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    let cfg = registry.get_config(&lease.conn_id)?;
+    let _ = registry.driver_for_lease(&lease)?;
+    let dialect = match cfg.engine {
+        EngineKind::Sqlite => SqlDialect::Sqlite,
+        EngineKind::Mysql => SqlDialect::Mysql,
+        EngineKind::Postgres => SqlDialect::Postgres,
+    };
+    Ok(analyze_sql_for_console(dialect, &request.sql, cfg.read_only))
+}
+
+#[tauri::command]
+pub fn sql_analyze(
+    registry: State<'_, Arc<ConnectionRegistry>>,
+    request: SqlAnalyzeRequest,
+) -> Result<SqlAnalyzeResponse, ApiError> {
+    analyze_sql_with_registry(registry.as_ref(), &request)
 }
 
 #[tauri::command]

@@ -372,6 +372,18 @@ struct TaskTombstone {
     _status: TerminalStatus,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveTaskSummary {
+    pub task_id: String,
+    pub conn_id: Option<String>,
+    pub generation: u64,
+    pub owner_id: String,
+    pub window_label: String,
+    pub rows_read: u64,
+    pub cancel_requested: bool,
+}
+
 pub struct TaskManager {
     db_path: PathBuf,
     acl: AclPolicy,
@@ -419,6 +431,51 @@ impl TaskManager {
             .unwrap()
             .get(task_id)
             .map(|c| c.rows_read.load(Ordering::SeqCst))
+    }
+
+    pub fn list_active_tasks(&self, conn_id: Option<&str>) -> Vec<ActiveTaskSummary> {
+        let guard = self.tasks.lock().unwrap();
+        let mut out = Vec::new();
+        for ctrl in guard.values() {
+            if let Some(filter_cid) = conn_id {
+                if ctrl.conn_id.as_deref() != Some(filter_cid) {
+                    continue;
+                }
+            }
+            let cancel_requested = ctrl.inner.lock().unwrap().cancel_requested;
+            out.push(ActiveTaskSummary {
+                task_id: ctrl.task_id.clone(),
+                conn_id: ctrl.conn_id.clone(),
+                generation: ctrl.owner.conn_generation,
+                owner_id: ctrl.owner.owner_id.clone(),
+                window_label: ctrl.owner.window_label.clone(),
+                rows_read: ctrl.rows_read.load(Ordering::SeqCst),
+                cancel_requested,
+            });
+        }
+        out
+    }
+
+    pub fn cancel_task_for_window(
+        &self,
+        window_label: &str,
+        task_id: &str,
+        reason: &str,
+    ) -> Result<CancelState, ApiError> {
+        let ctrl = {
+            let guard = self.tasks.lock().unwrap();
+            guard.get(task_id).cloned()
+        };
+        let Some(ctrl) = ctrl else {
+            return Ok(CancelState::AlreadyTerminal);
+        };
+        if ctrl.owner.window_label != window_label {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                "cannot cancel query task owned by another window",
+            ));
+        }
+        Ok(ctrl.request_cancel(reason.to_string()))
     }
 
     pub fn task_in_flight(&self, task_id: &str) -> Option<u64> {

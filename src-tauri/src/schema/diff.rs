@@ -5,7 +5,8 @@ use crate::api::schema::{
 };
 use crate::commands::mutation::quote_ident_for_engine;
 use crate::drivers::{
-    group_foreign_keys, ColumnMeta, EngineKind, GroupedForeignKey, SchemaSnapshot, TableMeta,
+    group_foreign_keys, ColumnMeta, EngineKind, GroupedForeignKey, RoutineKind, SchemaObjectKind,
+    SchemaSnapshot, TableMeta,
 };
 use crate::schema::planner::plan_ddl_migration;
 use crate::security::sql_guard::QualifiedName;
@@ -71,11 +72,28 @@ pub struct TableDiffEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ObjectDiffEntry {
+    pub kind: SchemaObjectKind,
+    pub schema: Option<String>,
+    pub name: String,
+    pub diff_kind: TableDiffKind,
+    pub source_detail: Option<String>,
+    pub target_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SchemaDiffSummary {
     pub added_tables: usize,
     pub removed_tables: usize,
     pub modified_tables: usize,
     pub unchanged_tables: usize,
+    #[serde(default)]
+    pub added_objects: usize,
+    #[serde(default)]
+    pub removed_objects: usize,
+    #[serde(default)]
+    pub modified_objects: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +107,8 @@ pub struct SchemaDiffReport {
     pub executable: bool,
     pub summary: SchemaDiffSummary,
     pub table_diffs: Vec<TableDiffEntry>,
+    #[serde(default)]
+    pub object_diffs: Vec<ObjectDiffEntry>,
     pub statements: Vec<PlannedStatement>,
     pub warnings: Vec<MigrationWarning>,
 }
@@ -257,6 +277,11 @@ pub fn diff_schema_snapshots(
                             desired_columns: src_tbl.columns.iter().map(col_to_draft).collect(),
                             existing_foreign_keys: vec![],
                             desired_foreign_keys: src_tbl.foreign_keys.clone(),
+                            existing_indexes: vec![],
+                            desired_indexes: vec![],
+                            existing_checks: vec![],
+                            desired_checks: vec![],
+                            table_options: Default::default(),
                             allow_destructive_drop: false,
                         },
                     })?;
@@ -434,6 +459,11 @@ pub fn diff_schema_snapshots(
                                 desired_columns: src_tbl.columns.iter().map(col_to_draft).collect(),
                                 existing_foreign_keys: tgt_tbl.foreign_keys.clone(),
                                 desired_foreign_keys: src_tbl.foreign_keys.clone(),
+                                existing_indexes: vec![],
+                                desired_indexes: vec![],
+                                existing_checks: vec![],
+                                desired_checks: vec![],
+                                table_options: Default::default(),
                                 allow_destructive_drop: false,
                             },
                         })?;
@@ -448,6 +478,259 @@ pub fn diff_schema_snapshots(
             (None, None) => {}
         }
     }
+
+    let mut object_diffs: Vec<ObjectDiffEntry> = Vec::new();
+    let mut added_objects = 0usize;
+    let mut removed_objects = 0usize;
+    let mut modified_objects = 0usize;
+
+    let mut compare_named_objects = |kind: SchemaObjectKind,
+                                     src_items: BTreeMap<String, (Option<String>, String, String)>,
+                                     tgt_items: BTreeMap<String, (Option<String>, String, String)>| {
+        let all_keys: BTreeSet<String> = src_items.keys().chain(tgt_items.keys()).cloned().collect();
+        for k in all_keys {
+            match (src_items.get(&k), tgt_items.get(&k)) {
+                (Some((sc, name, def)), None) => {
+                    added_objects += 1;
+                    object_diffs.push(ObjectDiffEntry {
+                        kind,
+                        schema: sc.clone(),
+                        name: name.clone(),
+                        diff_kind: TableDiffKind::Added,
+                        source_detail: Some(def.clone()),
+                        target_detail: None,
+                    });
+                }
+                (None, Some((sc, name, def))) => {
+                    removed_objects += 1;
+                    object_diffs.push(ObjectDiffEntry {
+                        kind,
+                        schema: sc.clone(),
+                        name: name.clone(),
+                        diff_kind: TableDiffKind::Removed,
+                        source_detail: None,
+                        target_detail: Some(def.clone()),
+                    });
+                }
+                (Some((sc, name, sdef)), Some((_, _, tdef))) if sdef.trim() != tdef.trim() => {
+                    modified_objects += 1;
+                    object_diffs.push(ObjectDiffEntry {
+                        kind,
+                        schema: sc.clone(),
+                        name: name.clone(),
+                        diff_kind: TableDiffKind::Modified,
+                        source_detail: Some(sdef.clone()),
+                        target_detail: Some(tdef.clone()),
+                    });
+                }
+                _ => {}
+            }
+        }
+    };
+
+    compare_named_objects(
+        SchemaObjectKind::View,
+        source
+            .views
+            .iter()
+            .map(|v| {
+                (
+                    v.name.to_ascii_lowercase(),
+                    (
+                        v.schema.clone(),
+                        v.name.clone(),
+                        v.definition_sql.clone().unwrap_or_default(),
+                    ),
+                )
+            })
+            .collect(),
+        target
+            .views
+            .iter()
+            .map(|v| {
+                (
+                    v.name.to_ascii_lowercase(),
+                    (
+                        v.schema.clone(),
+                        v.name.clone(),
+                        v.definition_sql.clone().unwrap_or_default(),
+                    ),
+                )
+            })
+            .collect(),
+    );
+    compare_named_objects(
+        SchemaObjectKind::Index,
+        source
+            .indexes
+            .iter()
+            .filter(|i| !i.is_primary)
+            .map(|i| {
+                (
+                    format!(
+                        "{}.{}",
+                        i.table_name.to_ascii_lowercase(),
+                        i.name.to_ascii_lowercase()
+                    ),
+                    (
+                        i.schema.clone(),
+                        i.name.clone(),
+                        format!(
+                            "{}ON {} ({})",
+                            if i.unique { "UNIQUE " } else { "" },
+                            i.table_name,
+                            i.columns.join(", ")
+                        ),
+                    ),
+                )
+            })
+            .collect(),
+        target
+            .indexes
+            .iter()
+            .filter(|i| !i.is_primary)
+            .map(|i| {
+                (
+                    format!(
+                        "{}.{}",
+                        i.table_name.to_ascii_lowercase(),
+                        i.name.to_ascii_lowercase()
+                    ),
+                    (
+                        i.schema.clone(),
+                        i.name.clone(),
+                        format!(
+                            "{}ON {} ({})",
+                            if i.unique { "UNIQUE " } else { "" },
+                            i.table_name,
+                            i.columns.join(", ")
+                        ),
+                    ),
+                )
+            })
+            .collect(),
+    );
+    compare_named_objects(
+        SchemaObjectKind::Trigger,
+        source
+            .triggers
+            .iter()
+            .map(|t| {
+                (
+                    format!(
+                        "{}.{}",
+                        t.table_name.to_ascii_lowercase(),
+                        t.name.to_ascii_lowercase()
+                    ),
+                    (
+                        t.schema.clone(),
+                        t.name.clone(),
+                        t.definition_sql.clone().unwrap_or_default(),
+                    ),
+                )
+            })
+            .collect(),
+        target
+            .triggers
+            .iter()
+            .map(|t| {
+                (
+                    format!(
+                        "{}.{}",
+                        t.table_name.to_ascii_lowercase(),
+                        t.name.to_ascii_lowercase()
+                    ),
+                    (
+                        t.schema.clone(),
+                        t.name.clone(),
+                        t.definition_sql.clone().unwrap_or_default(),
+                    ),
+                )
+            })
+            .collect(),
+    );
+    compare_named_objects(
+        SchemaObjectKind::Function,
+        source
+            .routines
+            .iter()
+            .filter(|r| r.kind == RoutineKind::Function)
+            .map(|r| {
+                (
+                    format!(
+                        "{}({})",
+                        r.name.to_ascii_lowercase(),
+                        r.arguments.as_deref().unwrap_or("")
+                    ),
+                    (
+                        r.schema.clone(),
+                        r.name.clone(),
+                        r.definition_sql.clone().unwrap_or_default(),
+                    ),
+                )
+            })
+            .collect(),
+        target
+            .routines
+            .iter()
+            .filter(|r| r.kind == RoutineKind::Function)
+            .map(|r| {
+                (
+                    format!(
+                        "{}({})",
+                        r.name.to_ascii_lowercase(),
+                        r.arguments.as_deref().unwrap_or("")
+                    ),
+                    (
+                        r.schema.clone(),
+                        r.name.clone(),
+                        r.definition_sql.clone().unwrap_or_default(),
+                    ),
+                )
+            })
+            .collect(),
+    );
+    compare_named_objects(
+        SchemaObjectKind::Procedure,
+        source
+            .routines
+            .iter()
+            .filter(|r| r.kind == RoutineKind::Procedure)
+            .map(|r| {
+                (
+                    format!(
+                        "{}({})",
+                        r.name.to_ascii_lowercase(),
+                        r.arguments.as_deref().unwrap_or("")
+                    ),
+                    (
+                        r.schema.clone(),
+                        r.name.clone(),
+                        r.definition_sql.clone().unwrap_or_default(),
+                    ),
+                )
+            })
+            .collect(),
+        target
+            .routines
+            .iter()
+            .filter(|r| r.kind == RoutineKind::Procedure)
+            .map(|r| {
+                (
+                    format!(
+                        "{}({})",
+                        r.name.to_ascii_lowercase(),
+                        r.arguments.as_deref().unwrap_or("")
+                    ),
+                    (
+                        r.schema.clone(),
+                        r.name.clone(),
+                        r.definition_sql.clone().unwrap_or_default(),
+                    ),
+                )
+            })
+            .collect(),
+    );
 
     let mode = if same_engine {
         SchemaDiffMode::ExecutableSameEngine
@@ -468,8 +751,12 @@ pub fn diff_schema_snapshots(
             removed_tables,
             modified_tables,
             unchanged_tables,
+            added_objects,
+            removed_objects,
+            modified_objects,
         },
         table_diffs,
+        object_diffs,
         statements,
         warnings,
     })

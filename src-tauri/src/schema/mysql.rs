@@ -1,6 +1,7 @@
 use crate::api::protocol_v1::ApiError;
 use crate::api::schema::{
-    ColumnDraft, MigrationWarning, PlannedStatement, SchemaDraft, WarningSeverity,
+    CheckConstraintDraft, ColumnDraft, IndexDraft, MigrationWarning, PlannedStatement, SchemaDraft,
+    WarningSeverity,
 };
 use crate::drivers::{group_foreign_keys, GroupedForeignKey};
 use crate::schema::planner::make_drop_statement;
@@ -8,6 +9,23 @@ use std::collections::{BTreeMap, HashMap};
 
 fn q(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
+}
+
+fn format_mysql_create_index(tbl: &str, idx: &IndexDraft) -> PlannedStatement {
+    let unique = if idx.unique { "UNIQUE " } else { "" };
+    let cols = idx
+        .columns
+        .iter()
+        .map(|c| q(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    PlannedStatement {
+        sql: format!("CREATE {unique}INDEX {} ON {tbl} ({cols});", q(&idx.name)),
+        destructive: false,
+        requires_confirmation: false,
+        commented_out: false,
+        lock_impact: "INPLACE index creation (shared metadata lock)".into(),
+    }
 }
 
 fn table_ref(draft: &SchemaDraft) -> String {
@@ -93,9 +111,52 @@ pub fn plan_mysql_ddl(
                 }
             }
         }
+        for idx in &draft.desired_indexes {
+            let cols = idx
+                .columns
+                .iter()
+                .map(|c| q(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if idx.unique {
+                defs.push(format!("UNIQUE KEY {} ({cols})", q(&idx.name)));
+            } else {
+                defs.push(format!("KEY {} ({cols})", q(&idx.name)));
+            }
+        }
+        for chk in &draft.desired_checks {
+            defs.push(format!(
+                "CONSTRAINT {} CHECK ({})",
+                q(&chk.name),
+                chk.expression.trim()
+            ));
+        }
+        let charset = draft
+            .table_options
+            .charset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("utf8mb4");
+        let collate_sql = draft
+            .table_options
+            .collation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!(" COLLATE={c}"))
+            .unwrap_or_default();
+        let comment_sql = draft
+            .table_options
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!(" COMMENT='{}'", c.replace('\'', "''")))
+            .unwrap_or_default();
         stmts.push(PlannedStatement {
             sql: format!(
-                "CREATE TABLE {tbl} (\n  {}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;",
+                "CREATE TABLE {tbl} (\n  {}\n) ENGINE=InnoDB DEFAULT CHARSET={charset}{collate_sql}{comment_sql};",
                 defs.join(",\n  ")
             ),
             destructive: false,
@@ -252,6 +313,106 @@ pub fn plan_mysql_ddl(
                     fk.to_table,
                     fk.to_columns.join(", ")
                 ),
+            });
+        }
+    }
+
+    // Indexes / Unique Indexes on existing MySQL tables
+    let ex_idx: HashMap<String, &IndexDraft> = draft
+        .existing_indexes
+        .iter()
+        .map(|i| (i.name.to_ascii_lowercase(), i))
+        .collect();
+    let ds_idx: HashMap<String, &IndexDraft> = draft
+        .desired_indexes
+        .iter()
+        .map(|i| (i.name.to_ascii_lowercase(), i))
+        .collect();
+    for prev in &draft.existing_indexes {
+        let key = prev.name.to_ascii_lowercase();
+        match ds_idx.get(&key) {
+            None => {
+                warnings.push(MigrationWarning {
+                    severity: WarningSeverity::Danger,
+                    code: "DESTRUCTIVE_DROP_INDEX".into(),
+                    message: format!("Dropping index '{}' on MySQL table", prev.name),
+                });
+                stmts.push(make_drop_statement(
+                    format!("DROP INDEX {} ON {tbl};", q(&prev.name)),
+                    draft.allow_destructive_drop,
+                    "Metadata lock (drop index)",
+                ));
+            }
+            Some(next) if *next != prev => {
+                stmts.push(make_drop_statement(
+                    format!("DROP INDEX {} ON {tbl};", q(&prev.name)),
+                    draft.allow_destructive_drop,
+                    "Metadata lock (rebuild index drop)",
+                ));
+                stmts.push(format_mysql_create_index(&tbl, next));
+            }
+            _ => {}
+        }
+    }
+    for idx in &draft.desired_indexes {
+        if !ex_idx.contains_key(&idx.name.to_ascii_lowercase()) {
+            stmts.push(format_mysql_create_index(&tbl, idx));
+        }
+    }
+
+    // CHECK constraints on existing MySQL 8+ tables
+    let ex_chk: HashMap<String, &CheckConstraintDraft> = draft
+        .existing_checks
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c))
+        .collect();
+    let ds_chk: HashMap<String, &CheckConstraintDraft> = draft
+        .desired_checks
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c))
+        .collect();
+    for prev in &draft.existing_checks {
+        let key = prev.name.to_ascii_lowercase();
+        if ds_chk.get(&key).copied() != Some(prev) {
+            warnings.push(MigrationWarning {
+                severity: WarningSeverity::Danger,
+                code: "DESTRUCTIVE_DROP_CHECK".into(),
+                message: format!("Dropping CHECK constraint '{}'", prev.name),
+            });
+            stmts.push(make_drop_statement(
+                format!("ALTER TABLE {tbl} DROP CHECK {};", q(&prev.name)),
+                draft.allow_destructive_drop,
+                "Metadata lock (drop CHECK constraint)",
+            ));
+        }
+    }
+    for chk in &draft.desired_checks {
+        if ex_chk.get(&chk.name.to_ascii_lowercase()).copied() != Some(chk) {
+            stmts.push(PlannedStatement {
+                sql: format!(
+                    "ALTER TABLE {tbl} ADD CONSTRAINT {} CHECK ({});",
+                    q(&chk.name),
+                    chk.expression.trim()
+                ),
+                destructive: false,
+                requires_confirmation: true,
+                commented_out: false,
+                lock_impact: "Metadata lock (validates existing rows against CHECK)".into(),
+            });
+        }
+    }
+
+    if let Some(ref tbl_cmt) = draft.table_options.comment {
+        if !tbl_cmt.trim().is_empty() {
+            stmts.push(PlannedStatement {
+                sql: format!(
+                    "ALTER TABLE {tbl} COMMENT = '{}';",
+                    tbl_cmt.replace('\'', "''")
+                ),
+                destructive: false,
+                requires_confirmation: false,
+                commented_out: false,
+                lock_impact: "Metadata-only table comment update".into(),
             });
         }
     }

@@ -52,6 +52,9 @@ pub enum CredentialKind {
     DatabasePassword,
     SshPrivateKey,
     SshPassphrase,
+    SshPassword,
+    TlsClientKey,
+    ProxyPassword,
     AiApiKey,
     AuditMasterKey,
 }
@@ -62,6 +65,9 @@ impl CredentialKind {
             Self::DatabasePassword => "db-password",
             Self::SshPrivateKey => "ssh-private-key",
             Self::SshPassphrase => "ssh-passphrase",
+            Self::SshPassword => "ssh-password",
+            Self::TlsClientKey => "tls-client-key",
+            Self::ProxyPassword => "proxy-password",
             Self::AiApiKey => "ai-api-key",
             Self::AuditMasterKey => "audit-key",
         }

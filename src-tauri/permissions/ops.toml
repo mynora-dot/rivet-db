@@ -1,0 +1,51 @@
+"$schema" = "schemas/schema.json"
+
+[[permission]]
+identifier = "allow-backup-start"
+description = "Allow running atomic logical SQL backup to a single-use scoped export destination"
+commands.allow = ["backup_start"]
+
+[[permission]]
+identifier = "allow-restore-preview"
+description = "Allow inspecting a staged SQL backup script via Rust SQL Guard without executing it"
+commands.allow = ["restore_preview"]
+
+[[permission]]
+identifier = "allow-restore-execute"
+description = "Allow executing a transactional SQL backup restore under SQL Guard, WriteCapability, and AEAD audit"
+commands.allow = ["restore_execute"]
+
+[[permission]]
+identifier = "allow-audit-list"
+description = "Allow listing AEAD audit record summaries from local rivet_meta.db"
+commands.allow = ["audit_list"]
+
+[[permission]]
+identifier = "allow-audit-detail"
+description = "Allow inspecting a single AEAD audit record with ChaCha20-Poly1305 tag verification and redacted preview"
+commands.allow = ["audit_detail"]
+
+[[permission]]
+identifier = "allow-pii-rule-list"
+description = "Allow listing custom column PII masking rules from local rivet_meta.db"
+commands.allow = ["pii_rule_list"]
+
+[[permission]]
+identifier = "allow-pii-rule-save"
+description = "Allow creating or updating a custom column PII masking rule synced into DefaultMaskingPolicy"
+commands.allow = ["pii_rule_save"]
+
+[[permission]]
+identifier = "allow-pii-rule-delete"
+description = "Allow deleting a custom column PII masking rule"
+commands.allow = ["pii_rule_delete"]
+
+[[permission]]
+identifier = "allow-activity-snapshot"
+description = "Allow capturing real-time Rivet task, transaction, pool, and database session activity telemetry"
+commands.allow = ["activity_snapshot"]
+
+[[permission]]
+identifier = "allow-activity-cancel-session"
+description = "Allow cancelling a local Rivet task/transaction or verified remote database session"
+commands.allow = ["activity_cancel_session"]

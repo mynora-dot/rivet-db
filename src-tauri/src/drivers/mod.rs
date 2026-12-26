@@ -5,13 +5,17 @@ pub mod mysql;
 pub mod postgres;
 pub mod redis;
 pub mod sqlite;
+pub mod tunnel;
 pub mod value;
 
+use crate::api::connection::{CatalogDiscoveryResponse, ProxyConfig, SshConfig, TlsConfig};
 use crate::drivers::error::DriverError;
 use crate::drivers::mysql::MysqlDriver;
 use crate::drivers::postgres::PostgresDriver;
 use crate::drivers::sqlite::SqliteDriver;
+use crate::security::keyring::SecretBytes;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -38,6 +42,31 @@ pub struct DriverCapabilities {
     pub unsigned_integer: bool,
 }
 
+/// Transient resolved secrets passed ONLY into driver `connect()`.
+/// Cleared before storing `DriverConnectionConfig` in `ConnectionRegistry`.
+#[derive(Clone, Default)]
+pub struct ResolvedDriverSecrets {
+    pub db_password: Option<SecretBytes>,
+    pub tls_client_key_pem: Option<SecretBytes>,
+    pub ssh_password: Option<SecretBytes>,
+    pub ssh_private_key_pem: Option<SecretBytes>,
+    pub ssh_passphrase: Option<SecretBytes>,
+    pub proxy_password: Option<SecretBytes>,
+}
+
+impl fmt::Debug for ResolvedDriverSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedDriverSecrets")
+            .field("db_password", &self.db_password.is_some())
+            .field("tls_client_key_pem", &self.tls_client_key_pem.is_some())
+            .field("ssh_password", &self.ssh_password.is_some())
+            .field("ssh_private_key_pem", &self.ssh_private_key_pem.is_some())
+            .field("ssh_passphrase", &self.ssh_passphrase.is_some())
+            .field("proxy_password", &self.proxy_password.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DriverConnectionConfig {
     pub conn_id: String,
@@ -45,12 +74,49 @@ pub struct DriverConnectionConfig {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub database: String,
+    pub default_schema: Option<String>,
     pub username: Option<String>,
     /// Secret reference only — never stored in `rivet_meta.db` or logs.
     pub credential_ref: Option<String>,
     /// Optional ephemeral connection URI used exclusively in memory during Spike 2 integration tests.
     pub ephemeral_uri: Option<String>,
     pub read_only: bool,
+    pub tls: TlsConfig,
+    pub ssh: SshConfig,
+    pub proxy: ProxyConfig,
+    pub resolved_secrets: ResolvedDriverSecrets,
+}
+
+impl Default for DriverConnectionConfig {
+    fn default() -> Self {
+        Self {
+            conn_id: String::new(),
+            engine: EngineKind::Sqlite,
+            host: None,
+            port: None,
+            database: String::new(),
+            default_schema: None,
+            username: None,
+            credential_ref: None,
+            ephemeral_uri: None,
+            read_only: false,
+            tls: TlsConfig::default(),
+            ssh: SshConfig::default(),
+            proxy: ProxyConfig::default(),
+            resolved_secrets: ResolvedDriverSecrets::default(),
+        }
+    }
+}
+
+impl DriverConnectionConfig {
+    /// Returns a copy stripped of all transient secret material for long-lived registry storage.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            ephemeral_uri: None,
+            resolved_secrets: ResolvedDriverSecrets::default(),
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -238,13 +304,144 @@ pub struct TableMeta {
     pub row_count_estimate: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SchemaObjectKind {
+    Table,
+    View,
+    Index,
+    Trigger,
+    Function,
+    Procedure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewMeta {
+    pub schema: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub columns: Vec<ColumnMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_sql: Option<String>,
+    #[serde(default)]
+    pub is_materialized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexMeta {
+    pub schema: Option<String>,
+    pub name: String,
+    pub table_name: String,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub unique: bool,
+    #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_sql: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerMeta {
+    pub schema: Option<String>,
+    pub name: String,
+    pub table_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<String>,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_sql: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoutineKind {
+    Function,
+    Procedure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineMeta {
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: RoutineKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_sql: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaSnapshot {
     pub conn_id: String,
     pub generation: u64,
     pub schema_hash: String,
+    #[serde(default)]
+    pub schemas: Vec<String>,
     pub tables: Vec<TableMeta>,
+    #[serde(default)]
+    pub views: Vec<ViewMeta>,
+    #[serde(default)]
+    pub indexes: Vec<IndexMeta>,
+    #[serde(default)]
+    pub triggers: Vec<TriggerMeta>,
+    #[serde(default)]
+    pub routines: Vec<RoutineMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaObjectListResponse {
+    pub conn_id: String,
+    pub generation: u64,
+    pub schema: Option<String>,
+    pub kind: SchemaObjectKind,
+    #[serde(default)]
+    pub tables: Vec<TableMeta>,
+    #[serde(default)]
+    pub views: Vec<ViewMeta>,
+    #[serde(default)]
+    pub indexes: Vec<IndexMeta>,
+    #[serde(default)]
+    pub triggers: Vec<TriggerMeta>,
+    #[serde(default)]
+    pub routines: Vec<RoutineMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaObjectDetail {
+    pub conn_id: String,
+    pub generation: u64,
+    pub kind: SchemaObjectKind,
+    pub schema: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
+    pub ddl_sql: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<IndexMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<TriggerMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<RoutineMeta>,
 }
 
 /// Object-safe multi-engine driver trait (never exposes `sqlx::Database`).
@@ -278,6 +475,45 @@ impl EngineDriver {
             Self::Sqlite(_) => {}
             Self::Mysql(d) => d.sync_generation(conn_id, generation),
             Self::Postgres(d) => d.sync_generation(conn_id, generation),
+        }
+    }
+
+    pub async fn discover_catalog(
+        &self,
+        lease: &ConnectionLease,
+    ) -> Result<CatalogDiscoveryResponse, DriverError> {
+        match self {
+            Self::Sqlite(d) => d.discover_catalog(lease).await,
+            Self::Mysql(d) => d.discover_catalog(lease).await,
+            Self::Postgres(d) => d.discover_catalog(lease).await,
+        }
+    }
+
+    pub async fn list_objects(
+        &self,
+        lease: &ConnectionLease,
+        schema: Option<&str>,
+        kind: SchemaObjectKind,
+    ) -> Result<SchemaObjectListResponse, DriverError> {
+        match self {
+            Self::Sqlite(d) => d.list_objects(lease, schema, kind).await,
+            Self::Mysql(d) => d.list_objects(lease, schema, kind).await,
+            Self::Postgres(d) => d.list_objects(lease, schema, kind).await,
+        }
+    }
+
+    pub async fn object_detail(
+        &self,
+        lease: &ConnectionLease,
+        schema: Option<&str>,
+        kind: SchemaObjectKind,
+        name: &str,
+        table_name: Option<&str>,
+    ) -> Result<SchemaObjectDetail, DriverError> {
+        match self {
+            Self::Sqlite(d) => d.object_detail(lease, schema, kind, name, table_name).await,
+            Self::Mysql(d) => d.object_detail(lease, schema, kind, name, table_name).await,
+            Self::Postgres(d) => d.object_detail(lease, schema, kind, name, table_name).await,
         }
     }
 

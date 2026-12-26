@@ -213,6 +213,7 @@ fn conn_unlock_prod_flow_enforces_keyring_generation_and_token_reverification() 
                 credential_ref: Some("keyring://db-password/prod-pg-orders".into()),
                 ephemeral_uri: None,
                 read_only: true,
+                ..Default::default()
             },
             Arc::new(EngineDriver::Postgres(PostgresDriver::new())),
         )

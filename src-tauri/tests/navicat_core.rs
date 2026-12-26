@@ -36,6 +36,9 @@ async fn sqlite_sql_execute_write_guard_and_grid_insert_end_to_end() {
             engine: EngineKind::Sqlite,
             environment: Environment::Dev,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: None,
             port: None,
             database_name: db_path.to_string_lossy().into_owned(),
@@ -43,6 +46,7 @@ async fn sqlite_sql_execute_write_guard_and_grid_insert_end_to_end() {
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         },
     )
@@ -57,6 +61,9 @@ async fn sqlite_sql_execute_write_guard_and_grid_insert_end_to_end() {
                 engine: EngineKind::Sqlite,
                 environment: Environment::Dev,
                 group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
                 host: None,
                 port: None,
                 database_name: db_path.to_string_lossy().into_owned(),
@@ -64,6 +71,7 @@ async fn sqlite_sql_execute_write_guard_and_grid_insert_end_to_end() {
                 credential_ref: None,
                 tls_config_json: "{}".into(),
                 ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
                 readonly_default: false,
             },
         )
@@ -89,6 +97,7 @@ async fn sqlite_sql_execute_write_guard_and_grid_insert_end_to_end() {
                 credential_ref: None,
                 ephemeral_uri: None,
                 read_only: false,
+                ..Default::default()
             },
             Environment::Dev,
             Arc::new(EngineDriver::Sqlite(drv)),
@@ -243,6 +252,9 @@ async fn live_mysql_ddl_execute_and_grid_insert_commit() {
             engine: EngineKind::Mysql,
             environment: Environment::Dev,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: Some("127.0.0.1".into()),
             port: Some(33306),
             database_name: "rivet_test".into(),
@@ -250,6 +262,7 @@ async fn live_mysql_ddl_execute_and_grid_insert_commit() {
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         },
     )
@@ -271,6 +284,7 @@ async fn live_mysql_ddl_execute_and_grid_insert_commit() {
         credential_ref: None,
         ephemeral_uri: Some(url),
         read_only: false,
+                ..Default::default()
     };
     drv.connect(cfg.clone()).await.expect("connect live mysql");
     let driver = Arc::new(EngineDriver::Mysql(drv));
@@ -319,6 +333,11 @@ async fn live_mysql_ddl_execute_and_grid_insert_commit() {
                 allow_destructive_drop: false,
                 existing_foreign_keys: vec![],
                 desired_foreign_keys: vec![],
+                existing_indexes: vec![],
+                desired_indexes: vec![],
+                existing_checks: vec![],
+                desired_checks: vec![],
+                table_options: Default::default(),
             },
         },
     )
@@ -436,6 +455,9 @@ async fn live_postgres_ddl_execute_and_grid_insert_commit() {
             engine: EngineKind::Postgres,
             environment: Environment::Dev,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: Some("127.0.0.1".into()),
             port: Some(55432),
             database_name: "rivet_test".into(),
@@ -443,6 +465,7 @@ async fn live_postgres_ddl_execute_and_grid_insert_commit() {
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         },
     )
@@ -464,6 +487,7 @@ async fn live_postgres_ddl_execute_and_grid_insert_commit() {
         credential_ref: None,
         ephemeral_uri: Some(url),
         read_only: false,
+                ..Default::default()
     };
     drv.connect(cfg.clone())
         .await
@@ -513,6 +537,11 @@ async fn live_postgres_ddl_execute_and_grid_insert_commit() {
                 allow_destructive_drop: false,
                 existing_foreign_keys: vec![],
                 desired_foreign_keys: vec![],
+                existing_indexes: vec![],
+                desired_indexes: vec![],
+                existing_checks: vec![],
+                desired_checks: vec![],
+                table_options: Default::default(),
             },
         },
     )

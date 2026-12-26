@@ -107,6 +107,7 @@ async fn mysql_kill_query_rejects_closed_lease_and_runs_live_when_url_set() {
             credential_ref: None,
             ephemeral_uri: Some(mysql_url),
             read_only: true,
+                ..Default::default()
         })
         .await
         .expect("connect live MySQL");

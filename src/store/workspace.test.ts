@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { selectActiveTabConnection } from './selectors';
-import { createWorkspaceStore, type CancelTaskAdapter } from './workspace';
+import {
+  createWorkspaceStore,
+  resolveBatchCloseTabIds,
+  type CancelTaskAdapter,
+} from './workspace';
 
 describe('WorkspaceStore & TaskRegistry (T1-04)', () => {
   it('derives titlebar connection exclusively from active tab across DEV/PROD switches', () => {
@@ -187,5 +191,82 @@ describe('WorkspaceStore & TaskRegistry (T1-04)', () => {
     expect(reg.drainedEvents.length).toBe(1);
     const updatedTab = store.getState().tabs.tabs.find((t) => t.id === liveTabId);
     expect(updatedTab?.result.totalRows).toBe(1);
+  });
+
+  it('resolveBatchCloseTabIds computes exact targets for other, right, left, and all scopes', () => {
+    const list = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }];
+    expect(resolveBatchCloseTabIds(list, 'b', 'other')).toEqual(['a', 'c', 'd']);
+    expect(resolveBatchCloseTabIds(list, 'b', 'right')).toEqual(['c', 'd']);
+    expect(resolveBatchCloseTabIds(list, 'b', 'left')).toEqual(['a']);
+    expect(resolveBatchCloseTabIds(list, 'b', 'all')).toEqual(['a', 'b', 'c', 'd']);
+
+    expect(resolveBatchCloseTabIds(list, 'a', 'left')).toEqual([]);
+    expect(resolveBatchCloseTabIds(list, 'd', 'right')).toEqual([]);
+    expect(resolveBatchCloseTabIds([{ id: 'only' }], 'only', 'other')).toEqual([]);
+    expect(resolveBatchCloseTabIds(list, 'missing', 'other')).toEqual([]);
+  });
+
+  it('closeTabs cancels in-flight tasks across closed tabs and updates activeTabId safely', async () => {
+    const cancelSpy = vi.fn<CancelTaskAdapter>(async () => {});
+    const store = createWorkspaceStore(cancelSpy);
+
+    const tabA = store.getState().tabs.tabs[0]!.id;
+    const tabB = store.getState().tabs.tabs[1]!.id;
+    const tabC = store.getState().openTab({
+      kind: 'sql',
+      title: 'Query C',
+      connId: 'sqlite-default',
+      sqlText: 'SELECT 3',
+    });
+    const tabD = store.getState().openTab({
+      kind: 'sql',
+      title: 'Query D',
+      connId: 'sqlite-default',
+      sqlText: 'SELECT 4',
+    });
+
+    // Active tab is D; register running tasks on C and D
+    store.getState().registerTask({
+      taskId: 'task-c',
+      connId: 'sqlite-default',
+      generation: 1,
+      ownerId: tabC,
+      protocol: 'query_v1',
+      status: 'Running',
+    });
+    store.getState().registerTask({
+      taskId: 'task-d',
+      connId: 'sqlite-default',
+      generation: 1,
+      ownerId: tabD,
+      protocol: 'query_v1',
+      status: 'Running',
+    });
+
+    // Close right of tabB -> closes C and D; active tab was D, so preferredActiveTabId (tabB) activates
+    const rightIds = resolveBatchCloseTabIds(store.getState().tabs.tabs, tabB, 'right');
+    await store.getState().closeTabs(rightIds, tabB);
+
+    expect(store.getState().tabs.tabs.map((t) => t.id)).toEqual([tabA, tabB]);
+    expect(store.getState().tabs.activeTabId).toBe(tabB);
+    expect(cancelSpy).toHaveBeenCalledTimes(2);
+    expect(
+      store.getState().receiveQueryEvent({
+        event: 'chunk',
+        protocolVersion: 1,
+        taskId: 'task-c',
+        connId: 'sqlite-default',
+        connGeneration: 1,
+        seq: 0,
+        columns: ['id'],
+        rows: [[{ kind: 'int64', text: '1', signed: true }]],
+        byteSize: 32,
+      }),
+    ).toBe(false);
+
+    // Close all -> activeTabId becomes null
+    await store.getState().closeTabs([tabA, tabB]);
+    expect(store.getState().tabs.tabs).toEqual([]);
+    expect(store.getState().tabs.activeTabId).toBeNull();
   });
 });

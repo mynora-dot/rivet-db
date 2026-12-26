@@ -217,6 +217,9 @@ fn r2_03_audit_store_persists_master_key_in_keyring_across_restarts_and_fails_cl
                 engine: rivet_db_lib::drivers::EngineKind::Sqlite,
                 environment: Environment::Dev,
                 group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
                 host: None,
                 port: None,
                 database_name: "local.db".into(),
@@ -224,6 +227,7 @@ fn r2_03_audit_store_persists_master_key_in_keyring_across_restarts_and_fails_cl
                 credential_ref: None,
                 tls_config_json: "{}".into(),
                 ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
                 readonly_default: true,
             },
         )

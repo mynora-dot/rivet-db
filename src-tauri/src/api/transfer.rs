@@ -126,6 +126,10 @@ pub struct ExportRequest {
     pub generation: u64,
     pub owner_id: String,
     pub table: QualifiedName,
+    /// Optional read-only SQL query for direct query result export (validated via Rust `DefaultSqlGuard`).
+    /// When absent, exports `SELECT * FROM <table>`.
+    #[serde(default)]
+    pub sql: Option<String>,
     pub destination_handle: String,
     pub format: ExportFormat,
     pub mask_mode: ExportMaskMode,

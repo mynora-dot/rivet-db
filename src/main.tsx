@@ -9,15 +9,21 @@ import {
   IconBookmark,
   IconCheck,
   IconChevronDown,
+  IconChevronLeft,
   IconChevronRight,
+  IconCode,
   IconColumns,
   IconCopy,
   IconDatabase,
   IconEdit,
+  IconEye,
   IconFileCode,
   IconFilter,
+  IconFolder,
+  IconFolderOpen,
   IconGitCompare,
   IconHistory,
+  IconKey,
   IconLayers,
   IconLock,
   IconMoon,
@@ -31,6 +37,7 @@ import {
   IconShare2,
   IconSparkles,
   IconSquare,
+  IconStar,
   IconSun,
   IconTable,
   IconTerminal,
@@ -38,14 +45,41 @@ import {
   IconTrash,
   IconUnlock,
   IconX,
+  IconZap,
 } from './components/Icons';
 import { CustomSelect } from './components/Select';
 import { toast, ToastContainer } from './components/Toast';
 import { NewConnectionModal } from './connection/NewConnectionModal';
+import {
+  groupConnections,
+  type ConnectionSortMode,
+} from './connection/organization';
 import { UnlockProdModal } from './connection/UnlockProdModal';
+import { connectionSummaryToView, type ConnectionView } from './store/connection';
+import { ObjectInspectorPane } from './explorer/ObjectInspectorPane';
+import {
+  buildDropObjectSql,
+  filterSchemaBucket,
+  groupSnapshotBySchema,
+  patchSingleObjectInSnapshot,
+  type ObjectCategoryKey,
+} from './explorer/objectTree';
 import { ErDiagram } from './er/ErDiagram';
+import { OpsWorkbench } from './ops/OpsWorkbench';
+import {
+  buildPersistedWorkspaceSnapshot,
+  parsePersistedWorkspaceSnapshot,
+  WORKSPACE_TABS_STORAGE_KEY,
+} from './ops/types';
 import { RedisWorkbench } from './redis/RedisWorkbench';
 import { DataGrid } from './grid/DataGrid';
+import {
+  buildServerWhereSql,
+  createFilterCondition,
+  GRID_FILTER_OPERATORS,
+  type FilterCombinator,
+  type GridFilterOperator,
+} from './grid/filters';
 import {
   advanceKeysetCursor,
   buildKeysetPageRequest,
@@ -71,31 +105,49 @@ import {
   commitGridTx,
   deleteConnection,
   deleteSavedQuery,
+  discoverConnectionCatalog,
+  duplicateConnection,
   executeDdlMigration,
   executeSqlWrite,
+  fetchExactTableCount,
+  fetchSchemaObjectDetail,
   fetchSchemaSnapshot,
   formatIpcError,
   listConnections,
   listSavedQueries,
+  listSchemaObjects,
   pingConnection,
   planDdlMigration,
   QUERY_PROTOCOL_VERSION,
+  reconnectConnection,
   registerScopedTransferFile,
   relockProdConnection,
+  reorderConnections,
+  rollbackSqlTx,
   saveNamedQuery,
   stageImportCsvBytes,
   startExport,
   startImport,
   startQueryV1,
+  updateConnection,
+  updateConnectionMeta,
+  type CatalogDiscoveryResponseDto,
+  type CheckConstraintDraftDto,
   type ColumnDraftDto,
+  type ForeignKeyMetaDto,
+  type IndexDraftDto,
   type MigrationPlanDto,
   type SavedQueryDto,
+  type SchemaObjectDetailDto,
+  type SchemaObjectKindDto,
   type SchemaSnapshotDto,
   type SchemaTableDto,
+  type TableOptionsDraftDto,
   type ValueEnvelopeV2,
 } from './ipc/query_v1';
 
 import { SchemaDesigner } from './schema/SchemaDesigner';
+import { extractDdlFailureRecovery, type DdlFailureRecoveryInfo } from './schema/types';
 import { SchemaDiffView } from './schema/SchemaDiffView';
 import { SqlConsole } from './sql/SqlConsole';
 import { resolveShortcutAction } from './sql/shortcuts';
@@ -107,7 +159,9 @@ import {
 } from './store/selectors';
 import {
   createInitialGridTabState,
+  resolveBatchCloseTabIds,
   useWorkspaceStore,
+  type BatchCloseTabScope,
   type GridFilterOp,
   type TabView,
 } from './store/workspace';
@@ -189,6 +243,52 @@ const BROWSER_PREVIEW_SCHEMA: SchemaSnapshotDto = {
       ],
     },
   ],
+  schemas: ['main'],
+  views: [
+    {
+      schema: 'main',
+      name: 'v_vip_orders',
+      isMaterialized: false,
+      columns: [
+        { name: 'id', dataType: 'INTEGER', nullable: false, isPrimaryKey: false },
+        { name: 'order_no', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'username', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+        { name: 'total_amount', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+      ],
+      definitionSql:
+        "CREATE VIEW v_vip_orders AS SELECT o.id, o.order_no, u.username, o.total_amount FROM orders o JOIN users u ON u.id = o.user_id WHERE u.tier = 'VIP';",
+    },
+  ],
+  indexes: [
+    {
+      schema: 'main',
+      name: 'idx_orders_user_status',
+      tableName: 'orders',
+      columns: ['user_id', 'status'],
+      unique: false,
+      isPrimary: false,
+      method: 'btree',
+    },
+    {
+      schema: 'main',
+      name: 'idx_products_sku',
+      tableName: 'products',
+      columns: ['sku'],
+      unique: true,
+      isPrimary: false,
+      method: 'btree',
+    },
+  ],
+  triggers: [
+    {
+      schema: 'main',
+      name: 'trg_orders_bump_version',
+      tableName: 'orders',
+      timing: 'AFTER',
+      events: ['UPDATE'],
+    },
+  ],
+  routines: [],
 };
 
 const BROWSER_PREVIEW_ROWS: Record<string, { columns: string[]; rows: ValueEnvelopeV2[][] }> = {
@@ -512,6 +612,7 @@ function GridTabPane({
   capability,
   commitSignal,
   onDirtyCountChange,
+  onFkJump,
 }: {
   tab: TabView;
   engine: 'sqlite' | 'mysql' | 'postgres';
@@ -521,6 +622,7 @@ function GridTabPane({
   capability?: import('./store/security').CapabilityView;
   commitSignal: number;
   onDirtyCountChange?: (tabId: string, count: number) => void;
+  onFkJump?: (targetTable: string, targetColumn: string, value: ValueEnvelopeV2) => void;
 }) {
   const gridState = tab.gridState ?? createInitialGridTabState();
   const {
@@ -530,10 +632,19 @@ function GridTabPane({
     filterCol,
     filterOp,
     filterVal,
+    filterConditions = [],
+    filterCombinator = 'AND',
+    exactTotalRows = null,
+    lastLoadedAtMs = null,
     hasInitialized,
     stagedRows,
     insertedRows = [],
   } = gridState;
+  const [staleNowMs, setStaleNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setStaleNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const [selectedRowIndex, setSelectedRowIndex] = useState<number | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -682,6 +793,28 @@ function GridTabPane({
         sql = `SELECT ${selectColumnsSql} FROM ${quotedTable} ${whereClause} ORDER BY ${orderTerms.join(', ')} LIMIT ${limit} OFFSET ${offset}`;
       }
       setTabError(tab.id, null);
+
+      if (isTauriRuntime) {
+        void fetchExactTableCount({
+          connId: tab.connId,
+          generation,
+          table: { schema: tableMeta?.schema ?? null, name: table },
+          whereSql: effectiveWhere ?? null,
+        })
+          .then((cnt) => {
+            updateTabGridState(tab.id, (prev) => ({
+              ...prev,
+              exactTotalRows: cnt.exactCount,
+              lastLoadedAtMs: Date.now(),
+            }));
+          })
+          .catch(() => {
+            updateTabGridState(tab.id, (prev) => ({
+              ...prev,
+              lastLoadedAtMs: Date.now(),
+            }));
+          });
+      }
 
       if (!isTauriRuntime) {
         const preview = BROWSER_PREVIEW_ROWS[table] ?? BROWSER_PREVIEW_ROWS.orders!;
@@ -922,6 +1055,29 @@ function GridTabPane({
     });
   };
 
+  const handleJumpToPage = (targetPageIdx: number) => {
+    guardStagedNavigation(`跳转至第 ${targetPageIdx + 1} 页`, () => {
+      updateTabGridState(tab.id, (prev) => ({
+        ...prev,
+        pageIndex: targetPageIdx,
+        pageState: {
+          ...prev.pageState,
+          cursor: null,
+          prevCursors: Array.from({ length: targetPageIdx }, (_, i) => String(i)),
+          nextCursor: null,
+        },
+      }));
+      void loadPage(
+        pageState.limit,
+        pageState.sortColumn,
+        pageState.sortDirection,
+        null,
+        targetPageIdx,
+        false,
+      );
+    });
+  };
+
   const handleStageCellEdit = useCallback(
     (rowIndex: number, colIndex: number, nextRaw: string, isNull: boolean) => {
       const origRow = tab.result.rows[rowIndex];
@@ -1080,12 +1236,14 @@ function GridTabPane({
         const literal = isNum && /^-?\d+(?:\.\d+)?$/.test(raw) ? raw : `'${raw.replace(/'/g, "''")}'`;
         pred = `${qCol} = ${literal}`;
       }
+      const newCond = createFilterCondition(colName, op, valStr);
       guardStagedNavigation(`按 ${colName} 筛选`, () => {
         updateTabGridState(tab.id, (prev) => ({
           ...prev,
           filterCol: colName,
           filterOp: op,
           filterVal: valStr,
+          filterConditions: [newCond],
           appliedWhereSql: pred,
           pageIndex: 0,
           pageState: { ...prev.pageState, cursor: null, prevCursors: [], nextCursor: null },
@@ -1224,21 +1382,18 @@ function GridTabPane({
 
   const handleApplyWhere = (e: React.FormEvent) => {
     e.preventDefault();
-    const col = filterCol || filterableColumns[0] || '';
-    if (!col) return;
-    const qCol = quoteSqlIdent(engine, col);
-    let pred: string;
-    if (filterOp === 'IS NULL' || filterOp === 'IS NOT NULL') {
-      pred = `${qCol} ${filterOp}`;
+    let pred: string | null;
+    if (filterConditions.length > 0) {
+      pred = buildServerWhereSql(engine, filterConditions, filterCombinator, tableMeta?.columns);
     } else {
-      const colMeta = tableMeta?.columns.find((c) => c.name === col);
-      const isNum = Boolean(colMeta && /INT|DEC|NUM|REAL|FLOAT/i.test(colMeta.dataType));
-      const trimmed = filterVal.trim();
-      const literal =
-        isNum && filterOp !== 'LIKE' && /^-?\d+(?:\.\d+)?$/.test(trimmed)
-          ? trimmed
-          : `'${filterVal.replace(/'/g, "''")}'`;
-      pred = `${qCol} ${filterOp} ${literal}`;
+      const col = filterCol || filterableColumns[0] || '';
+      if (!col) return;
+      pred = buildServerWhereSql(
+        engine,
+        [createFilterCondition(col, filterOp, filterVal)],
+        'AND',
+        tableMeta?.columns,
+      );
     }
     guardStagedNavigation('应用 WHERE 筛选', () => {
       updateTabGridState(tab.id, (prev) => ({
@@ -1257,12 +1412,41 @@ function GridTabPane({
         ...prev,
         appliedWhereSql: null,
         filterVal: '',
+        filterConditions: [],
         pageIndex: 0,
         pageState: { ...prev.pageState, cursor: null, prevCursors: [], nextCursor: null },
       }));
       void loadPage(pageState.limit, pageState.sortColumn, pageState.sortDirection, null, 0, true, null);
     });
   };
+
+  const handleAddFilterCondition = () => {
+    const defaultCol = filterableColumns[0] ?? '';
+    if (!defaultCol) return;
+    updateTabGridState(tab.id, (prev) => {
+      const existing =
+        prev.filterConditions.length > 0
+          ? prev.filterConditions
+          : prev.filterCol || prev.filterVal
+            ? [createFilterCondition(prev.filterCol || defaultCol, prev.filterOp, prev.filterVal)]
+            : [];
+      return {
+        ...prev,
+        filterConditions: [...existing, createFilterCondition(defaultCol, '=', '')],
+      };
+    });
+  };
+
+  const staleHint = useMemo(() => {
+    if (reconciledWarnings.length > 0) {
+      return `检测到页面数据与暂存快照存在 ${reconciledWarnings.length} 处漂移，建议刷新后核对`;
+    }
+    if (lastLoadedAtMs != null && staleNowMs - lastLoadedAtMs > 180_000) {
+      const mins = Math.floor((staleNowMs - lastLoadedAtMs) / 60_000);
+      return `当前页数据已加载 ${mins} 分钟，可能已过期`;
+    }
+    return null;
+  }, [lastLoadedAtMs, reconciledWarnings.length, staleNowMs]);
 
   const inspectedRow =
     selectedRowIndex !== null ? tab.result.rows[selectedRowIndex] ?? null : null;
@@ -1328,66 +1512,182 @@ function GridTabPane({
       )}
 
       {filterableColumns.length > 0 && (
-        <form className="rv-where-bar" onSubmit={handleApplyWhere}>
-          <span className="rv-where-label mono">
-            <IconFilter size={12} />
-            <span>WHERE</span>
-          </span>
-          <CustomSelect
-            className="mono"
-            style={{ width: 138 }}
-            ariaLabel="过滤字段"
-            value={filterCol || filterableColumns[0] || ''}
-            options={filterableColumns.map((c) => ({ value: c, label: c }))}
-            onChange={(v) => updateTabGridState(tab.id, (prev) => ({ ...prev, filterCol: v }))}
-          />
-          <CustomSelect
-            className="mono"
-            style={{ width: 110 }}
-            ariaLabel="过滤运算符"
-            value={filterOp}
-            options={[
-              { value: '=', label: '=' },
-              { value: '!=', label: '!=' },
-              { value: '>', label: '>' },
-              { value: '<', label: '<' },
-              { value: 'LIKE', label: 'LIKE' },
-              { value: 'IS NULL', label: 'IS NULL' },
-              { value: 'IS NOT NULL', label: 'IS NOT NULL' },
-            ]}
-            onChange={(v) =>
-              updateTabGridState(tab.id, (prev) => ({ ...prev, filterOp: v as GridFilterOp }))
-            }
-          />
-          {filterOp !== 'IS NULL' && filterOp !== 'IS NOT NULL' && (
-            <input
-              className="rv-input mono"
-              style={{ width: 180, height: 27 }}
-              placeholder={filterOp === 'LIKE' ? '%keyword%' : '过滤值...'}
-              value={filterVal}
-              onChange={(e) =>
-                updateTabGridState(tab.id, (prev) => ({ ...prev, filterVal: e.target.value }))
-              }
-            />
-          )}
-          <button type="submit" className="btn" disabled={isLoading}>
-            应用筛选
-          </button>
-          {appliedWhereSql && (
-            <button type="button" className="btn btn-ghost" onClick={handleClearWhere}>
-              清除
-            </button>
-          )}
-          {appliedWhereSql && (
-            <span className="rv-muted mono rv-truncate" title={appliedWhereSql}>
-              {appliedWhereSql}
+        <form className="rv-where-bar rv-where-multi" onSubmit={handleApplyWhere}>
+          <div className="rv-where-top-row">
+            <span className="rv-where-label mono">
+              <IconFilter size={12} />
+              <span>WHERE</span>
             </span>
+            {filterConditions.length === 0 ? (
+              <>
+                <CustomSelect
+                  className="mono"
+                  style={{ width: 138 }}
+                  ariaLabel="过滤字段"
+                  value={filterCol || filterableColumns[0] || ''}
+                  options={filterableColumns.map((c) => ({ value: c, label: c }))}
+                  onChange={(v) => updateTabGridState(tab.id, (prev) => ({ ...prev, filterCol: v }))}
+                />
+                <CustomSelect
+                  className="mono"
+                  style={{ width: 112 }}
+                  ariaLabel="过滤运算符"
+                  value={filterOp}
+                  options={GRID_FILTER_OPERATORS.map((op) => ({ value: op, label: op }))}
+                  onChange={(v) =>
+                    updateTabGridState(tab.id, (prev) => ({ ...prev, filterOp: v as GridFilterOp }))
+                  }
+                />
+                {filterOp !== 'IS NULL' && filterOp !== 'IS NOT NULL' && (
+                  <input
+                    className="rv-input mono"
+                    style={{ width: 180, height: 27 }}
+                    placeholder={filterOp === 'LIKE' ? '%keyword%' : '过滤值...'}
+                    value={filterVal}
+                    onChange={(e) =>
+                      updateTabGridState(tab.id, (prev) => ({ ...prev, filterVal: e.target.value }))
+                    }
+                  />
+                )}
+              </>
+            ) : (
+              <select
+                className="rv-param-type-select mono"
+                aria-label="多条件组合逻辑"
+                value={filterCombinator}
+                onChange={(e) =>
+                  updateTabGridState(tab.id, (prev) => ({
+                    ...prev,
+                    filterCombinator: e.target.value as FilterCombinator,
+                  }))
+                }
+              >
+                <option value="AND">满足全部 (AND)</option>
+                <option value="OR">满足任一 (OR)</option>
+              </select>
+            )}
+            <button
+              type="button"
+              className="btn rv-btn-xs"
+              onClick={handleAddFilterCondition}
+              title="添加多列过滤条件"
+            >
+              + 条件
+            </button>
+            <button type="submit" className="btn" disabled={isLoading}>
+              应用筛选
+            </button>
+            {(appliedWhereSql || filterConditions.length > 0) && (
+              <button type="button" className="btn btn-ghost" onClick={handleClearWhere}>
+                清除
+              </button>
+            )}
+            {appliedWhereSql && (
+              <span className="rv-muted mono rv-truncate" title={appliedWhereSql}>
+                {appliedWhereSql}
+              </span>
+            )}
+          </div>
+
+          {filterConditions.length > 0 && (
+            <div className="rv-where-cond-list">
+              {filterConditions.map((cond, idx) => (
+                <div key={cond.id} className="rv-where-cond-row">
+                  <input
+                    type="checkbox"
+                    checked={cond.enabled}
+                    onChange={(e) =>
+                      updateTabGridState(tab.id, (prev) => ({
+                        ...prev,
+                        filterConditions: prev.filterConditions.map((c) =>
+                          c.id === cond.id ? { ...c, enabled: e.target.checked } : c,
+                        ),
+                      }))
+                    }
+                  />
+                  {idx > 0 && (
+                    <span className="rv-muted mono" style={{ fontSize: 10.5, width: 26 }}>
+                      {filterCombinator}
+                    </span>
+                  )}
+                  <select
+                    className="rv-param-type-select mono"
+                    value={cond.column}
+                    onChange={(e) =>
+                      updateTabGridState(tab.id, (prev) => ({
+                        ...prev,
+                        filterConditions: prev.filterConditions.map((c) =>
+                          c.id === cond.id ? { ...c, column: e.target.value } : c,
+                        ),
+                      }))
+                    }
+                  >
+                    {filterableColumns.map((col) => (
+                      <option key={col} value={col}>
+                        {col}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="rv-param-type-select mono"
+                    value={cond.op}
+                    onChange={(e) =>
+                      updateTabGridState(tab.id, (prev) => ({
+                        ...prev,
+                        filterConditions: prev.filterConditions.map((c) =>
+                          c.id === cond.id ? { ...c, op: e.target.value as GridFilterOperator } : c,
+                        ),
+                      }))
+                    }
+                  >
+                    {GRID_FILTER_OPERATORS.map((op) => (
+                      <option key={op} value={op}>
+                        {op}
+                      </option>
+                    ))}
+                  </select>
+                  {cond.op !== 'IS NULL' && cond.op !== 'IS NOT NULL' && (
+                    <input
+                      className="rv-input mono"
+                      style={{ width: 170, height: 24, fontSize: 11.5 }}
+                      placeholder={cond.op === 'IN' ? 'val1, val2' : '条件值...'}
+                      value={cond.value}
+                      onChange={(e) =>
+                        updateTabGridState(tab.id, (prev) => ({
+                          ...prev,
+                          filterConditions: prev.filterConditions.map((c) =>
+                            c.id === cond.id ? { ...c, value: e.target.value } : c,
+                          ),
+                        }))
+                      }
+                    />
+                  )}
+                  <button
+                    type="button"
+                    className="rv-icon-btn-xs"
+                    title="移除该条件"
+                    onClick={() =>
+                      updateTabGridState(tab.id, (prev) => ({
+                        ...prev,
+                        filterConditions: prev.filterConditions.filter((c) => c.id !== cond.id),
+                      }))
+                    }
+                  >
+                    <IconX size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
           )}
         </form>
       )}
 
       <div className="rv-grid-main-split">
         <DataGrid
+          connId={tab.connId}
+          generation={generation}
+          ownerId={tab.id}
+          tableSchema={tableMeta?.schema ?? null}
           tableName={tab.tableName}
           engine={engine}
           columns={tab.result.columns.length > 0 ? tab.result.columns : (tableMeta?.columns.map((c) => c.name) ?? [])}
@@ -1396,6 +1696,9 @@ function GridTabPane({
           pkCols={pkCols}
           rows={tab.result.rows}
           totalRows={tab.result.totalRows}
+          exactTotalRows={exactTotalRows}
+          pageIndex={pageIndex}
+          staleHint={staleHint}
           pageState={effectivePageState}
           isLoading={isLoading}
           editable={!readOnly}
@@ -1412,6 +1715,8 @@ function GridTabPane({
           onRemoveInsertRow={handleRemoveInsertRow}
           onCloneRow={handleCloneRow}
           onQuickFilterByValue={handleQuickFilterByValue}
+          onFkJump={onFkJump}
+          onJumpToPage={handleJumpToPage}
           onChangePageSize={handlePageSize}
           onSortChange={handleSort}
           onPrevPage={handlePrevPage}
@@ -1427,6 +1732,9 @@ function GridTabPane({
             foreignKeys={tableMeta?.foreignKeys}
             row={inspectedRow}
             stagedRow={inspectedStagedRow}
+            editable={!readOnly}
+            onStageCellEdit={handleStageCellEdit}
+            onFkJump={onFkJump}
             onClose={() => setInspectorOpen(false)}
           />
         )}
@@ -1506,6 +1814,7 @@ function SchemaTabPane({
   isProd,
   generation,
   tableMeta,
+  schemaSnapshot,
   capability,
   onRequestUnlockProd,
   onSchemaChanged,
@@ -1516,6 +1825,7 @@ function SchemaTabPane({
   isProd: boolean;
   generation: number;
   tableMeta?: SchemaTableDto;
+  schemaSnapshot?: SchemaSnapshotDto | null;
   capability?: import('./store/security').CapabilityView;
   onRequestUnlockProd: () => void;
   onSchemaChanged: () => void;
@@ -1543,6 +1853,24 @@ function SchemaTabPane({
     return [];
   }, [isCreateMode, tableMeta]);
 
+  const baselineIndexes = useMemo<IndexDraftDto[]>(() => {
+    if (isCreateMode || !schemaSnapshot) return [];
+    return (schemaSnapshot.indexes ?? [])
+      .filter((i) => !i.isPrimary && i.tableName.toLowerCase() === tableName.toLowerCase())
+      .map((i) => ({
+        name: i.name,
+        columns: i.columns,
+        unique: i.unique,
+        method: i.method ?? null,
+        whereClause: null,
+      }));
+  }, [isCreateMode, schemaSnapshot, tableName]);
+
+  const baselineForeignKeys = useMemo<ForeignKeyMetaDto[]>(() => {
+    if (isCreateMode) return [];
+    return tableMeta?.foreignKeys ?? [];
+  }, [isCreateMode, tableMeta]);
+
   const initialColumns = useMemo<ColumnDraftDto[]>(() => {
     if (isCreateMode) {
       return [
@@ -1568,7 +1896,13 @@ function SchemaTabPane({
   }, [baselineColumns, engine, isCreateMode]);
 
   const [columns, setColumns] = useState<ColumnDraftDto[]>(initialColumns);
+  const [indexes, setIndexes] = useState<IndexDraftDto[]>(baselineIndexes);
+  const [checks, setChecks] = useState<CheckConstraintDraftDto[]>([]);
+  const [foreignKeys, setForeignKeys] = useState<ForeignKeyMetaDto[]>(baselineForeignKeys);
+  const [tableOptions, setTableOptions] = useState<TableOptionsDraftDto>({});
+  const [allowDestructiveDrop, setAllowDestructiveDrop] = useState(false);
   const [plan, setPlan] = useState<MigrationPlanDto | null>(null);
+  const [failureRecovery, setFailureRecovery] = useState<DdlFailureRecoveryInfo | null>(null);
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const draftVersionRef = useRef(0);
 
@@ -1576,19 +1910,26 @@ function SchemaTabPane({
     if (isCreateMode) return;
     draftVersionRef.current += 1;
     setColumns(baselineColumns);
+    setIndexes(baselineIndexes);
+    setForeignKeys(baselineForeignKeys);
     setPlan(null);
-  }, [baselineColumns, isCreateMode]);
+    setFailureRecovery(null);
+  }, [baselineColumns, baselineForeignKeys, baselineIndexes, isCreateMode]);
+
+  const invalidatePlan = () => {
+    draftVersionRef.current += 1;
+    setPlan(null);
+    setFailureRecovery(null);
+  };
 
   const handleChangeColumns = (nextCols: ColumnDraftDto[]) => {
-    draftVersionRef.current += 1;
+    invalidatePlan();
     setColumns(nextCols);
-    setPlan(null);
   };
 
   const handleChangeTableName = (nextName: string) => {
-    draftVersionRef.current += 1;
+    invalidatePlan();
     setDraftTableName(nextName);
-    setPlan(null);
   };
 
   const handleDryRun = async () => {
@@ -1598,6 +1939,7 @@ function SchemaTabPane({
     }
     const reqDraftVersion = draftVersionRef.current;
     setStatusMsg(null);
+    setFailureRecovery(null);
     try {
       const next = await planDdlMigration({
         connId: tab.connId,
@@ -1609,7 +1951,14 @@ function SchemaTabPane({
           table: { schema: isCreateMode ? null : (tableMeta?.schema ?? null), name: tableName },
           existingColumns: baselineColumns,
           desiredColumns: columns,
-          allowDestructiveDrop: false,
+          existingForeignKeys: baselineForeignKeys,
+          desiredForeignKeys: foreignKeys,
+          existingIndexes: baselineIndexes,
+          desiredIndexes: indexes,
+          existingChecks: [],
+          desiredChecks: checks,
+          tableOptions,
+          allowDestructiveDrop,
         },
       });
       if (reqDraftVersion !== draftVersionRef.current) return;
@@ -1623,8 +1972,9 @@ function SchemaTabPane({
     }
   };
 
-  const handleExecute = async (planId: string) => {
+  const handleExecute = async (planId: string, confirmedTableName: string) => {
     setStatusMsg(null);
+    setFailureRecovery(null);
     try {
       const res = await executeDdlMigration({
         planId,
@@ -1633,7 +1983,7 @@ function SchemaTabPane({
         ownerId: tab.id,
         dryRun: false,
         writeCapability: capability?.token ?? null,
-        confirmedTableName: tableName,
+        confirmedTableName: confirmedTableName.trim() || tableName,
       });
       setPlan(null);
       const text = isCreateMode
@@ -1646,7 +1996,12 @@ function SchemaTabPane({
         onTableCreated?.(tableName);
       }
     } catch (err) {
-      const text = `DDL 执行被拒绝: ${formatIpcError(err)}`;
+      const recovery = extractDdlFailureRecovery(err);
+      setFailureRecovery(recovery);
+      if (!recovery.planRetained) {
+        setPlan(null);
+      }
+      const text = `DDL 执行失败: ${formatIpcError(err)}`;
       setStatusMsg({ kind: 'err', text });
       toast.error(text);
     }
@@ -1661,17 +2016,45 @@ function SchemaTabPane({
       )}
       <SchemaDesigner
         connId={tab.connId}
+        engine={engine}
         generation={generation}
         isProd={isProd}
         mode={isCreateMode ? 'create' : 'alter'}
         tableName={isCreateMode ? draftTableName : tableName}
         onChangeTableName={isCreateMode ? handleChangeTableName : undefined}
         columns={columns}
+        indexes={indexes}
+        checks={checks}
+        foreignKeys={foreignKeys}
+        tableOptions={tableOptions}
+        allowDestructiveDrop={allowDestructiveDrop}
+        availableTables={schemaSnapshot?.tables ?? []}
         plan={plan}
+        failureRecovery={failureRecovery}
         capability={capability}
         onChangeColumns={handleChangeColumns}
+        onChangeIndexes={(next) => {
+          invalidatePlan();
+          setIndexes(next);
+        }}
+        onChangeChecks={(next) => {
+          invalidatePlan();
+          setChecks(next);
+        }}
+        onChangeForeignKeys={(next) => {
+          invalidatePlan();
+          setForeignKeys(next);
+        }}
+        onChangeTableOptions={(next) => {
+          invalidatePlan();
+          setTableOptions(next);
+        }}
+        onChangeAllowDestructiveDrop={(next) => {
+          invalidatePlan();
+          setAllowDestructiveDrop(next);
+        }}
         onRunDryRun={() => void handleDryRun()}
-        onExecutePlan={(planId) => void handleExecute(planId)}
+        onExecutePlan={(planId, confirmed) => void handleExecute(planId, confirmed)}
         onRequestUnlockProd={onRequestUnlockProd}
       />
     </div>
@@ -1726,14 +2109,37 @@ function App() {
   const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
   const [closingTabCommitting, setClosingTabCommitting] = useState(false);
   const [explorerMenu, setExplorerMenu] = useState<ContextMenuState | null>(null);
+  const [connSortMode, setConnSortMode] = useState<ConnectionSortMode>('manual');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [collapsedSchemas, setCollapsedSchemas] = useState<Record<string, boolean>>({});
+  const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({});
+  const [loadingCatByKey, setLoadingCatByKey] = useState<Record<string, boolean>>({});
+  const [reconnectingByConnId, setReconnectingByConnId] = useState<Record<string, boolean>>({});
+  const [dropObjectModal, setDropObjectModal] = useState<{
+    conn: ConnectionView;
+    generation: number;
+    kind: SchemaObjectKindDto;
+    schema?: string | null;
+    name: string;
+    tableName?: string | null;
+    isMaterialized?: boolean;
+  } | null>(null);
+  const [dropObjectInput, setDropObjectInput] = useState('');
+  const [dropObjectRunning, setDropObjectRunning] = useState(false);
+  const [switchCatalogTarget, setSwitchCatalogTarget] = useState<{
+    conn: ConnectionView;
+    generation: number;
+    catalog: CatalogDiscoveryResponseDto;
+    selectedDb: string;
+    selectedSchema: string;
+    saving: boolean;
+  } | null>(null);
   const [connectionModalSpec, setConnectionModalSpec] = useState<{
     mode: 'create' | 'edit' | 'duplicate';
-    conn?: import('./store/connection').ConnectionView;
+    conn?: ConnectionView;
     generation?: number;
   }>({ mode: 'create' });
-  const [deleteConnTarget, setDeleteConnTarget] = useState<
-    import('./store/connection').ConnectionView | null
-  >(null);
+  const [deleteConnTarget, setDeleteConnTarget] = useState<ConnectionView | null>(null);
   const [tableActionModal, setTableActionModal] = useState<{
     kind: 'rename' | 'truncate' | 'drop';
     conn: import('./store/connection').ConnectionView;
@@ -1749,12 +2155,14 @@ function App() {
 
   const registerConnection = useWorkspaceStore((s) => s.registerConnection);
   const removeConnection = useWorkspaceStore((s) => s.removeConnection);
+  const bumpConnectionGeneration = useWorkspaceStore((s) => s.bumpConnectionGeneration);
   const openTab = useWorkspaceStore((s) => s.openTab);
   const selectConnection = useWorkspaceStore((s) => s.selectConnection);
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
   const setTabSavedQuery = useWorkspaceStore((s) => s.setTabSavedQuery);
   const updateTabGridState = useWorkspaceStore((s) => s.updateTabGridState);
   const closeTab = useWorkspaceStore((s) => s.closeTab);
+  const closeTabs = useWorkspaceStore((s) => s.closeTabs);
 
   // R6-03: Unified tab-close guard — prevents silently discarding staged edits/inserts via close button or Mod+W
   const requestCloseTab = useCallback(
@@ -1770,9 +2178,79 @@ function App() {
         toast.warn(`标签「${targetTab.title}」存在 ${stagedCount} 处未提交暂存变更，请确认后再关闭`);
         return;
       }
+      if (targetTab?.kind === 'sql' && isTauriRuntime) {
+        const gen = useWorkspaceStore.getState().connections.generationById[targetTab.connId] ?? 1;
+        void rollbackSqlTx({ connId: targetTab.connId, generation: gen, ownerId: targetTab.id }).catch(
+          () => {},
+        );
+      }
       void closeTab(tabId);
     },
     [closeTab, setActiveTab],
+  );
+
+  const requestBatchCloseTabs = useCallback(
+    async (targetTabId: string, scope: BatchCloseTabScope) => {
+      const state = useWorkspaceStore.getState();
+      const candidateIds = resolveBatchCloseTabIds(state.tabs.tabs, targetTabId, scope);
+      if (candidateIds.length === 0) return;
+
+      const candidateSet = new Set(candidateIds);
+      const closableTabs: TabView[] = [];
+      const dirtySkipped: TabView[] = [];
+
+      for (const tab of state.tabs.tabs) {
+        if (!candidateSet.has(tab.id)) continue;
+        const stagedCount = countStagedChanges(
+          tab.gridState?.stagedRows ?? {},
+          tab.gridState?.insertedRows ?? [],
+        ).total;
+        if (stagedCount > 0) {
+          dirtySkipped.push(tab);
+        } else {
+          closableTabs.push(tab);
+        }
+      }
+
+      if (closableTabs.length > 0) {
+        if (isTauriRuntime) {
+          for (const tab of closableTabs) {
+            if (tab.kind === 'sql') {
+              const gen = state.connections.generationById[tab.connId] ?? 1;
+              void rollbackSqlTx({ connId: tab.connId, generation: gen, ownerId: tab.id }).catch(
+                () => {},
+              );
+            }
+          }
+        }
+        const closableIds = closableTabs.map((t) => t.id);
+        await closeTabs(closableIds, scope === 'all' ? undefined : targetTabId);
+        setDirtyTabs((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const id of closableIds) {
+            if (id in next) {
+              delete next[id];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      if (dirtySkipped.length > 0) {
+        if (closableTabs.length > 0) {
+          toast.warn(
+            `已关闭 ${closableTabs.length} 个标签页，保留了 ${dirtySkipped.length} 个含未提交变更的标签页`,
+          );
+        } else if (dirtySkipped.length === 1) {
+          toast.warn(`标签「${dirtySkipped[0]!.title}」存在未提交变更，已跳过关闭`);
+        } else {
+          toast.warn(`已保留 ${dirtySkipped.length} 个含未提交变更的标签页，未关闭任何标签页`);
+        }
+      }
+    },
+    [closeTabs],
   );
   const openModal = useWorkspaceStore((s) => s.openModal);
   const toggleCommandPalette = useWorkspaceStore((s) => s.toggleCommandPalette);
@@ -1863,24 +2341,49 @@ function App() {
       });
     listConnections()
       .then((list) => {
+        const knownIds = new Set<string>(['sqlite-default']);
         for (const item of list) {
-          registerConnection(
-            {
-              id: item.connId,
-              name:
-                item.name ||
-                (item.connId === 'sqlite-default' ? 'sample_ecommerce.db' : item.database),
-              engine: item.engine,
-              environment: item.environment,
-              host: item.host ?? null,
-              port: item.port ?? null,
-              database: item.database,
-              username: item.username ?? null,
-              readOnly: item.readOnly,
-            },
-            item.generation,
+          knownIds.add(item.connId);
+          const view = connectionSummaryToView(item);
+          registerConnection(view, item.generation);
+          if (item.state === 'ready') {
+            void refreshSchemaForConn(item.connId, item.generation, true);
+          } else if (item.lastError) {
+            setSchemaErrorsByConnId((prev) => ({
+              ...prev,
+              [item.connId]: item.lastError!.summary,
+            }));
+          }
+        }
+        // P1: Restore persisted non-sensitive workspace tabs once connections are hydrated
+        try {
+          const restored = parsePersistedWorkspaceSnapshot(
+            window.localStorage.getItem(WORKSPACE_TABS_STORAGE_KEY),
+            knownIds,
           );
-          void refreshSchemaForConn(item.connId, item.generation, true);
+          if (restored && restored.tabs.length > 0) {
+            const openedIds: string[] = [];
+            for (const spec of restored.tabs) {
+              openedIds.push(
+                openTab({
+                  kind: spec.kind,
+                  title: spec.title,
+                  connId: spec.connId,
+                  tableName: spec.tableName,
+                  schemaMode: spec.schemaMode,
+                  objectMeta: spec.objectMeta,
+                  sqlText: spec.sqlText,
+                  savedQueryId: spec.savedQueryId,
+                }),
+              );
+            }
+            const targetId = openedIds[restored.activeIndex];
+            if (targetId) {
+              setActiveTab(targetId);
+            }
+          }
+        } catch {
+          // Ignore restricted storage environments
         }
       })
       .catch((err) => {
@@ -1889,7 +2392,17 @@ function App() {
           'sqlite-default': formatIpcError(err),
         }));
       });
-  }, [refreshSchemaForConn, registerConnection]);
+  }, [openTab, refreshSchemaForConn, registerConnection, setActiveTab]);
+
+  // P1: Persist lightweight, secret-free tab list whenever tabs or active tab change
+  useEffect(() => {
+    try {
+      const snap = buildPersistedWorkspaceSnapshot(tabs, activeTab?.id ?? null);
+      window.localStorage.setItem(WORKSPACE_TABS_STORAGE_KEY, JSON.stringify(snap));
+    } catch {
+      // Ignore quota / restricted storage environments
+    }
+  }, [activeTab?.id, tabs]);
 
   // Global shortcut dispatcher strictly routed through ShortcutScope resolver
   useEffect(() => {
@@ -2032,12 +2545,165 @@ function App() {
   );
 
   const openDuplicateConnectionModal = useCallback(
-    (conn: import('./store/connection').ConnectionView) => {
+    (conn: ConnectionView) => {
       setConnectionModalSpec({ mode: 'duplicate', conn });
       openModal('connection');
     },
     [openModal],
   );
+
+  const existingGroups = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          Object.values(connectionsById)
+            .map((c) => c.groupName?.trim())
+            .filter((g): g is string => Boolean(g)),
+        ),
+      ).sort(),
+    [connectionsById],
+  );
+
+  const handleToggleFavorite = useCallback(
+    async (conn: ConnectionView) => {
+      const nextFav = !conn.favorite;
+      try {
+        const updated = await updateConnectionMeta({
+          connId: conn.id,
+          groupName: conn.groupName ?? null,
+          favorite: nextFav,
+          sortOrder: conn.sortOrder ?? 0,
+        });
+        registerConnection(connectionSummaryToView(updated), updated.generation);
+        toast.success(nextFav ? `已收藏「${conn.name}」` : `已取消收藏「${conn.name}」`);
+      } catch (err) {
+        toast.error(`更新收藏状态失败: ${formatIpcError(err)}`);
+      }
+    },
+    [registerConnection],
+  );
+
+  const handleMoveConnection = useCallback(
+    async (conn: ConnectionView, direction: -1 | 1) => {
+      const list = Object.values(connectionsById).sort(
+        (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.name.localeCompare(b.name),
+      );
+      const idx = list.findIndex((c) => c.id === conn.id);
+      const targetIdx = idx + direction;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= list.length) return;
+      const reordered = [...list];
+      const [moved] = reordered.splice(idx, 1);
+      reordered.splice(targetIdx, 0, moved!);
+      try {
+        const updated = await reorderConnections({ orderedIds: reordered.map((c) => c.id) });
+        for (const item of updated) {
+          registerConnection(connectionSummaryToView(item), item.generation);
+        }
+        setConnSortMode('manual');
+      } catch (err) {
+        toast.error(`保存排序失败: ${formatIpcError(err)}`);
+      }
+    },
+    [connectionsById, registerConnection],
+  );
+
+  const handleQuickDuplicate = useCallback(
+    async (conn: ConnectionView) => {
+      try {
+        const created = await duplicateConnection({ connId: conn.id });
+        const view = connectionSummaryToView(created);
+        registerConnection(view, created.generation);
+        toast.success(`已复制连接「${view.name}」（凭证已独立克隆至 Keyring）`);
+        void refreshSchemaForConn(view.id, created.generation, true);
+      } catch (err) {
+        toast.error(`复制连接失败: ${formatIpcError(err)}`);
+      }
+    },
+    [refreshSchemaForConn, registerConnection],
+  );
+
+  const handleReconnect = useCallback(
+    async (conn: ConnectionView) => {
+      setReconnectingByConnId((prev) => ({ ...prev, [conn.id]: true }));
+      try {
+        const updated = await reconnectConnection({ connId: conn.id });
+        if (updated.generation > (generationById[conn.id] ?? 1)) {
+          await bumpConnectionGeneration(conn.id, 'connection reconnected');
+        }
+        const view = connectionSummaryToView(updated);
+        registerConnection(view, updated.generation);
+        toast.success(`已恢复连接「${view.name}」(Gen #${updated.generation})`);
+        void refreshSchemaForConn(view.id, updated.generation, true);
+      } catch (err) {
+        const msg = formatIpcError(err);
+        setSchemaErrorsByConnId((prev) => ({ ...prev, [conn.id]: msg }));
+        // Refresh connection list so lastError diagnostic stays synchronized
+        void listConnections().then((list) => {
+          for (const item of list) {
+            registerConnection(connectionSummaryToView(item), item.generation);
+          }
+        });
+        toast.error(`重连失败: ${msg}`);
+      } finally {
+        setReconnectingByConnId((prev) => ({ ...prev, [conn.id]: false }));
+      }
+    },
+    [bumpConnectionGeneration, generationById, refreshSchemaForConn, registerConnection],
+  );
+
+  const handleOpenSwitchCatalog = useCallback(async (conn: ConnectionView, connGen: number) => {
+    try {
+      const catalog = await discoverConnectionCatalog({ connId: conn.id, generation: connGen });
+      setSwitchCatalogTarget({
+        conn,
+        generation: connGen,
+        catalog,
+        selectedDb: catalog.currentDatabase ?? conn.database,
+        selectedSchema: catalog.currentSchema ?? conn.defaultSchema ?? '',
+        saving: false,
+      });
+    } catch (err) {
+      toast.error(`获取数据库 / Schema 失败: ${formatIpcError(err)}`);
+    }
+  }, []);
+
+  const handleConfirmSwitchCatalog = useCallback(async () => {
+    if (!switchCatalogTarget || switchCatalogTarget.saving) return;
+    const { conn, generation, selectedDb, selectedSchema } = switchCatalogTarget;
+    setSwitchCatalogTarget((prev) => (prev ? { ...prev, saving: true } : null));
+    try {
+      const updated = await updateConnection({
+        connId: conn.id,
+        generation,
+        name: conn.name,
+        engine: conn.engine,
+        environment: conn.environment,
+        groupName: conn.groupName ?? null,
+        favorite: Boolean(conn.favorite),
+        host: conn.host ?? null,
+        port: conn.port ?? null,
+        database: selectedDb.trim() || conn.database,
+        defaultSchema: selectedSchema.trim() || null,
+        username: conn.username ?? null,
+        readOnly: conn.readOnly,
+        useTls: Boolean(conn.useTls || conn.tls?.enabled),
+        tls: conn.tls ?? null,
+        ssh: conn.ssh ?? null,
+        proxy: conn.proxy ?? null,
+      });
+      await bumpConnectionGeneration(conn.id, 'switched database/schema');
+      const view = connectionSummaryToView(updated);
+      registerConnection(view, updated.generation);
+      setSwitchCatalogTarget(null);
+      toast.success(
+        `已切换「${view.name}」至 ${view.database}${view.defaultSchema ? ` · ${view.defaultSchema}` : ''}`,
+      );
+      void refreshSchemaForConn(view.id, updated.generation, true);
+    } catch (err) {
+      toast.error(`切换数据库 / Schema 失败: ${formatIpcError(err)}`);
+      setSwitchCatalogTarget((prev) => (prev ? { ...prev, saving: false } : null));
+    }
+  }, [bumpConnectionGeneration, refreshSchemaForConn, registerConnection, switchCatalogTarget]);
 
   const openCreateTableTab = useCallback(
     (connId: string, connName: string) => {
@@ -2069,6 +2735,187 @@ function App() {
     },
     [activeConn?.id, connectionsById, openTab],
   );
+
+  const handleRefreshCategory = useCallback(
+    async (
+      conn: ConnectionView,
+      connGen: number,
+      schema: string,
+      category: ObjectCategoryKey,
+      notify = false,
+    ) => {
+      const catKey = `${conn.id}:${schema}:${category}`;
+      setLoadingCatByKey((prev) => ({ ...prev, [catKey]: true }));
+      const mergeIntoSnapshot = (
+        kind: SchemaObjectKindDto,
+        res: import('./ipc/query_v1').SchemaObjectListResponseDto,
+      ) => {
+        setSchemasByConnId((prev) => {
+          const base = prev[conn.id] ?? {
+            connId: conn.id,
+            generation: connGen,
+            schemaHash: '',
+            schemas: [schema],
+            tables: [],
+            views: [],
+            indexes: [],
+            triggers: [],
+            routines: [],
+          };
+          const sameSchema = (s?: string | null) => (s ?? schema) === schema;
+          if (kind === 'table') {
+            return {
+              ...prev,
+              [conn.id]: {
+                ...base,
+                tables: [...base.tables.filter((t) => !sameSchema(t.schema)), ...res.tables],
+              },
+            };
+          }
+          if (kind === 'view') {
+            return {
+              ...prev,
+              [conn.id]: {
+                ...base,
+                views: [...(base.views ?? []).filter((v) => !sameSchema(v.schema)), ...res.views],
+              },
+            };
+          }
+          if (kind === 'index') {
+            return {
+              ...prev,
+              [conn.id]: {
+                ...base,
+                indexes: [...(base.indexes ?? []).filter((i) => !sameSchema(i.schema)), ...res.indexes],
+              },
+            };
+          }
+          if (kind === 'trigger') {
+            return {
+              ...prev,
+              [conn.id]: {
+                ...base,
+                triggers: [...(base.triggers ?? []).filter((t) => !sameSchema(t.schema)), ...res.triggers],
+              },
+            };
+          }
+          return {
+            ...prev,
+            [conn.id]: {
+              ...base,
+              routines: [
+                ...(base.routines ?? []).filter((r) => !(sameSchema(r.schema) && r.kind === kind)),
+                ...res.routines,
+              ],
+            },
+          };
+        });
+      };
+
+      try {
+        if (category === 'routines') {
+          if (conn.engine === 'sqlite') return;
+          const [funcs, procs] = await Promise.all([
+            listSchemaObjects({ connId: conn.id, generation: connGen, schema, kind: 'function' }),
+            listSchemaObjects({ connId: conn.id, generation: connGen, schema, kind: 'procedure' }),
+          ]);
+          mergeIntoSnapshot('function', funcs);
+          mergeIntoSnapshot('procedure', procs);
+        } else {
+          const kindMap: Record<Exclude<ObjectCategoryKey, 'routines'>, SchemaObjectKindDto> = {
+            tables: 'table',
+            views: 'view',
+            indexes: 'index',
+            triggers: 'trigger',
+          };
+          const kind = kindMap[category];
+          const res = await listSchemaObjects({ connId: conn.id, generation: connGen, schema, kind });
+          mergeIntoSnapshot(kind, res);
+        }
+        if (notify) toast.success(`已刷新 ${schema}.${category.toUpperCase()}`);
+      } catch (err) {
+        if (notify) toast.error(`加载对象失败: ${formatIpcError(err)}`);
+      } finally {
+        setLoadingCatByKey((prev) => ({ ...prev, [catKey]: false }));
+      }
+    },
+    [],
+  );
+
+  const handleRefreshSingleObject = useCallback(
+    async (
+      conn: ConnectionView,
+      connGen: number,
+      kind: SchemaObjectKindDto,
+      schema: string | null | undefined,
+      name: string,
+      tableName?: string | null,
+    ): Promise<SchemaObjectDetailDto | null> => {
+      try {
+        const detail = await fetchSchemaObjectDetail({
+          connId: conn.id,
+          generation: connGen,
+          schema: schema ?? null,
+          kind,
+          name,
+          tableName: tableName ?? null,
+        });
+        setSchemasByConnId((prev) => {
+          const cur = prev[conn.id];
+          if (!cur) return prev;
+          return { ...prev, [conn.id]: patchSingleObjectInSnapshot(cur, detail) };
+        });
+        return detail;
+      } catch (err) {
+        toast.error(`刷新对象「${name}」失败: ${formatIpcError(err)}`);
+        return null;
+      }
+    },
+    [],
+  );
+
+  const handleConfirmDropObject = useCallback(async () => {
+    if (!dropObjectModal || dropObjectRunning) return;
+    if (dropObjectInput.trim() !== dropObjectModal.name) {
+      toast.warn(`请输入准确对象名 ${dropObjectModal.name}`);
+      return;
+    }
+    const sql = buildDropObjectSql(dropObjectModal.conn.engine, {
+      kind: dropObjectModal.kind,
+      schema: dropObjectModal.schema,
+      name: dropObjectModal.name,
+      tableName: dropObjectModal.tableName,
+      isMaterialized: dropObjectModal.isMaterialized,
+    });
+    setDropObjectRunning(true);
+    try {
+      const cap = capabilityByConnId[dropObjectModal.conn.id];
+      const res = await executeSqlWrite({
+        connId: dropObjectModal.conn.id,
+        generation: dropObjectModal.generation,
+        ownerId: activeTab?.id ?? 'main',
+        sql,
+        writeCapability: cap?.token ?? null,
+        confirmedTargetName: dropObjectModal.name,
+      });
+      toast.success(res.message);
+      const { conn, generation } = dropObjectModal;
+      setDropObjectModal(null);
+      setDropObjectInput('');
+      void refreshSchemaForConn(conn.id, generation, true);
+    } catch (err) {
+      toast.error(`删除对象失败: ${formatIpcError(err)}`);
+    } finally {
+      setDropObjectRunning(false);
+    }
+  }, [
+    activeTab?.id,
+    capabilityByConnId,
+    dropObjectInput,
+    dropObjectModal,
+    dropObjectRunning,
+    refreshSchemaForConn,
+  ]);
 
   const handleConfirmDeleteConnection = async () => {
     if (!deleteConnTarget) return;
@@ -2312,6 +3159,20 @@ function App() {
           >
             <IconLayers size={16} />
           </button>
+          <button
+            type="button"
+            className={`rv-rail-btn ${activeTab?.kind === 'ops' ? 'is-active' : ''}`}
+            onClick={() =>
+              openTab({
+                kind: 'ops',
+                title: `运维中心 · ${activeConn?.name ?? 'SQLite'}`,
+                connId: activeConn?.id ?? 'sqlite-default',
+              })
+            }
+            title="运维与安全中心（备份/恢复 · 活动监控 · AEAD 审计 · PII 规则）"
+          >
+            <IconActivity size={16} />
+          </button>
           <div className="rv-rail-spacer" />
           <button
             type="button"
@@ -2330,20 +3191,33 @@ function App() {
               <div className="rv-sidebar-top">
                 <div className="rv-sidebar-header">
                   <span className="rv-sidebar-heading">对象资源管理器</span>
-                  <button
-                    type="button"
-                    className="rv-icon-btn-xs"
-                    title="新建连接"
-                    onClick={openCreateConnectionModal}
-                  >
-                    <IconPlus size={13} />
-                  </button>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <select
+                      className="rv-sidebar-sort-select mono"
+                      aria-label="连接排序方式"
+                      value={connSortMode}
+                      onChange={(e) => setConnSortMode(e.target.value as ConnectionSortMode)}
+                    >
+                      <option value="manual">自定义</option>
+                      <option value="name">名称</option>
+                      <option value="environment">环境</option>
+                      <option value="recent">最近</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="rv-icon-btn-xs"
+                      title="新建连接"
+                      onClick={openCreateConnectionModal}
+                    >
+                      <IconPlus size={13} />
+                    </button>
+                  </div>
                 </div>
                 <div className="rv-search-box">
                   <IconSearch size={12} />
                   <input
                     className="rv-search-input"
-                    placeholder="筛选表或连接..."
+                    placeholder="筛选表、分组或连接..."
                     value={treeSearch}
                     onChange={(e) => setTreeSearch(e.target.value)}
                   />
@@ -2351,25 +3225,34 @@ function App() {
               </div>
 
               <div className="rv-sidebar-scroll">
-                {Object.values(connectionsById).map((conn) => {
+                {(() => {
+                  const grouped = groupConnections(Object.values(connectionsById), connSortMode);
+                  const renderConnNode = (conn: ConnectionView, keyPrefix: string) => {
                   const connGen = generationById[conn.id] ?? 1;
                   const snap = schemasByConnId[conn.id];
                   const q = treeSearch.trim().toLowerCase();
-                  const connMatches = !q || conn.name.toLowerCase().includes(q);
+                  const connMatches =
+                    !q ||
+                    conn.name.toLowerCase().includes(q) ||
+                    (conn.groupName?.toLowerCase().includes(q) ?? false);
                   const connTables = (snap?.tables ?? []).filter(
                     (t) => connMatches || t.name.toLowerCase().includes(q),
                   );
                   if (!connMatches && connTables.length === 0) return null;
                   const isCollapsed = Boolean(collapsedConns[conn.id]) && !q;
+                  const isDegraded = conn.state === 'degraded' || conn.state === 'closed';
+                  const isConnecting = conn.state === 'connecting' || Boolean(reconnectingByConnId[conn.id]);
 
                   return (
-                    <div key={conn.id} className="rv-tree-group">
+                    <div key={`${keyPrefix}-${conn.id}`} className="rv-tree-group">
                       <div
-                        className={`rv-tree-conn-row ${activeConn?.id === conn.id ? 'is-active' : ''}`}
+                        className={`rv-tree-conn-row ${activeConn?.id === conn.id ? 'is-active' : ''} ${isDegraded ? 'is-degraded' : ''}`}
                         onClick={() => {
                           selectConnection(conn.id);
                           setCollapsedConns((prev) => ({ ...prev, [conn.id]: !prev[conn.id] }));
-                          if (!snap) void refreshSchemaForConn(conn.id, connGen, true);
+                          if (!snap && !isDegraded && !isConnecting) {
+                            void refreshSchemaForConn(conn.id, connGen, true);
+                          }
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
@@ -2383,19 +3266,29 @@ function App() {
                                 id: 'conn-new-query',
                                 label: '新建 SQL 查询',
                                 icon: <IconTerminal size={13} />,
+                                disabled: isDegraded,
                                 onSelect: () => openNewSqlTab(conn.id),
                               },
                               {
                                 id: 'conn-new-table',
                                 label: '新建数据表...',
                                 icon: <IconPlus size={13} />,
+                                disabled: isDegraded,
                                 onSelect: () => openCreateTableTab(conn.id, conn.name),
                               },
                               {
                                 id: 'conn-refresh',
                                 label: '刷新表结构',
                                 icon: <IconRefresh size={13} />,
+                                disabled: isDegraded,
                                 onSelect: () => void refreshSchemaForConn(conn.id, connGen, false),
+                              },
+                              {
+                                id: 'conn-switch-catalog',
+                                label: '切换数据库 / Schema...',
+                                icon: <IconDatabase size={13} />,
+                                disabled: isDegraded || conn.engine === 'sqlite',
+                                onSelect: () => void handleOpenSwitchCatalog(conn, connGen),
                               },
                               {
                                 id: 'conn-ping',
@@ -2411,7 +3304,32 @@ function App() {
                                     .catch((err) => toast.error(`Ping 失败: ${formatIpcError(err)}`));
                                 },
                               },
+                              {
+                                id: 'conn-reconnect',
+                                label: isDegraded ? '重试重连 / 恢复状态' : '重新连接 (重置会话)',
+                                icon: <IconRotateCcw size={13} />,
+                                onSelect: () => void handleReconnect(conn),
+                              },
                               { id: 'sep-conn-1', label: '', separator: true },
+                              {
+                                id: 'conn-fav',
+                                label: conn.favorite ? '取消收藏' : '加入收藏',
+                                icon: <IconStar size={13} filled={Boolean(conn.favorite)} />,
+                                onSelect: () => void handleToggleFavorite(conn),
+                              },
+                              {
+                                id: 'conn-move-up',
+                                label: '上移',
+                                icon: <IconChevronDown size={13} className="rv-flip-y" />,
+                                onSelect: () => void handleMoveConnection(conn, -1),
+                              },
+                              {
+                                id: 'conn-move-down',
+                                label: '下移',
+                                icon: <IconChevronDown size={13} />,
+                                onSelect: () => void handleMoveConnection(conn, 1),
+                              },
+                              { id: 'sep-conn-org', label: '', separator: true },
                               {
                                 id: 'conn-edit',
                                 label: '编辑连接...',
@@ -2419,8 +3337,14 @@ function App() {
                                 onSelect: () => openEditConnectionModal(conn, connGen),
                               },
                               {
+                                id: 'conn-quick-dup',
+                                label: '快速复制配置（保留凭证）',
+                                icon: <IconCopy size={13} />,
+                                onSelect: () => void handleQuickDuplicate(conn),
+                              },
+                              {
                                 id: 'conn-dup',
-                                label: '复制连接...',
+                                label: '复制并编辑...',
                                 icon: <IconCopy size={13} />,
                                 onSelect: () => openDuplicateConnectionModal(conn),
                               },
@@ -2429,11 +3353,12 @@ function App() {
                                 id: 'conn-close',
                                 label: '断开连接',
                                 icon: <IconX size={13} />,
-                                disabled: conn.id === 'sqlite-default',
+                                disabled: conn.id === 'sqlite-default' || conn.state === 'closed',
                                 onSelect: () => {
                                   void closeConnection({ connId: conn.id, generation: connGen })
                                     .then(() => {
                                       revokeConnectionCapability(conn.id, '连接已关闭');
+                                      registerConnection({ ...conn, state: 'closed' }, connGen + 1);
                                       toast.info(`已关闭连接 ${conn.name}`);
                                     })
                                     .catch((err) => toast.error(`关闭失败: ${formatIpcError(err)}`));
@@ -2455,17 +3380,23 @@ function App() {
                           {isCollapsed ? <IconChevronRight size={12} /> : <IconChevronDown size={12} />}
                         </span>
                         <span className={`rv-env-dot rv-env-${conn.environment.toLowerCase()}`} />
-                        <span className="rv-truncate" title={conn.database}>
+                        <span className="rv-truncate" title={`${conn.database}${conn.defaultSchema ? ` · ${conn.defaultSchema}` : ''}`}>
                           {conn.name}
                         </span>
+                        {isDegraded && (
+                          <span className="rv-conn-state-badge is-degraded mono">离线</span>
+                        )}
+                        {isConnecting && (
+                          <span className="rv-conn-state-badge is-connecting mono">连接中</span>
+                        )}
                         <span className="rv-tree-conn-actions" onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
-                            className="rv-icon-btn-xs"
-                            title="新建表"
-                            onClick={() => openCreateTableTab(conn.id, conn.name)}
+                            className={`rv-icon-btn-xs ${conn.favorite ? 'is-fav' : ''}`}
+                            title={conn.favorite ? '取消收藏' : '加入收藏'}
+                            onClick={() => void handleToggleFavorite(conn)}
                           >
-                            <IconPlus size={11} />
+                            <IconStar size={11} filled={Boolean(conn.favorite)} />
                           </button>
                           <button
                             type="button"
@@ -2478,8 +3409,12 @@ function App() {
                           <button
                             type="button"
                             className="rv-icon-btn-xs"
-                            title="刷新表结构"
-                            onClick={() => void refreshSchemaForConn(conn.id, connGen, false)}
+                            title={isDegraded ? '重试重连' : '刷新表结构'}
+                            onClick={() =>
+                              isDegraded
+                                ? void handleReconnect(conn)
+                                : void refreshSchemaForConn(conn.id, connGen, false)
+                            }
                           >
                             <IconRefresh size={11} />
                           </button>
@@ -2487,7 +3422,38 @@ function App() {
                       </div>
 
                       {!isCollapsed &&
-                        (connTables.length === 0 ? (
+                        (isDegraded ? (
+                          <div className="rv-tree-degraded-box">
+                            <span className="warn" style={{ fontSize: 11 }}>
+                              {conn.lastError?.summary ?? (conn.state === 'closed' ? '连接已断开' : '连接不可用')}
+                            </span>
+                            {conn.lastError?.detail && (
+                              <span className="rv-muted mono rv-truncate" style={{ fontSize: 10 }} title={conn.lastError.detail}>
+                                {conn.lastError.detail}
+                              </span>
+                            )}
+                            <div className="rv-tree-empty-actions">
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                                disabled={isConnecting}
+                                onClick={() => void handleReconnect(conn)}
+                              >
+                                <IconRotateCcw size={11} />
+                                <span>{isConnecting ? '重连中...' : '重试重连'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                                onClick={() => openEditConnectionModal(conn, connGen)}
+                              >
+                                编辑
+                              </button>
+                            </div>
+                          </div>
+                        ) : !snap ? (
                           schemaErrorsByConnId[conn.id] ? (
                             <div
                               className="rv-muted"
@@ -2500,122 +3466,145 @@ function App() {
                                 gap: 6,
                               }}
                             >
-                              <span className="warn">未连接桌面后端</span>
+                              <span className="warn rv-truncate" title={schemaErrorsByConnId[conn.id]}>
+                                {schemaErrorsByConnId[conn.id]}
+                              </span>
                               <button
                                 type="button"
                                 className="btn"
-                                style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                                style={{ height: 22, padding: '0 7px', fontSize: 11, flexShrink: 0 }}
                                 onClick={() => void refreshSchemaForConn(conn.id, connGen, false)}
                               >
                                 重试
                               </button>
-                            </div>
-                          ) : snap ? (
-                            <div className="rv-tree-empty-box">
-                              <span className="rv-muted" style={{ fontSize: 11 }}>
-                                {q ? '无匹配的数据表' : '当前数据库暂无数据表'}
-                              </span>
-                              {!q && (
-                                <div className="rv-tree-empty-actions">
-                                  <button
-                                    type="button"
-                                    className="btn btn-primary"
-                                    style={{ height: 24, padding: '0 8px', fontSize: 11 }}
-                                    onClick={() => openCreateTableTab(conn.id, conn.name)}
-                                  >
-                                    <IconPlus size={11} />
-                                    <span>新建表</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    style={{ height: 24, padding: '0 8px', fontSize: 11 }}
-                                    onClick={() => openNewSqlTab(conn.id)}
-                                  >
-                                    <IconTerminal size={11} />
-                                    <span>SQL</span>
-                                  </button>
-                                </div>
-                              )}
                             </div>
                           ) : (
                             <div className="rv-muted" style={{ padding: '4px 24px', fontSize: 11 }}>
                               正在加载结构...
                             </div>
                           )
-                        ) : (
-                          <>
-                            <div
-                              className="rv-tree-db-row"
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                setExplorerMenu({
-                                  x: e.clientX,
-                                  y: e.clientY,
-                                  title: `${conn.name} · ${connTables[0]?.schema || conn.database}`,
-                                  items: [
-                                    {
-                                      id: 'db-new-table',
-                                      label: '新建数据表...',
-                                      icon: <IconPlus size={13} />,
-                                      onSelect: () => openCreateTableTab(conn.id, conn.name),
-                                    },
-                                    {
-                                      id: 'db-new-query',
-                                      label: '新建 SQL 查询',
-                                      icon: <IconTerminal size={13} />,
-                                      onSelect: () => openNewSqlTab(conn.id),
-                                    },
-                                    {
-                                      id: 'db-refresh',
-                                      label: '刷新表列表',
-                                      icon: <IconRefresh size={13} />,
-                                      onSelect: () => void refreshSchemaForConn(conn.id, connGen, false),
-                                    },
-                                  ],
-                                });
-                              }}
-                            >
-                              <IconDatabase size={12} />
-                              <span className="rv-truncate mono">
-                                {connTables[0]?.schema || 'main'}
-                              </span>
-                            </div>
-                            <div className="rv-tree-section-row">
-                              <span>TABLES</span>
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                                <span className="mono">{connTables.length}</span>
+                        ) : (() => {
+                          const buckets = groupSnapshotBySchema(snap, conn.engine);
+                          const filteredBuckets = buckets
+                            .map((b) => filterSchemaBucket(b, treeSearch, connMatches))
+                            .filter((b): b is NonNullable<typeof b> => Boolean(b));
+                          if (filteredBuckets.length === 0) {
+                            return (
+                              <div className="rv-tree-empty-box">
+                                <span className="rv-muted" style={{ fontSize: 11 }}>
+                                  {q ? '无匹配的对象 / 列 / 类型' : '当前数据库暂无对象'}
+                                </span>
+                                {!q && (
+                                  <div className="rv-tree-empty-actions">
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary"
+                                      style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                                      onClick={() => openCreateTableTab(conn.id, conn.name)}
+                                    >
+                                      <IconPlus size={11} />
+                                      <span>新建表</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                                      onClick={() => openNewSqlTab(conn.id)}
+                                    >
+                                      <IconTerminal size={11} />
+                                      <span>SQL</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          const openDropPrompt = (params: {
+                            kind: SchemaObjectKindDto;
+                            schema?: string | null;
+                            name: string;
+                            tableName?: string | null;
+                            isMaterialized?: boolean;
+                          }) => {
+                            setDropObjectInput('');
+                            setDropObjectModal({ conn, generation: connGen, ...params });
+                          };
+
+                          const copyObjectDdl = (
+                            kind: SchemaObjectKindDto,
+                            schema: string | null | undefined,
+                            name: string,
+                            tableName?: string | null,
+                          ) => {
+                            void handleRefreshSingleObject(conn, connGen, kind, schema, name, tableName)
+                              .then((detail) => {
+                                if (!detail?.ddlSql) {
+                                  toast.warn(`未获取到 ${name} 的 DDL`);
+                                  return;
+                                }
+                                void navigator.clipboard
+                                  ?.writeText(detail.ddlSql)
+                                  .then(() => toast.success(`已复制 ${name} 的 DDL`));
+                              });
+                          };
+
+                          return filteredBuckets.map((bucket) => {
+                            const schemaKey = `${conn.id}:${bucket.schema}`;
+                            const isSchemaCollapsed = Boolean(collapsedSchemas[schemaKey]) && !q;
+                            const isCatOpen = (cat: ObjectCategoryKey) => {
+                              const k = `${schemaKey}:${cat}`;
+                              if (q) return true;
+                              if (cat in (expandedCats[k] !== undefined ? { [cat]: true } : {})) {
+                                return Boolean(expandedCats[k]);
+                              }
+                              return cat === 'tables';
+                            };
+                            const toggleCat = (cat: ObjectCategoryKey) => {
+                              const k = `${schemaKey}:${cat}`;
+                              const nextOpen = !isCatOpen(cat);
+                              setExpandedCats((prev) => ({ ...prev, [k]: nextOpen }));
+                              if (nextOpen && !loadingCatByKey[k]) {
+                                const empty =
+                                  (cat === 'tables' && bucket.tables.length === 0) ||
+                                  (cat === 'views' && bucket.views.length === 0) ||
+                                  (cat === 'indexes' && bucket.indexes.length === 0) ||
+                                  (cat === 'triggers' && bucket.triggers.length === 0) ||
+                                  (cat === 'routines' && bucket.routines.length === 0);
+                                if (empty && isTauriRuntime && !(cat === 'routines' && conn.engine === 'sqlite')) {
+                                  void handleRefreshCategory(conn, connGen, bucket.schema, cat, false);
+                                }
+                              }
+                            };
+
+                            const categories: Array<{
+                              key: ObjectCategoryKey;
+                              label: string;
+                              count: number;
+                              show: boolean;
+                            }> = [
+                              { key: 'tables', label: 'TABLES', count: bucket.tables.length, show: true },
+                              { key: 'views', label: 'VIEWS', count: bucket.views.length, show: true },
+                              { key: 'indexes', label: 'INDEXES', count: bucket.indexes.length, show: true },
+                              { key: 'triggers', label: 'TRIGGERS', count: bucket.triggers.length, show: true },
+                              {
+                                key: 'routines',
+                                label: 'FUNCTIONS / PROCS',
+                                count: bucket.routines.length,
+                                show: conn.engine !== 'sqlite',
+                              },
+                            ];
+
+                            return (
+                              <div key={schemaKey}>
                                 <button
                                   type="button"
-                                  className="rv-icon-btn-xs"
-                                  title="新建数据表"
-                                  onClick={() => openCreateTableTab(conn.id, conn.name)}
-                                >
-                                  <IconPlus size={11} />
-                                </button>
-                              </span>
-                            </div>
-                            {connTables.map((tbl) => {
-                              const isActiveTbl =
-                                activeTab?.kind === 'grid' &&
-                                activeTab.connId === conn.id &&
-                                activeTab.tableName === tbl.name;
-                              const rowCountLabel =
-                                typeof tbl.rowCountEstimate === 'number'
-                                  ? tbl.rowCountEstimate.toLocaleString()
-                                  : `${tbl.columns.length} 列`;
-                              return (
-                                <div
-                                  key={`${conn.id}-${tbl.name}`}
-                                  className={`rv-tree-table-row ${isActiveTbl ? 'is-active' : ''}`}
+                                  className="rv-tree-db-row rv-tree-schema-btn"
                                   onClick={() =>
-                                    openTab({
-                                      kind: 'grid',
-                                      title: tbl.name,
-                                      connId: conn.id,
-                                      tableName: tbl.name,
-                                    })
+                                    setCollapsedSchemas((prev) => ({
+                                      ...prev,
+                                      [schemaKey]: !prev[schemaKey],
+                                    }))
                                   }
                                   onContextMenu={(e) => {
                                     e.preventDefault();
@@ -2623,155 +3612,514 @@ function App() {
                                     setExplorerMenu({
                                       x: e.clientX,
                                       y: e.clientY,
-                                      title: `${tbl.name} (${tbl.columns.length} 列)`,
+                                      title: `${conn.name} · ${bucket.schema}`,
                                       items: [
                                         {
-                                          id: 'tbl-open',
-                                          label: '打开表数据',
-                                          icon: <IconTable size={13} />,
-                                          onSelect: () =>
-                                            openTab({
-                                              kind: 'grid',
-                                              title: tbl.name,
-                                              connId: conn.id,
-                                              tableName: tbl.name,
-                                            }),
-                                        },
-                                        {
-                                          id: 'tbl-design',
-                                          label: '设计表结构',
-                                          icon: <IconColumns size={13} />,
-                                          onSelect: () =>
-                                            openTab({
-                                              kind: 'schema',
-                                              schemaMode: 'alter',
-                                              title: `结构 · ${tbl.name}`,
-                                              connId: conn.id,
-                                              tableName: tbl.name,
-                                            }),
-                                        },
-                                        {
-                                          id: 'tbl-create',
-                                          label: '新建表...',
+                                          id: 'db-new-table',
+                                          label: '新建数据表...',
                                           icon: <IconPlus size={13} />,
                                           onSelect: () => openCreateTableTab(conn.id, conn.name),
                                         },
-                                        { id: 'sep-tbl-1', label: '', separator: true },
                                         {
-                                          id: 'tbl-copy-name',
-                                          label: '复制表名',
-                                          icon: <IconCopy size={13} />,
-                                          onSelect: () => {
-                                            void navigator.clipboard
-                                              ?.writeText(tbl.name)
-                                              .then(() => toast.success(`已复制表名 ${tbl.name}`));
-                                          },
+                                          id: 'db-new-query',
+                                          label: '新建 SQL 查询',
+                                          icon: <IconTerminal size={13} />,
+                                          onSelect: () => openNewSqlTab(conn.id),
                                         },
                                         {
-                                          id: 'tbl-copy-ddl',
-                                          label: '复制 CREATE TABLE DDL',
-                                          icon: <IconFileCode size={13} />,
-                                          onSelect: () => {
-                                            const ddl = generateCreateTableDdl(conn.engine, tbl);
-                                            void navigator.clipboard
-                                              ?.writeText(ddl)
-                                              .then(() => toast.success(`已复制 ${tbl.name} 的建表 DDL`));
-                                          },
-                                        },
-                                        { id: 'sep-tbl-2', label: '', separator: true },
-                                        {
-                                          id: 'tbl-transfer',
-                                          label: '导入 / 导出向导...',
-                                          icon: <IconTransfer size={13} />,
-                                          onSelect: () => {
-                                            openTab({
-                                              kind: 'grid',
-                                              title: tbl.name,
-                                              connId: conn.id,
-                                              tableName: tbl.name,
-                                            });
-                                            openModal('export');
-                                          },
-                                        },
-                                        { id: 'sep-tbl-3', label: '', separator: true },
-                                        {
-                                          id: 'tbl-rename',
-                                          label: '重命名表...',
-                                          icon: <IconEdit size={13} />,
-                                          onSelect: () => {
-                                            setTableActionInput(tbl.name);
-                                            setTableActionModal({
-                                              kind: 'rename',
-                                              conn,
-                                              generation: connGen,
-                                              table: tbl,
-                                            });
-                                          },
-                                        },
-                                        {
-                                          id: 'tbl-truncate',
-                                          label: '清空表 (TRUNCATE)...',
-                                          icon: <IconRotateCcw size={13} />,
-                                          danger: true,
-                                          onSelect: () => {
-                                            setTableActionInput('');
-                                            setTableActionModal({
-                                              kind: 'truncate',
-                                              conn,
-                                              generation: connGen,
-                                              table: tbl,
-                                            });
-                                          },
-                                        },
-                                        {
-                                          id: 'tbl-drop',
-                                          label: '删除表 (DROP TABLE)...',
-                                          icon: <IconTrash size={13} />,
-                                          danger: true,
-                                          onSelect: () => {
-                                            setTableActionInput('');
-                                            setTableActionModal({
-                                              kind: 'drop',
-                                              conn,
-                                              generation: connGen,
-                                              table: tbl,
-                                            });
-                                          },
+                                          id: 'db-refresh',
+                                          label: '刷新全部对象',
+                                          icon: <IconRefresh size={13} />,
+                                          onSelect: () => void refreshSchemaForConn(conn.id, connGen, false),
                                         },
                                       ],
                                     });
                                   }}
                                 >
-                                  <IconTable size={12} />
-                                  <span className="rv-truncate mono">{tbl.name}</span>
-                                  <span className="rv-tree-table-meta">
-                                    <span className="rv-tree-col-count mono">{rowCountLabel}</span>
-                                    <button
-                                      type="button"
-                                      className="rv-icon-btn-xs rv-tree-hover-btn"
-                                      title={`设计 ${tbl.name} 表结构`}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        openTab({
-                                          kind: 'schema',
-                                          schemaMode: 'alter',
-                                          title: `结构 · ${tbl.name}`,
-                                          connId: conn.id,
-                                          tableName: tbl.name,
-                                        });
-                                      }}
-                                    >
-                                      <IconColumns size={11} />
-                                    </button>
-                                  </span>
-                                </div>
-                              );
-                            })}
-                          </>
-                        ))}
+                                  {isSchemaCollapsed ? <IconChevronRight size={11} /> : <IconChevronDown size={11} />}
+                                  <IconDatabase size={12} />
+                                  <span className="rv-truncate mono">{bucket.schema}</span>
+                                </button>
+
+                                {!isSchemaCollapsed &&
+                                  categories
+                                    .filter((c) => c.show && (!q || c.count > 0))
+                                    .map((cat) => {
+                                      const open = isCatOpen(cat.key);
+                                      const catKey = `${schemaKey}:${cat.key}`;
+                                      return (
+                                        <div key={catKey}>
+                                          <button
+                                            type="button"
+                                            className="rv-tree-section-row rv-tree-cat-btn"
+                                            onClick={() => toggleCat(cat.key)}
+                                          >
+                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                              {open ? <IconChevronDown size={10} /> : <IconChevronRight size={10} />}
+                                              <span>{cat.label}</span>
+                                            </span>
+                                            <span
+                                              style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                                              onClick={(e) => e.stopPropagation()}
+                                            >
+                                              <span className="mono">{loadingCatByKey[catKey] ? '…' : cat.count}</span>
+                                              {cat.key === 'tables' && (
+                                                <button
+                                                  type="button"
+                                                  className="rv-icon-btn-xs"
+                                                  title="新建数据表"
+                                                  onClick={() => openCreateTableTab(conn.id, conn.name)}
+                                                >
+                                                  <IconPlus size={11} />
+                                                </button>
+                                              )}
+                                              <button
+                                                type="button"
+                                                className="rv-icon-btn-xs"
+                                                title={`刷新 ${cat.label}`}
+                                                onClick={() =>
+                                                  void handleRefreshCategory(conn, connGen, bucket.schema, cat.key, true)
+                                                }
+                                              >
+                                                <IconRefresh size={10} />
+                                              </button>
+                                            </span>
+                                          </button>
+
+                                          {open && cat.key === 'tables' && bucket.tables.map((tbl) => {
+                                            const isActiveTbl =
+                                              activeTab?.kind === 'grid' &&
+                                              activeTab.connId === conn.id &&
+                                              activeTab.tableName === tbl.name;
+                                            const rowCountLabel =
+                                              typeof tbl.rowCountEstimate === 'number'
+                                                ? tbl.rowCountEstimate.toLocaleString()
+                                                : `${tbl.columns.length} 列`;
+                                            return (
+                                              <div
+                                                key={`${conn.id}-${bucket.schema}-tbl-${tbl.name}`}
+                                                className={`rv-tree-table-row ${isActiveTbl ? 'is-active' : ''}`}
+                                                onClick={() =>
+                                                  openTab({
+                                                    kind: 'grid',
+                                                    title: tbl.name,
+                                                    connId: conn.id,
+                                                    tableName: tbl.name,
+                                                  })
+                                                }
+                                                onContextMenu={(e) => {
+                                                  e.preventDefault();
+                                                  e.stopPropagation();
+                                                  setExplorerMenu({
+                                                    x: e.clientX,
+                                                    y: e.clientY,
+                                                    title: `${tbl.name} (${tbl.columns.length} 列)`,
+                                                    items: [
+                                                      {
+                                                        id: 'tbl-open',
+                                                        label: '打开表数据',
+                                                        icon: <IconTable size={13} />,
+                                                        onSelect: () =>
+                                                          openTab({ kind: 'grid', title: tbl.name, connId: conn.id, tableName: tbl.name }),
+                                                      },
+                                                      {
+                                                        id: 'tbl-ddl',
+                                                        label: '查看 DDL 源码',
+                                                        icon: <IconFileCode size={13} />,
+                                                        onSelect: () =>
+                                                          openTab({
+                                                            kind: 'object',
+                                                            title: `DDL · ${tbl.name}`,
+                                                            connId: conn.id,
+                                                            objectMeta: { kind: 'table', schema: bucket.schema, name: tbl.name, tableName: tbl.name },
+                                                          }),
+                                                      },
+                                                      {
+                                                        id: 'tbl-design',
+                                                        label: '设计表结构',
+                                                        icon: <IconColumns size={13} />,
+                                                        onSelect: () =>
+                                                          openTab({ kind: 'schema', schemaMode: 'alter', title: `结构 · ${tbl.name}`, connId: conn.id, tableName: tbl.name }),
+                                                      },
+                                                      {
+                                                        id: 'tbl-refresh-one',
+                                                        label: '刷新此表',
+                                                        icon: <IconRefresh size={13} />,
+                                                        onSelect: () =>
+                                                          void handleRefreshSingleObject(conn, connGen, 'table', bucket.schema, tbl.name, tbl.name)
+                                                            .then((d) => { if (d) toast.success(`已刷新表 ${tbl.name}`); }),
+                                                      },
+                                                      { id: 'sep-tbl-1', label: '', separator: true },
+                                                      {
+                                                        id: 'tbl-copy-name',
+                                                        label: '复制表名',
+                                                        icon: <IconCopy size={13} />,
+                                                        onSelect: () => void navigator.clipboard?.writeText(tbl.name).then(() => toast.success(`已复制表名 ${tbl.name}`)),
+                                                      },
+                                                      {
+                                                        id: 'tbl-copy-ddl',
+                                                        label: '复制 CREATE TABLE DDL',
+                                                        icon: <IconFileCode size={13} />,
+                                                        onSelect: () => {
+                                                          if (isTauriRuntime) {
+                                                            copyObjectDdl('table', bucket.schema, tbl.name, tbl.name);
+                                                          } else {
+                                                            void navigator.clipboard?.writeText(generateCreateTableDdl(conn.engine, tbl)).then(() => toast.success(`已复制 ${tbl.name} 的建表 DDL`));
+                                                          }
+                                                        },
+                                                      },
+                                                      { id: 'sep-tbl-2', label: '', separator: true },
+                                                      {
+                                                        id: 'tbl-transfer',
+                                                        label: '导入 / 导出向导...',
+                                                        icon: <IconTransfer size={13} />,
+                                                        onSelect: () => {
+                                                          openTab({ kind: 'grid', title: tbl.name, connId: conn.id, tableName: tbl.name });
+                                                          openModal('export');
+                                                        },
+                                                      },
+                                                      { id: 'sep-tbl-3', label: '', separator: true },
+                                                      {
+                                                        id: 'tbl-rename',
+                                                        label: '重命名表...',
+                                                        icon: <IconEdit size={13} />,
+                                                        onSelect: () => {
+                                                          setTableActionInput(tbl.name);
+                                                          setTableActionModal({ kind: 'rename', conn, generation: connGen, table: tbl });
+                                                        },
+                                                      },
+                                                      {
+                                                        id: 'tbl-truncate',
+                                                        label: '清空表 (TRUNCATE)...',
+                                                        icon: <IconRotateCcw size={13} />,
+                                                        danger: true,
+                                                        onSelect: () => {
+                                                          setTableActionInput('');
+                                                          setTableActionModal({ kind: 'truncate', conn, generation: connGen, table: tbl });
+                                                        },
+                                                      },
+                                                      {
+                                                        id: 'tbl-drop',
+                                                        label: '删除表 (DROP TABLE)...',
+                                                        icon: <IconTrash size={13} />,
+                                                        danger: true,
+                                                        onSelect: () => {
+                                                          setTableActionInput('');
+                                                          setTableActionModal({ kind: 'drop', conn, generation: connGen, table: tbl });
+                                                        },
+                                                      },
+                                                    ],
+                                                  });
+                                                }}
+                                              >
+                                                <IconTable size={12} />
+                                                <span className="rv-truncate mono">{tbl.name}</span>
+                                                {tbl.matchHint && (
+                                                  <span className="rv-tree-match-hint mono" title={tbl.matchHint}>
+                                                    {tbl.matchHint}
+                                                  </span>
+                                                )}
+                                                <span className="rv-tree-table-meta">
+                                                  <span className="rv-tree-col-count mono">{rowCountLabel}</span>
+                                                  <button
+                                                    type="button"
+                                                    className="rv-icon-btn-xs rv-tree-hover-btn"
+                                                    title={`设计 ${tbl.name} 表结构`}
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      openTab({ kind: 'schema', schemaMode: 'alter', title: `结构 · ${tbl.name}`, connId: conn.id, tableName: tbl.name });
+                                                    }}
+                                                  >
+                                                    <IconColumns size={11} />
+                                                  </button>
+                                                </span>
+                                              </div>
+                                            );
+                                          })}
+
+                                          {open && cat.key === 'views' && bucket.views.map((v) => (
+                                            <div
+                                              key={`${conn.id}-${bucket.schema}-view-${v.name}`}
+                                              className="rv-tree-table-row"
+                                              onClick={() =>
+                                                openTab({
+                                                  kind: 'object',
+                                                  title: `视图 · ${v.name}`,
+                                                  connId: conn.id,
+                                                  objectMeta: { kind: 'view', schema: bucket.schema, name: v.name },
+                                                })
+                                              }
+                                              onContextMenu={(e) => {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                setExplorerMenu({
+                                                  x: e.clientX,
+                                                  y: e.clientY,
+                                                  title: `${v.isMaterialized ? 'MATERIALIZED VIEW' : 'VIEW'} · ${v.name}`,
+                                                  items: [
+                                                    {
+                                                      id: 'view-open-data',
+                                                      label: '浏览视图数据',
+                                                      icon: <IconTable size={13} />,
+                                                      onSelect: () => openTab({ kind: 'grid', title: v.name, connId: conn.id, tableName: v.name }),
+                                                    },
+                                                    {
+                                                      id: 'view-ddl',
+                                                      label: '查看定义 / DDL',
+                                                      icon: <IconEye size={13} />,
+                                                      onSelect: () => openTab({ kind: 'object', title: `视图 · ${v.name}`, connId: conn.id, objectMeta: { kind: 'view', schema: bucket.schema, name: v.name } }),
+                                                    },
+                                                    {
+                                                      id: 'view-copy-ddl',
+                                                      label: '复制 DDL',
+                                                      icon: <IconCopy size={13} />,
+                                                      onSelect: () => copyObjectDdl('view', bucket.schema, v.name),
+                                                    },
+                                                    {
+                                                      id: 'view-refresh',
+                                                      label: '刷新此视图',
+                                                      icon: <IconRefresh size={13} />,
+                                                      onSelect: () => void handleRefreshSingleObject(conn, connGen, 'view', bucket.schema, v.name).then((d) => { if (d) toast.success(`已刷新视图 ${v.name}`); }),
+                                                    },
+                                                    { id: 'sep-v', label: '', separator: true },
+                                                    {
+                                                      id: 'view-drop',
+                                                      label: '删除视图...',
+                                                      icon: <IconTrash size={13} />,
+                                                      danger: true,
+                                                      onSelect: () => openDropPrompt({ kind: 'view', schema: bucket.schema, name: v.name, isMaterialized: v.isMaterialized }),
+                                                    },
+                                                  ],
+                                                });
+                                              }}
+                                            >
+                                              <IconEye size={12} />
+                                              <span className="rv-truncate mono">{v.name}</span>
+                                              {v.matchHint && <span className="rv-tree-match-hint mono">{v.matchHint}</span>}
+                                            </div>
+                                          ))}
+
+                                          {open && cat.key === 'indexes' && bucket.indexes.map((idx) => (
+                                            <div
+                                              key={`${conn.id}-${bucket.schema}-idx-${idx.tableName}-${idx.name}`}
+                                              className="rv-tree-table-row"
+                                              onClick={() =>
+                                                openTab({
+                                                  kind: 'object',
+                                                  title: `索引 · ${idx.name}`,
+                                                  connId: conn.id,
+                                                  objectMeta: { kind: 'index', schema: bucket.schema, name: idx.name, tableName: idx.tableName },
+                                                })
+                                              }
+                                              onContextMenu={(e) => {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                setExplorerMenu({
+                                                  x: e.clientX,
+                                                  y: e.clientY,
+                                                  title: `INDEX · ${idx.name} (${idx.tableName})`,
+                                                  items: [
+                                                    {
+                                                      id: 'idx-open',
+                                                      label: '查看索引定义',
+                                                      icon: <IconKey size={13} />,
+                                                      onSelect: () => openTab({ kind: 'object', title: `索引 · ${idx.name}`, connId: conn.id, objectMeta: { kind: 'index', schema: bucket.schema, name: idx.name, tableName: idx.tableName } }),
+                                                    },
+                                                    {
+                                                      id: 'idx-copy-ddl',
+                                                      label: '复制 DDL',
+                                                      icon: <IconCopy size={13} />,
+                                                      onSelect: () => copyObjectDdl('index', bucket.schema, idx.name, idx.tableName),
+                                                    },
+                                                    {
+                                                      id: 'idx-refresh',
+                                                      label: '刷新此索引',
+                                                      icon: <IconRefresh size={13} />,
+                                                      onSelect: () => void handleRefreshSingleObject(conn, connGen, 'index', bucket.schema, idx.name, idx.tableName).then((d) => { if (d) toast.success(`已刷新索引 ${idx.name}`); }),
+                                                    },
+                                                    { id: 'sep-i', label: '', separator: true },
+                                                    {
+                                                      id: 'idx-drop',
+                                                      label: '删除索引...',
+                                                      icon: <IconTrash size={13} />,
+                                                      danger: true,
+                                                      disabled: idx.isPrimary,
+                                                      onSelect: () => openDropPrompt({ kind: 'index', schema: bucket.schema, name: idx.name, tableName: idx.tableName }),
+                                                    },
+                                                  ],
+                                                });
+                                              }}
+                                            >
+                                              <IconKey size={11} />
+                                              <span className="rv-truncate mono">{idx.name}</span>
+                                              <span className="rv-tree-col-count mono" title={idx.tableName}>
+                                                {idx.unique ? 'UQ' : idx.tableName}
+                                              </span>
+                                            </div>
+                                          ))}
+
+                                          {open && cat.key === 'triggers' && bucket.triggers.map((tr) => (
+                                            <div
+                                              key={`${conn.id}-${bucket.schema}-tr-${tr.tableName}-${tr.name}`}
+                                              className="rv-tree-table-row"
+                                              onClick={() =>
+                                                openTab({
+                                                  kind: 'object',
+                                                  title: `触发器 · ${tr.name}`,
+                                                  connId: conn.id,
+                                                  objectMeta: { kind: 'trigger', schema: bucket.schema, name: tr.name, tableName: tr.tableName },
+                                                })
+                                              }
+                                              onContextMenu={(e) => {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                setExplorerMenu({
+                                                  x: e.clientX,
+                                                  y: e.clientY,
+                                                  title: `TRIGGER · ${tr.name} (${tr.tableName})`,
+                                                  items: [
+                                                    {
+                                                      id: 'tr-open',
+                                                      label: '查看触发器源码',
+                                                      icon: <IconZap size={13} />,
+                                                      onSelect: () => openTab({ kind: 'object', title: `触发器 · ${tr.name}`, connId: conn.id, objectMeta: { kind: 'trigger', schema: bucket.schema, name: tr.name, tableName: tr.tableName } }),
+                                                    },
+                                                    {
+                                                      id: 'tr-copy-ddl',
+                                                      label: '复制 DDL',
+                                                      icon: <IconCopy size={13} />,
+                                                      onSelect: () => copyObjectDdl('trigger', bucket.schema, tr.name, tr.tableName),
+                                                    },
+                                                    {
+                                                      id: 'tr-refresh',
+                                                      label: '刷新此触发器',
+                                                      icon: <IconRefresh size={13} />,
+                                                      onSelect: () => void handleRefreshSingleObject(conn, connGen, 'trigger', bucket.schema, tr.name, tr.tableName).then((d) => { if (d) toast.success(`已刷新触发器 ${tr.name}`); }),
+                                                    },
+                                                    { id: 'sep-tr', label: '', separator: true },
+                                                    {
+                                                      id: 'tr-drop',
+                                                      label: '删除触发器...',
+                                                      icon: <IconTrash size={13} />,
+                                                      danger: true,
+                                                      onSelect: () => openDropPrompt({ kind: 'trigger', schema: bucket.schema, name: tr.name, tableName: tr.tableName }),
+                                                    },
+                                                  ],
+                                                });
+                                              }}
+                                            >
+                                              <IconZap size={11} />
+                                              <span className="rv-truncate mono">{tr.name}</span>
+                                              <span className="rv-tree-col-count mono">{tr.tableName}</span>
+                                            </div>
+                                          ))}
+
+                                          {open && cat.key === 'routines' && bucket.routines.map((rt) => (
+                                            <div
+                                              key={`${conn.id}-${bucket.schema}-rt-${rt.kind}-${rt.name}`}
+                                              className="rv-tree-table-row"
+                                              onClick={() =>
+                                                openTab({
+                                                  kind: 'object',
+                                                  title: `${rt.kind === 'procedure' ? '过程' : '函数'} · ${rt.name}`,
+                                                  connId: conn.id,
+                                                  objectMeta: { kind: rt.kind, schema: bucket.schema, name: rt.name },
+                                                })
+                                              }
+                                              onContextMenu={(e) => {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                setExplorerMenu({
+                                                  x: e.clientX,
+                                                  y: e.clientY,
+                                                  title: `${rt.kind.toUpperCase()} · ${rt.name}`,
+                                                  items: [
+                                                    {
+                                                      id: 'rt-open',
+                                                      label: '查看定义源码',
+                                                      icon: <IconCode size={13} />,
+                                                      onSelect: () => openTab({ kind: 'object', title: `${rt.kind === 'procedure' ? '过程' : '函数'} · ${rt.name}`, connId: conn.id, objectMeta: { kind: rt.kind, schema: bucket.schema, name: rt.name } }),
+                                                    },
+                                                    {
+                                                      id: 'rt-copy-ddl',
+                                                      label: '复制 DDL',
+                                                      icon: <IconCopy size={13} />,
+                                                      onSelect: () => copyObjectDdl(rt.kind, bucket.schema, rt.name),
+                                                    },
+                                                    {
+                                                      id: 'rt-refresh',
+                                                      label: '刷新此对象',
+                                                      icon: <IconRefresh size={13} />,
+                                                      onSelect: () => void handleRefreshSingleObject(conn, connGen, rt.kind, bucket.schema, rt.name).then((d) => { if (d) toast.success(`已刷新 ${rt.name}`); }),
+                                                    },
+                                                    { id: 'sep-rt', label: '', separator: true },
+                                                    {
+                                                      id: 'rt-drop',
+                                                      label: `删除${rt.kind === 'procedure' ? '存储过程' : '函数'}...`,
+                                                      icon: <IconTrash size={13} />,
+                                                      danger: true,
+                                                      onSelect: () => openDropPrompt({ kind: rt.kind, schema: bucket.schema, name: rt.name }),
+                                                    },
+                                                  ],
+                                                });
+                                              }}
+                                            >
+                                              <IconCode size={11} />
+                                              <span className="rv-truncate mono">{rt.name}</span>
+                                              <span className="rv-tree-col-count mono">
+                                                {rt.kind === 'procedure' ? 'PROC' : 'FN'}
+                                              </span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      );
+                                    })}
+                              </div>
+                            );
+                          });
+                        })())}
                     </div>
                   );
-                })}
+                  };
+
+                  return (
+                    <>
+                      {grouped.favorites.length > 0 && (
+                        <div className="rv-tree-category">
+                          <div className="rv-tree-category-header">
+                            <IconStar size={11} filled />
+                            <span>收藏</span>
+                            <span className="mono">{grouped.favorites.length}</span>
+                          </div>
+                          {grouped.favorites.map((c) => renderConnNode(c, 'fav'))}
+                        </div>
+                      )}
+                      {grouped.groups.map((grp) => {
+                        const grpCollapsed = Boolean(collapsedGroups[grp.name]) && !treeSearch.trim();
+                        return (
+                          <div key={`grp-${grp.name}`} className="rv-tree-category">
+                            <button
+                              type="button"
+                              className="rv-tree-category-header is-clickable"
+                              onClick={() =>
+                                setCollapsedGroups((prev) => ({
+                                  ...prev,
+                                  [grp.name]: !prev[grp.name],
+                                }))
+                              }
+                            >
+                              {grpCollapsed ? <IconFolder size={12} /> : <IconFolderOpen size={12} />}
+                              <span className="rv-truncate">{grp.name}</span>
+                              <span className="mono">{grp.items.length}</span>
+                            </button>
+                            {!grpCollapsed && grp.items.map((c) => renderConnNode(c, grp.name))}
+                          </div>
+                        );
+                      })}
+                      {grouped.ungrouped.map((c) => renderConnNode(c, 'ungrouped'))}
+                    </>
+                  );
+                })()}
               </div>
             </>
           ) : railPanel === 'saved' ? (
@@ -2884,8 +4232,15 @@ function App() {
 
         {/* Main Workspace */}
         <main className="rv-workspace">
-          <div ref={tabbarRef} className="rv-tabbar" role="tablist">
-            {tabs.map((tab) => {
+          <div
+            ref={tabbarRef}
+            className="rv-tabbar"
+            role="tablist"
+            onContextMenu={(e) => {
+              e.preventDefault();
+            }}
+          >
+            {tabs.map((tab, tabIndex) => {
               const isActive = activeTab?.id === tab.id;
               const isDirty = (dirtyTabs[tab.id] ?? 0) > 0;
               const tabConn = connectionsById[tab.connId];
@@ -2898,6 +4253,58 @@ function App() {
                   aria-selected={isActive}
                   className={`rv-tab ${isActive ? 'is-active' : ''} ${isProdTab ? 'is-prod-tab' : ''}`}
                   onClick={() => setActiveTab(tab.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const canCloseOthers = tabs.length > 1;
+                    const canCloseRight = tabIndex < tabs.length - 1;
+                    const canCloseLeft = tabIndex > 0;
+                    setExplorerMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      title: tab.title,
+                      items: [
+                        {
+                          id: 'tab-close-current',
+                          label: '关闭当前标签页',
+                          icon: <IconX size={13} />,
+                          shortcut: isActive ? 'Ctrl+W' : undefined,
+                          onSelect: () => requestCloseTab(tab.id),
+                        },
+                        { id: 'sep-tab-1', label: '', separator: true },
+                        {
+                          id: 'tab-close-others',
+                          label: '关闭其他标签页',
+                          icon: <IconX size={13} />,
+                          disabled: !canCloseOthers,
+                          onSelect: () => void requestBatchCloseTabs(tab.id, 'other'),
+                        },
+                        {
+                          id: 'tab-close-right',
+                          label: '关闭右侧标签页',
+                          icon: <IconChevronRight size={13} />,
+                          disabled: !canCloseRight,
+                          onSelect: () => void requestBatchCloseTabs(tab.id, 'right'),
+                        },
+                        {
+                          id: 'tab-close-left',
+                          label: '关闭左侧标签页',
+                          icon: <IconChevronLeft size={13} />,
+                          disabled: !canCloseLeft,
+                          onSelect: () => void requestBatchCloseTabs(tab.id, 'left'),
+                        },
+                        { id: 'sep-tab-2', label: '', separator: true },
+                        {
+                          id: 'tab-close-all',
+                          label: '关闭全部标签页',
+                          icon: <IconTrash size={13} />,
+                          danger: true,
+                          disabled: tabs.length === 0,
+                          onSelect: () => void requestBatchCloseTabs(tab.id, 'all'),
+                        },
+                      ],
+                    });
+                  }}
                 >
                   <span style={{ color: 'var(--text-muted)', display: 'inline-flex', flexShrink: 0 }}>
                     {tab.kind === 'grid' ? (
@@ -2906,6 +4313,8 @@ function App() {
                       <IconTerminal size={12} />
                     ) : tab.kind === 'schema' ? (
                       <IconColumns size={12} />
+                    ) : tab.kind === 'object' ? (
+                      <IconFileCode size={12} />
                     ) : tab.kind === 'er' ? (
                       <IconShare2 size={12} />
                     ) : tab.kind === 'diff' ? (
@@ -2972,6 +4381,34 @@ function App() {
                 capability={activeCap}
                 commitSignal={commitSignal}
                 onDirtyCountChange={handleDirtyCountChange}
+                onFkJump={(targetTable, targetColumn, value) => {
+                  const eng = activeConn?.engine ?? 'sqlite';
+                  const raw = 'text' in value ? value.text : '';
+                  const op: GridFilterOperator = value.kind === 'null' ? 'IS NULL' : '=';
+                  const cond = createFilterCondition(targetColumn, op, raw);
+                  const targetMeta = schemasByConnId[activeTab.connId]?.tables.find(
+                    (t) => t.name === targetTable,
+                  );
+                  const pred = buildServerWhereSql(eng, [cond], 'AND', targetMeta?.columns);
+                  const newTabId = openTab({
+                    kind: 'grid',
+                    title: `${targetTable} (${targetColumn}=${raw})`,
+                    connId: activeTab.connId,
+                    tableName: targetTable,
+                  });
+                  updateTabGridState(newTabId, (prev) => ({
+                    ...prev,
+                    filterCol: targetColumn,
+                    filterOp: op === 'IS NULL' ? 'IS NULL' : '=',
+                    filterVal: raw,
+                    filterConditions: [cond],
+                    filterCombinator: 'AND',
+                    appliedWhereSql: pred,
+                    pageIndex: 0,
+                    hasInitialized: false,
+                  }));
+                  toast.info(`已跳转至 ${targetTable} 并按 ${targetColumn} = ${raw} 定位`);
+                }}
               />
             ) : activeTab.kind === 'sql' ? (
               <SqlConsole
@@ -2980,6 +4417,8 @@ function App() {
                 engine={activeConn?.engine ?? 'sqlite'}
                 generation={activeGen}
                 readOnly={effectiveReadOnly}
+                connectionState={activeConn?.state ?? 'ready'}
+                schemaSnapshot={activeConn ? schemasByConnId[activeConn.id] ?? null : null}
                 capabilityToken={activeCap?.token ?? null}
                 executeSignal={executeSignal}
                 onSaveQuery={async (title, sqlText, saveAsNew) => {
@@ -3016,6 +4455,7 @@ function App() {
                 tableMeta={schemasByConnId[activeTab.connId]?.tables.find(
                   (t) => t.name === (activeTab.tableName ?? 'spike_records'),
                 )}
+                schemaSnapshot={schemasByConnId[activeTab.connId] ?? null}
                 capability={activeCap}
                 onRequestUnlockProd={() => openModal('unlockProd')}
                 onSchemaChanged={() => {
@@ -3032,6 +4472,53 @@ function App() {
                       });
                     });
                   }
+                }}
+              />
+            ) : activeTab.kind === 'object' && activeTab.objectMeta ? (
+              <ObjectInspectorPane
+                key={`${activeTab.id}:${activeTab.objectMeta.kind}:${activeTab.objectMeta.name}`}
+                connId={activeTab.connId}
+                engine={activeConn?.engine ?? 'sqlite'}
+                generation={activeGen}
+                kind={activeTab.objectMeta.kind}
+                schema={activeTab.objectMeta.schema}
+                name={activeTab.objectMeta.name}
+                tableName={activeTab.objectMeta.tableName}
+                onDetailLoaded={(detail) => {
+                  setSchemasByConnId((prev) => {
+                    const cur = prev[activeTab.connId];
+                    if (!cur) return prev;
+                    return { ...prev, [activeTab.connId]: patchSingleObjectInSnapshot(cur, detail) };
+                  });
+                }}
+                onOpenInSqlConsole={(sql, title) =>
+                  openTab({
+                    kind: 'sql',
+                    title,
+                    connId: activeTab.connId,
+                    sqlText: sql,
+                  })
+                }
+                onOpenViewData={(viewName) =>
+                  openTab({
+                    kind: 'grid',
+                    title: viewName,
+                    connId: activeTab.connId,
+                    tableName: viewName,
+                  })
+                }
+                onRequestDrop={(detail) => {
+                  if (!activeConn) return;
+                  setDropObjectInput('');
+                  setDropObjectModal({
+                    conn: activeConn,
+                    generation: activeGen,
+                    kind: detail.kind,
+                    schema: detail.schema,
+                    name: detail.name,
+                    tableName: detail.tableName,
+                    isMaterialized: detail.view?.isMaterialized,
+                  });
                 }}
               />
             ) : activeTab.kind === 'er' ? (
@@ -3090,6 +4577,19 @@ function App() {
                       toast.info(`已复锁 Redis ${session.name}`);
                     })
                     .catch((err) => toast.error(`复锁失败: ${formatIpcError(err)}`));
+                }}
+              />
+            ) : activeTab.kind === 'ops' && activeConn ? (
+              <OpsWorkbench
+                key={`${activeTab.id}-${activeConn.id}`}
+                conn={activeConn}
+                generation={activeGen}
+                ownerId={activeTab.id}
+                schemaSnapshot={schemasByConnId[activeConn.id] ?? null}
+                capability={activeCap}
+                onRequestUnlockProd={() => openModal('unlockProd')}
+                onSchemaChanged={() => {
+                  void refreshSchemaForConn(activeConn.id, activeGen, true);
                 }}
               />
             ) : (
@@ -3282,6 +4782,7 @@ function App() {
           mode={connectionModalSpec.mode}
           initialConnection={connectionModalSpec.conn}
           initialGeneration={connectionModalSpec.generation}
+          existingGroups={existingGroups}
           onCreated={(conn, gen) => {
             registerConnection(conn, gen);
             selectConnection(conn.id);
@@ -3297,6 +4798,96 @@ function App() {
             closeTopModal();
           }}
         />
+      )}
+
+      {switchCatalogTarget && (
+        <div
+          className="rv-modal-backdrop"
+          onClick={() => {
+            if (!switchCatalogTarget.saving) setSwitchCatalogTarget(null);
+          }}
+        >
+          <div
+            className="rv-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="切换数据库或 Schema"
+            style={{ maxWidth: 420 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="rv-modal-header">
+              <h3>切换数据库 / Schema · {switchCatalogTarget.conn.name}</h3>
+              <button
+                type="button"
+                className="rv-icon-btn-xs"
+                onClick={() => setSwitchCatalogTarget(null)}
+                aria-label="关闭"
+              >
+                <IconX size={14} />
+              </button>
+            </div>
+            <div className="rv-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label className="rv-field">
+                <span>数据库 (Database)</span>
+                <select
+                  className="rv-input mono"
+                  value={switchCatalogTarget.selectedDb}
+                  onChange={(e) =>
+                    setSwitchCatalogTarget((prev) =>
+                      prev ? { ...prev, selectedDb: e.target.value } : null,
+                    )
+                  }
+                >
+                  {switchCatalogTarget.catalog.databases.map((db) => (
+                    <option key={db} value={db}>
+                      {db}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {switchCatalogTarget.conn.engine === 'postgres' &&
+                switchCatalogTarget.catalog.schemas.length > 0 && (
+                  <label className="rv-field">
+                    <span>默认 Schema (search_path)</span>
+                    <select
+                      className="rv-input mono"
+                      value={switchCatalogTarget.selectedSchema}
+                      onChange={(e) =>
+                        setSwitchCatalogTarget((prev) =>
+                          prev ? { ...prev, selectedSchema: e.target.value } : null,
+                        )
+                      }
+                    >
+                      <option value="">（服务端默认）</option>
+                      {switchCatalogTarget.catalog.schemas.map((sc) => (
+                        <option key={sc} value={sc}>
+                          {sc}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+            </div>
+            <div className="rv-modal-footer">
+              <button
+                type="button"
+                className="btn"
+                disabled={switchCatalogTarget.saving}
+                onClick={() => setSwitchCatalogTarget(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={switchCatalogTarget.saving}
+                onClick={() => void handleConfirmSwitchCatalog()}
+              >
+                {switchCatalogTarget.saving ? '切换中...' : '应用并重连'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {deleteConnTarget && (
@@ -3457,6 +5048,80 @@ function App() {
                     : tableActionModal.kind === 'truncate'
                       ? '确认清空表'
                       : '确认删除表'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {dropObjectModal && (
+        <div
+          className="rv-modal-backdrop"
+          onClick={() => {
+            if (!dropObjectRunning) setDropObjectModal(null);
+          }}
+        >
+          <div
+            className="rv-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="删除数据库对象确认"
+            style={{ maxWidth: 460 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="rv-modal-header">
+              <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7, color: 'var(--danger)' }}>
+                <IconAlertTriangle size={15} />
+                <span>
+                  删除 {dropObjectModal.kind.toUpperCase()} · {dropObjectModal.name}
+                </span>
+              </h3>
+              <button
+                type="button"
+                className="rv-icon-btn-xs"
+                disabled={dropObjectRunning}
+                onClick={() => setDropObjectModal(null)}
+                aria-label="关闭"
+              >
+                <IconX size={14} />
+              </button>
+            </div>
+            <div className="rv-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="rv-warn-banner" style={{ borderRadius: 6 }}>
+                <IconAlertTriangle size={13} />
+                <span>
+                  将永久执行 <code className="mono">{buildDropObjectSql(dropObjectModal.conn.engine, dropObjectModal)}</code>，受 Rust SQL Guard 与审计保护。
+                </span>
+              </div>
+              <label className="rv-field">
+                <span>
+                  请输入准确对象名 <strong className="mono">{dropObjectModal.name}</strong> 以确认：
+                </span>
+                <input
+                  className="rv-input mono"
+                  autoFocus
+                  value={dropObjectInput}
+                  onChange={(e) => setDropObjectInput(e.target.value)}
+                  placeholder={dropObjectModal.name}
+                />
+              </label>
+            </div>
+            <div className="rv-modal-footer">
+              <button
+                type="button"
+                className="btn"
+                disabled={dropObjectRunning}
+                onClick={() => setDropObjectModal(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={dropObjectRunning || dropObjectInput.trim() !== dropObjectModal.name}
+                onClick={() => void handleConfirmDropObject()}
+              >
+                {dropObjectRunning ? '执行中...' : '确认删除'}
               </button>
             </div>
           </div>
@@ -3729,6 +5394,13 @@ function App() {
             openTab({
               kind: 'redis',
               title: 'Redis 工作台',
+              connId: activeConn?.id ?? 'sqlite-default',
+            })
+          }
+          onOpenOpsWorkbench={() =>
+            openTab({
+              kind: 'ops',
+              title: `运维中心 · ${activeConn?.name ?? 'SQLite'}`,
               connId: activeConn?.id ?? 'sqlite-default',
             })
           }

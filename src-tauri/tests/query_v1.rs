@@ -509,6 +509,7 @@ async fn query_v1_routes_through_engine_driver_sqlite_registry_and_honors_genera
         credential_ref: None,
         ephemeral_uri: None,
         read_only: true,
+        ..Default::default()
     };
     let driver_lease = sqlite_driver
         .connect(cfg.clone())
@@ -741,6 +742,7 @@ async fn query_v1_enforces_page_limit_masks_pii_and_rejects_unregistered_conn_id
         credential_ref: None,
         ephemeral_uri: None,
         read_only: true,
+        ..Default::default()
     };
     driver.connect(cfg.clone()).await.unwrap();
     registry

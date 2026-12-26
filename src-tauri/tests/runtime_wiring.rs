@@ -73,6 +73,7 @@ fn cascading_revocation_cancels_tasks_revokes_capabilities_and_clears_pii_reveal
                 credential_ref: None,
                 ephemeral_uri: None,
                 read_only: true,
+                ..Default::default()
             },
             Arc::new(EngineDriver::Sqlite(driver)),
         )
@@ -185,6 +186,9 @@ fn r2_04_r2_05_ddl_plan_binding_dry_run_rejection_drift_and_failed_audit_status(
             engine: EngineKind::Sqlite,
             environment: Environment::Prod,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: None,
             port: None,
             database_name: data_db.to_string_lossy().into_owned(),
@@ -192,6 +196,7 @@ fn r2_04_r2_05_ddl_plan_binding_dry_run_rejection_drift_and_failed_audit_status(
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: true,
         })
         .unwrap();
@@ -211,6 +216,7 @@ fn r2_04_r2_05_ddl_plan_binding_dry_run_rejection_drift_and_failed_audit_status(
                 credential_ref: None,
                 ephemeral_uri: None,
                 read_only: true,
+                ..Default::default()
             },
             Arc::new(EngineDriver::Sqlite(driver)),
         )
@@ -254,6 +260,11 @@ fn r2_04_r2_05_ddl_plan_binding_dry_run_rejection_drift_and_failed_audit_status(
             ],
             existing_foreign_keys: vec![],
             desired_foreign_keys: vec![],
+            existing_indexes: vec![],
+            desired_indexes: vec![],
+            existing_checks: vec![],
+            desired_checks: vec![],
+            table_options: Default::default(),
             allow_destructive_drop: false,
         },
     };
@@ -418,6 +429,7 @@ fn r2_10_empty_table_streaming_export_preserves_csv_header_and_r2_11_sqlite_upse
                 schema: None,
                 name: "empty_users".into(),
             },
+            sql: None,
             destination_handle: "empty.csv".into(),
             format: ExportFormat::Csv,
             mask_mode: ExportMaskMode::Masked,
@@ -518,6 +530,9 @@ fn p0_b_ddl_detects_concurrent_schema_drift_under_external_write_lock() {
             engine: EngineKind::Sqlite,
             environment: Environment::Prod,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: None,
             port: None,
             database_name: data_db.to_string_lossy().into_owned(),
@@ -525,6 +540,7 @@ fn p0_b_ddl_detects_concurrent_schema_drift_under_external_write_lock() {
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: true,
         })
         .unwrap();
@@ -544,6 +560,7 @@ fn p0_b_ddl_detects_concurrent_schema_drift_under_external_write_lock() {
                 credential_ref: None,
                 ephemeral_uri: None,
                 read_only: true,
+                ..Default::default()
             },
             Environment::Prod,
             Arc::new(EngineDriver::Sqlite(sqlite_drv)),
@@ -620,6 +637,11 @@ fn p0_b_ddl_detects_concurrent_schema_drift_under_external_write_lock() {
                 desired_columns: desired_cols,
                 existing_foreign_keys: vec![],
                 desired_foreign_keys: vec![],
+                existing_indexes: vec![],
+                desired_indexes: vec![],
+                existing_checks: vec![],
+                desired_checks: vec![],
+                table_options: Default::default(),
                 allow_destructive_drop: false,
             },
         },
@@ -761,6 +783,9 @@ async fn r3_p1_sqlite_int_pk_non_nullable_env_staging_unlock_audit_and_async_exp
             engine: EngineKind::Sqlite,
             environment: Environment::Staging,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: None,
             port: None,
             database_name: data_db.to_string_lossy().into_owned(),
@@ -768,6 +793,7 @@ async fn r3_p1_sqlite_int_pk_non_nullable_env_staging_unlock_audit_and_async_exp
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         })
         .unwrap();
@@ -787,6 +813,7 @@ async fn r3_p1_sqlite_int_pk_non_nullable_env_staging_unlock_audit_and_async_exp
                 credential_ref: None,
                 ephemeral_uri: None,
                 read_only: false,
+                ..Default::default()
             },
             Environment::Staging,
             Arc::new(EngineDriver::Sqlite(staging_drv)),
@@ -894,6 +921,7 @@ async fn r3_p1_sqlite_int_pk_non_nullable_env_staging_unlock_audit_and_async_exp
                     schema: None,
                     name: "big_export".into(),
                 },
+                sql: None,
                 destination_handle: "big_60k.csv".into(),
                 format: ExportFormat::Csv,
                 mask_mode: ExportMaskMode::Masked,
@@ -1047,6 +1075,9 @@ async fn r4_p1_scoped_handle_purpose_single_use_import_audit_and_sqlite_text_pk_
             engine: EngineKind::Sqlite,
             environment: Environment::Dev,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: None,
             port: None,
             database_name: data_db.to_string_lossy().into_owned(),
@@ -1054,6 +1085,7 @@ async fn r4_p1_scoped_handle_purpose_single_use_import_audit_and_sqlite_text_pk_
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         })
         .unwrap();
@@ -1235,6 +1267,9 @@ async fn t4_01_sqlite_foreign_keys_saved_queries_and_schema_hash_keyed_er_layout
             engine: EngineKind::Sqlite,
             environment: Environment::Dev,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: None,
             port: None,
             database_name: data_db.to_string_lossy().into_owned(),
@@ -1242,6 +1277,7 @@ async fn t4_01_sqlite_foreign_keys_saved_queries_and_schema_hash_keyed_er_layout
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         })
         .unwrap();
@@ -1497,6 +1533,9 @@ async fn r5_regressions_fk_diff_saved_query_update_schema_hash_implicit_fk_desc_
             engine: EngineKind::Sqlite,
             environment: Environment::Dev,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: None,
             port: None,
             database_name: src_db.to_string_lossy().into_owned(),
@@ -1504,6 +1543,7 @@ async fn r5_regressions_fk_diff_saved_query_update_schema_hash_implicit_fk_desc_
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         })
         .unwrap();
@@ -1823,6 +1863,9 @@ async fn r6_regressions_composite_fk_cascade_actions_table_list_wr_and_saved_que
             engine: EngineKind::Sqlite,
             environment: Environment::Dev,
             group_name: None,
+            default_schema: None,
+            favorite: false,
+            sort_order: 0,
             host: None,
             port: None,
             database_name: src_db.to_string_lossy().into_owned(),
@@ -1830,6 +1873,7 @@ async fn r6_regressions_composite_fk_cascade_actions_table_list_wr_and_saved_que
             credential_ref: None,
             tls_config_json: "{}".into(),
             ssh_config_json: "{}".into(),
+            proxy_config_json: "{}".into(),
             readonly_default: false,
         })
         .unwrap();

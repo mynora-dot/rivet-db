@@ -4,12 +4,48 @@
 
 | 窗口 Label | 允许 Origin | 允许 Commands | 拒绝项 |
 | :--- | :--- | :--- | :--- |
-| `main` | `tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`, `http://localhost:1420` (仅 dev) | `task_start`, `task_ack`, `task_cancel`, `spike_dataset_info` | 任意文件系统路径读写、任意远程 URL 代理、未注册命令 |
-| 其他窗口（如 `popup` / 远程页面） | 无 | **全部拒绝** | 拒绝 `start` / `ack` / `cancel` |
+| `main` | `tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`, `http://localhost:1420` (仅 dev) | `task_*`, `spike_dataset_info`, `query_v1_*`, `sql_analyze`, `sql_execute_write`, `sql_tx_*`, `connection_parse_uri`, `connection_list`, `connection_pick_file`, `connection_test`, `connection_create`, `connection_update`, `connection_update_meta`, `connection_reorder`, `connection_duplicate`, `connection_reconnect`, `connection_delete`, `connection_ping`, `connection_close`, `connection_discover_catalog`, `schema_snapshot`, `schema_list_objects`, `schema_object_detail`, `conn_unlock_prod`, `conn_relock_prod`, `grid_commit_tx`, `grid_fk_peek`, `grid_read_blob`, `grid_table_count`, `transfer_*`, `import_start`, `export_start`, `ddl_plan`, `ddl_execute`, `schema_diff`, `saved_query_*`, `query_history_*`, `er_layout_*`, `ai_*`, `redis_*`, `backup_start`, `restore_preview`, `restore_execute`, `audit_list`, `audit_detail`, `pii_rule_*`, `activity_snapshot`, `activity_cancel_session` | 任意无约束文件系统路径读写、任意远程 URL 代理、未注册命令 |
+| 其他窗口（如 `popup` / 远程页面） | 无 | **全部拒绝** | 拒绝全部 IPC 命令 |
 
 对应配置文件：
 - `src-tauri/capabilities/main.json`
 - `src-tauri/permissions/tasks.toml`
+- `src-tauri/permissions/desktop.toml`
+- `src-tauri/permissions/query_v1.toml`
+- `src-tauri/permissions/workspace.toml`
+- `src-tauri/permissions/ai.toml`
+- `src-tauri/permissions/redis.toml`
+- `src-tauri/permissions/ops.toml`
+
+## 1.1 P0-A 连接向导 v2 新增命令安全边界
+
+- `connection_pick_file`：调用系统原生文件对话框（Windows `comdlg32` / macOS `osascript` / Linux `zenity`），仅返回文件路径与存在性元数据，绝不向前端回传私钥或文件内容。
+- `connection_test`：执行真实连接测试与结构化诊断，所有错误信息经 `redact_connection_error` + `redact_log_message` 脱敏，不修改 `rivet_meta.db` 或 `ConnectionRegistry`。
+- `connection_create` / `connection_update` / `connection_duplicate`：数据库密码、TLS 客户端私钥、SSH 密码/私钥/口令、代理密码均只写入 OS Keyring；`rivet_meta.db`（Schema v2）只保存 `keyring://` 引用；`PROD` 环境强制 `readonly_default = true`。
+- `connection_reconnect`：支持从 `Degraded` / `Closed` 状态恢复连接，成功时原子递增 `conn_generation` 并触发级联撤销旧任务、WriteCapability、PII reveal 与 DDL plan。
+- `connection_update_meta` / `connection_reorder`：仅更新分组、收藏与排序等非安全组织元数据，不改动安全标志与 generation。
+- `connection_discover_catalog`：通过活驱动租约查询真实数据库 / Schema 列表。
+
+## 1.2 P0-C SQL 控制台 v2 新增命令安全边界
+
+- `sql_analyze`：以 Rust `DefaultSqlGuard` 按连接引擎方言切分语句并返回精确 UTF-16 与行列诊断；多语句仅在全部为只读语句时标记为可批量顺序执行，任何包含写/DDL 的多语句脚本均返回 `MULTI_STATEMENT_BLOCKED`。
+- `sql_tx_status` / `sql_tx_begin` / `sql_tx_commit` / `sql_tx_rollback` / `sql_tx_savepoint` / `sql_tx_exec`：按 `(conn_id, generation, owner_id)` 绑定真实独立数据库事务连接（SQLite 专属线程 / PG `PoolConnection` / MySQL `PoolConnection`）；只读或 PROD 连接开启事务及执行写入均强制校验 `WriteCapability`，事务内查询经 `MaskingPolicy` 脱敏，事务内写入经 AEAD 审计落盘；连接撤销/重连或窗口关闭时自动 `ROLLBACK` 释放会话。
+- `export_start`（`sql` 字段扩展）：支持直接导出只读 SQL 查询结果，强制经 Rust `DefaultSqlGuard`（ReadOnly + 单语句）、`MaskingPolicy`、`ScopedFilePurpose::ExportDestination` 单次句柄与原子替换写入。
+- `query_history_list` / `query_history_record`：Rust 侧始终调用 `redact_sql_literals` 重新脱敏字符串与数值字面量后再写入 `rivet_meta.db::query_history`。
+
+## 1.3 P0-D DataGrid v2 新增命令安全边界
+
+- `grid_fk_peek`：使用参数化查询按外键值查询目标表关联行，并在 Rust 侧强制通过 `DefaultMaskingPolicy`（`MaskAction::ForeignKeyPeek`）脱敏全部返回行，防止通过外键预览绕过 PII 脱敏。
+- `grid_read_blob`：按主键精确按需读取单个 BLOB 单元格（默认上限 1 MiB、硬上限 4 MiB），先经 `MaskingPolicy::classify` 校验，属于 `Secret` / `Token` 分类的二进制列直接返回 `PII_REVEAL_DENIED`。
+- `grid_table_count`：生成 `SELECT COUNT(*) FROM <table> [WHERE (...)]` 并强制经 `DefaultSqlGuard`（`ReadOnly`、单语句）校验后执行，阻断过滤条件中的 SQL 注入与多语句绕过。
+
+## 1.4 P1 运维闭环新增命令安全边界
+
+- `backup_start`：通过单次 `ExportDestination` 句柄 + `AtomicTempFile` 生成三引擎逻辑 SQL 备份；默认 `Masked` 模式经 `DefaultMaskingPolicy` 脱敏，`UnmaskedAuthorized` 模式强制校验含 `export_unmasked` 的 `WriteCapability`，全过程支持 `TransferTaskRegistry` 取消与 AEAD 审计。
+- `restore_preview` / `restore_execute`：仅接受受控沙箱中的 `ImportSource` 句柄；Rust 侧切分语句并逐条经 `DefaultSqlGuard` 校验，预览样本经 `redact_sql_literals` 脱敏；执行时在单事务内原子运行，遇任何语句失败或取消立即全量回滚，PROD/只读连接强制校验 `WriteCapability`，含破坏性语句时强制核验准确目标连接名并写入 AEAD 审计。
+- `audit_list` / `audit_detail`：只读查询 `rivet_meta.db::audit_records`；详情查看由 Rust 使用 OS Keyring 主密钥执行 ChaCha20-Poly1305 AEAD 标签与 `key_ref` AAD 验签，并将解密预览经 `redact_log_message` 二次脱敏后返回，不暴露主密钥材料。
+- `pii_rule_list` / `pii_rule_save` / `pii_rule_delete`：管理 `rivet_meta.db::pii_rules` 中的自定义列级脱敏规则并实时同步到 `DefaultMaskingPolicy`；内置 `Secret` / `Token` 检测始终优先生效，无法被自定义规则降级绕过。
+- `activity_snapshot` / `activity_cancel_session`：展示本窗口活跃查询流、传输/备份任务、未提交显式事务与数据库引擎遥测（SQLite PRAGMA / PG `pg_stat_activity` / MySQL `information_schema.processlist`，SQL 字面量全部脱敏）；取消远端服务端会话经 `control_pool` 执行，且对 PROD/只读连接强制校验 `WriteCapability` 并记录 AEAD 审计。
 
 ## 2. WebView 内容安全策略（CSP）
 

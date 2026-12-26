@@ -1,9 +1,10 @@
-import React from 'react';
-import { IconCheck, IconCopy, IconKey, IconLink, IconX } from '../components/Icons';
+import React, { useState } from 'react';
+import { IconCheck, IconCopy, IconEdit, IconKey, IconLink, IconX } from '../components/Icons';
 import { toast } from '../components/Toast';
 import type { ForeignKeyMetaDto, SchemaColumnDto, ValueEnvelopeV2 } from '../ipc/query_v1';
 import { formatEnvelopeForGrid } from './masking';
 import type { StagedRowSnapshot } from './staging';
+import { classifyColumnEditorKind, parseEnumOptions, validateTypedCellInput } from './typeEditors';
 
 export interface RowInspectorProps {
   rowIndex: number;
@@ -12,6 +13,9 @@ export interface RowInspectorProps {
   foreignKeys?: ForeignKeyMetaDto[];
   row: ValueEnvelopeV2[];
   stagedRow?: StagedRowSnapshot;
+  editable?: boolean;
+  onStageCellEdit?: (rowIndex: number, colIndex: number, nextRaw: string, isNull: boolean) => void;
+  onFkJump?: (targetTable: string, targetColumn: string, value: ValueEnvelopeV2) => void;
   onClose: () => void;
 }
 
@@ -73,8 +77,14 @@ export const RowInspector: React.FC<RowInspectorProps> = ({
   foreignKeys,
   row,
   stagedRow,
+  editable = false,
+  onStageCellEdit,
+  onFkJump,
   onClose,
 }) => {
+  const [formEditMode, setFormEditMode] = useState(false);
+  const [draftByCol, setDraftByCol] = useState<Record<string, string>>({});
+
   const metaByName = React.useMemo(() => {
     const map = new Map<string, SchemaColumnDto>();
     for (const c of columnMeta ?? []) {
@@ -100,13 +110,42 @@ export const RowInspector: React.FC<RowInspectorProps> = ({
       .catch(() => toast.warn('当前环境不支持自动复制'));
   };
 
+  const applyFieldEdit = (colName: string, colIdx: number, raw: string, isNull: boolean) => {
+    if (!onStageCellEdit) return;
+    const meta = metaByName.get(colName);
+    const kind = classifyColumnEditorKind(meta, row[colIdx], colName);
+    const verdict = validateTypedCellInput(kind, raw, isNull, meta);
+    if (!verdict.ok) {
+      toast.error(verdict.error ?? '输入值不符合列类型');
+      return;
+    }
+    onStageCellEdit(rowIndex, colIdx, verdict.normalized, isNull);
+    toast.success(`已暂存字段 ${colName} 修改`);
+  };
+
   return (
-    <aside className="rv-inspector" aria-label="行详情检查器">
+    <aside className="rv-inspector" aria-label="行表单与详情检查器">
       <div className="rv-inspector-header">
-        <span className="mono">行详情 #{rowIndex + 1}</span>
-        <button type="button" className="rv-icon-btn-xs" onClick={onClose} aria-label="关闭行详情">
-          <IconX size={13} />
-        </button>
+        <span className="mono">表单视图 · 行 #{rowIndex + 1}</span>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          {editable && onStageCellEdit && (
+            <button
+              type="button"
+              className={`btn rv-btn-xs ${formEditMode ? 'btn-active' : ''}`}
+              onClick={() => {
+                setFormEditMode((v) => !v);
+                setDraftByCol({});
+              }}
+              title="切换表单直接编辑模式"
+            >
+              <IconEdit size={11} />
+              <span>{formEditMode ? '完成编辑' : '表单编辑'}</span>
+            </button>
+          )}
+          <button type="button" className="rv-icon-btn-xs" onClick={onClose} aria-label="关闭行详情">
+            <IconX size={13} />
+          </button>
+        </div>
       </div>
       <div className="rv-inspector-body">
         {columns.map((colName, colIdx) => {
@@ -118,6 +157,9 @@ export const RowInspector: React.FC<RowInspectorProps> = ({
           if (!effectiveVal) return null;
 
           const formatted = formatEnvelopeForGrid(effectiveVal);
+          const editorKind = classifyColumnEditorKind(meta, effectiveVal, colName);
+          const canEditField =
+            formEditMode && editable && Boolean(onStageCellEdit) && !meta?.isPrimaryKey && editorKind !== 'blob';
           const prettyJson =
             !formatted.isNull && (effectiveVal.kind === 'json' || effectiveVal.kind === 'text')
               ? tryFormatPrettyJson(effectiveVal.text)
@@ -129,6 +171,13 @@ export const RowInspector: React.FC<RowInspectorProps> = ({
             (effectiveVal.kind === 'int64' || effectiveVal.kind === 'uInt64') &&
             effectiveVal.text.replace('-', '').length >= 16;
 
+          const currentDraft =
+            draftByCol[colName] !== undefined
+              ? draftByCol[colName]!
+              : formatted.isNull || formatted.isEmptyString
+                ? ''
+                : prettyJson ?? formatted.text;
+
           return (
             <div key={colName} className="rv-inspector-field">
               <div className="rv-inspector-field-head">
@@ -137,14 +186,20 @@ export const RowInspector: React.FC<RowInspectorProps> = ({
                   {fk && <IconLink size={11} className="rv-th-fk-icon" />}
                   <strong style={{ color: 'var(--text-primary)' }}>{colName}</strong>
                   {meta?.dataType && <span className="rv-th-type mono">{meta.dataType}</span>}
-                  {fk && (
-                    <span className="rv-th-type mono" style={{ color: 'var(--info-text)' }}>
+                  {fk && !formatted.isNull && onFkJump && (
+                    <button
+                      type="button"
+                      className="rv-th-type mono"
+                      style={{ color: 'var(--info-text)', cursor: 'pointer', border: 'none', background: 'transparent' }}
+                      title={`跳转到目标表 ${fk.toTable}.${fk.toColumn}`}
+                      onClick={() => onFkJump(fk.toTable, fk.toColumn, effectiveVal)}
+                    >
                       → {fk.toTable}
-                    </span>
+                    </button>
                   )}
                   {isDirty && <span className="warn mono">· 已修改</span>}
                 </span>
-                {!formatted.isNull && (
+                {!formatted.isNull && !canEditField && (
                   <button
                     type="button"
                     className="rv-icon-btn-xs"
@@ -155,20 +210,86 @@ export const RowInspector: React.FC<RowInspectorProps> = ({
                   </button>
                 )}
               </div>
-              <pre
-                className={`rv-inspector-value mono ${formatted.isNull ? 'rv-cell-null' : ''}`}
-                style={isDirty ? { borderColor: 'var(--warn-border)' } : undefined}
-              >
-                {formatted.isNull ? (
-                  <span className="rv-val-null">NULL</span>
-                ) : prettyJson ? (
-                  renderHighlightedJson(prettyJson)
-                ) : displayVal === '' ? (
-                  <span className="rv-val-empty">"" (空字符串)</span>
-                ) : (
-                  displayVal
-                )}
-              </pre>
+
+              {canEditField ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  {editorKind === 'boolean' ? (
+                    <select
+                      className="rv-input mono"
+                      value={['1', 'true'].includes(currentDraft.toLowerCase()) ? '1' : '0'}
+                      onChange={(e) => {
+                        setDraftByCol((p) => ({ ...p, [colName]: e.target.value }));
+                        applyFieldEdit(colName, colIdx, e.target.value, false);
+                      }}
+                    >
+                      <option value="1">true (1)</option>
+                      <option value="0">false (0)</option>
+                    </select>
+                  ) : editorKind === 'enum' && parseEnumOptions(meta?.dataType).length > 0 ? (
+                    <select
+                      className="rv-input mono"
+                      value={currentDraft}
+                      onChange={(e) => {
+                        setDraftByCol((p) => ({ ...p, [colName]: e.target.value }));
+                        applyFieldEdit(colName, colIdx, e.target.value, false);
+                      }}
+                    >
+                      {parseEnumOptions(meta?.dataType).map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  ) : editorKind === 'json' ? (
+                    <textarea
+                      className="rv-sql-editor mono"
+                      rows={4}
+                      value={currentDraft}
+                      onChange={(e) => setDraftByCol((p) => ({ ...p, [colName]: e.target.value }))}
+                    />
+                  ) : (
+                    <input
+                      type={editorKind === 'date' ? 'date' : 'text'}
+                      className="rv-input mono"
+                      value={currentDraft}
+                      onChange={(e) => setDraftByCol((p) => ({ ...p, [colName]: e.target.value }))}
+                    />
+                  )}
+                  <div style={{ display: 'inline-flex', gap: 5 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary rv-btn-xs"
+                      onClick={() => applyFieldEdit(colName, colIdx, currentDraft, false)}
+                    >
+                      暂存
+                    </button>
+                    {meta?.nullable !== false && (
+                      <button
+                        type="button"
+                        className="btn rv-btn-xs"
+                        onClick={() => applyFieldEdit(colName, colIdx, '', true)}
+                      >
+                        设为 NULL
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <pre
+                  className={`rv-inspector-value mono ${formatted.isNull ? 'rv-cell-null' : ''}`}
+                  style={isDirty ? { borderColor: 'var(--warn-border)' } : undefined}
+                >
+                  {formatted.isNull ? (
+                    <span className="rv-val-null">NULL</span>
+                  ) : prettyJson ? (
+                    renderHighlightedJson(prettyJson)
+                  ) : displayVal === '' ? (
+                    <span className="rv-val-empty">"" (空字符串)</span>
+                  ) : (
+                    displayVal
+                  )}
+                </pre>
+              )}
               {isHighPrecisionInt && (
                 <span className="rv-inspector-bigint-note">
                   <IconCheck size={11} />

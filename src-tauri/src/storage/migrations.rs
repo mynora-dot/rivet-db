@@ -186,15 +186,33 @@ CREATE INDEX IF NOT EXISTS idx_er_layouts_updated
     ON er_layouts(connection_id, updated_at DESC);
 "#;
 
+pub const MIGRATION_V2_SQL: &str = r#"
+ALTER TABLE connections ADD COLUMN default_schema TEXT;
+ALTER TABLE connections ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0 CHECK (favorite IN (0,1));
+ALTER TABLE connections ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE connections ADD COLUMN proxy_config_json TEXT NOT NULL DEFAULT '{}';
+
+CREATE INDEX IF NOT EXISTS idx_connections_group_sort
+    ON connections(favorite DESC, sort_order ASC, group_name ASC, name ASC);
+"#;
+
 pub fn default_migrations() -> Vec<MigrationSpec> {
     // Computed deterministically from exact DDL bytes; if an applied DB row's checksum differs,
     // startup is blocked immediately.
-    vec![MigrationSpec {
-        version: 1,
-        name: "001_initial_meta_schema",
-        sql: MIGRATION_V1_SQL,
-        checksum: "",
-    }]
+    vec![
+        MigrationSpec {
+            version: 1,
+            name: "001_initial_meta_schema",
+            sql: MIGRATION_V1_SQL,
+            checksum: "",
+        },
+        MigrationSpec {
+            version: 2,
+            name: "002_connection_wizard_v2",
+            sql: MIGRATION_V2_SQL,
+            checksum: "",
+        },
+    ]
 }
 
 fn effective_checksum(spec: &MigrationSpec) -> String {

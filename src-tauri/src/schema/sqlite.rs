@@ -1,6 +1,7 @@
 use crate::api::protocol_v1::ApiError;
 use crate::api::schema::{
-    ColumnDraft, MigrationWarning, PlannedStatement, SchemaDraft, WarningSeverity,
+    CheckConstraintDraft, ColumnDraft, IndexDraft, MigrationWarning, PlannedStatement, SchemaDraft,
+    WarningSeverity,
 };
 use crate::drivers::{group_foreign_keys, GroupedForeignKey};
 use crate::schema::planner::make_drop_statement;
@@ -8,6 +9,33 @@ use std::collections::{BTreeMap, HashMap};
 
 fn q(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn format_sqlite_create_index(tbl: &str, idx: &IndexDraft) -> PlannedStatement {
+    let unique = if idx.unique { "UNIQUE " } else { "" };
+    let cols = idx
+        .columns
+        .iter()
+        .map(|c| q(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let where_sql = idx
+        .where_clause
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|w| format!(" WHERE {w}"))
+        .unwrap_or_default();
+    PlannedStatement {
+        sql: format!(
+            "CREATE {unique}INDEX {} ON {tbl} ({cols}){where_sql};",
+            q(&idx.name)
+        ),
+        destructive: false,
+        requires_confirmation: false,
+        commented_out: false,
+        lock_impact: "SQLite exclusive write lock while building index".into(),
+    }
 }
 
 fn format_sqlite_column_def(col: &ColumnDraft, single_pk_autoinc: bool) -> String {
@@ -105,6 +133,14 @@ pub fn plan_sqlite_ddl(
             }
         }
 
+        for chk in &draft.desired_checks {
+            defs.push(format!(
+                "CONSTRAINT {} CHECK ({})",
+                q(&chk.name),
+                chk.expression.trim()
+            ));
+        }
+
         stmts.push(PlannedStatement {
             sql: format!("CREATE TABLE {tbl} (\n  {}\n);", defs.join(",\n  ")),
             destructive: false,
@@ -112,6 +148,9 @@ pub fn plan_sqlite_ddl(
             commented_out: false,
             lock_impact: "SQLite exclusive write lock during schema update".into(),
         });
+        for idx in &draft.desired_indexes {
+            stmts.push(format_sqlite_create_index(&tbl, idx));
+        }
         return Ok((stmts, warnings, executable));
     }
 
@@ -233,6 +272,98 @@ pub fn plan_sqlite_ddl(
                     fk.to_columns.join(", "),
                     fk.on_delete,
                     fk.on_update
+                ),
+            });
+        }
+    }
+
+    // Indexes / Unique Indexes on existing SQLite tables
+    let ex_idx: HashMap<String, &IndexDraft> = draft
+        .existing_indexes
+        .iter()
+        .map(|i| (i.name.to_ascii_lowercase(), i))
+        .collect();
+    let ds_idx: HashMap<String, &IndexDraft> = draft
+        .desired_indexes
+        .iter()
+        .map(|i| (i.name.to_ascii_lowercase(), i))
+        .collect();
+    for prev in &draft.existing_indexes {
+        let key = prev.name.to_ascii_lowercase();
+        match ds_idx.get(&key) {
+            None => {
+                warnings.push(MigrationWarning {
+                    severity: WarningSeverity::Danger,
+                    code: "DESTRUCTIVE_DROP_INDEX".into(),
+                    message: format!(
+                        "Dropping index '{}' may degrade query performance or remove uniqueness enforcement",
+                        prev.name
+                    ),
+                });
+                stmts.push(make_drop_statement(
+                    format!("DROP INDEX {};", q(&prev.name)),
+                    draft.allow_destructive_drop,
+                    "SQLite exclusive write lock (drop index)",
+                ));
+            }
+            Some(next) if *next != prev => {
+                warnings.push(MigrationWarning {
+                    severity: WarningSeverity::Warning,
+                    code: "INDEX_REBUILD".into(),
+                    message: format!(
+                        "Index '{}' definition changed; requires DROP INDEX + CREATE INDEX",
+                        prev.name
+                    ),
+                });
+                stmts.push(make_drop_statement(
+                    format!("DROP INDEX {};", q(&prev.name)),
+                    draft.allow_destructive_drop,
+                    "SQLite exclusive write lock (rebuild index drop)",
+                ));
+                stmts.push(format_sqlite_create_index(&tbl, next));
+            }
+            _ => {}
+        }
+    }
+    for idx in &draft.desired_indexes {
+        if !ex_idx.contains_key(&idx.name.to_ascii_lowercase()) {
+            stmts.push(format_sqlite_create_index(&tbl, idx));
+        }
+    }
+
+    // CHECK constraints on existing SQLite tables require table rebuild
+    let ex_chk: HashMap<String, &CheckConstraintDraft> = draft
+        .existing_checks
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c))
+        .collect();
+    let ds_chk: HashMap<String, &CheckConstraintDraft> = draft
+        .desired_checks
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c))
+        .collect();
+    for chk in &draft.desired_checks {
+        if ex_chk.get(&chk.name.to_ascii_lowercase()).copied() != Some(chk) {
+            executable = false;
+            warnings.push(MigrationWarning {
+                severity: WarningSeverity::Warning,
+                code: "SQLITE_CHECK_REBUILD_REQUIRED".into(),
+                message: format!(
+                    "SQLite does not support ADD/MODIFY CHECK constraint '{}' via ALTER TABLE; table rebuild migration is required",
+                    chk.name
+                ),
+            });
+        }
+    }
+    for prev in &draft.existing_checks {
+        if !ds_chk.contains_key(&prev.name.to_ascii_lowercase()) {
+            executable = false;
+            warnings.push(MigrationWarning {
+                severity: WarningSeverity::Warning,
+                code: "SQLITE_CHECK_REBUILD_REQUIRED".into(),
+                message: format!(
+                    "SQLite does not support DROP CHECK constraint '{}' via ALTER TABLE; table rebuild migration is required",
+                    prev.name
                 ),
             });
         }

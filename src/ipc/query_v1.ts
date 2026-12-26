@@ -20,6 +20,10 @@ export type ErrorCode =
   | 'CANCEL_SIGNAL_FAILED'
   | 'CONNECTION_FAILED'
   | 'CONNECTION_CLOSED'
+  | 'SSH_TUNNEL_FAILED'
+  | 'PROXY_FAILED'
+  | 'TLS_CONFIG_INVALID'
+  | 'FILE_NOT_FOUND'
   | 'CREDENTIAL_STORE_UNAVAILABLE'
   | 'CREDENTIAL_NOT_FOUND'
   | 'INVALID_URI'
@@ -253,12 +257,38 @@ export interface ColumnDraftDto {
   comment?: string | null;
 }
 
+export interface IndexDraftDto {
+  name: string;
+  columns: string[];
+  unique: boolean;
+  method?: string | null;
+  whereClause?: string | null;
+}
+
+export interface CheckConstraintDraftDto {
+  name: string;
+  expression: string;
+}
+
+export interface TableOptionsDraftDto {
+  comment?: string | null;
+  charset?: string | null;
+  collation?: string | null;
+}
+
 export interface SchemaDraftDto {
   sourceEngine: 'sqlite' | 'mysql' | 'postgres';
   targetEngine: 'sqlite' | 'mysql' | 'postgres';
   table: QualifiedNameDto;
   existingColumns: ColumnDraftDto[];
   desiredColumns: ColumnDraftDto[];
+  existingForeignKeys?: ForeignKeyMetaDto[];
+  desiredForeignKeys?: ForeignKeyMetaDto[];
+  existingIndexes?: IndexDraftDto[];
+  desiredIndexes?: IndexDraftDto[];
+  existingChecks?: CheckConstraintDraftDto[];
+  desiredChecks?: CheckConstraintDraftDto[];
+  tableOptions?: TableOptionsDraftDto;
   allowDestructiveDrop: boolean;
 }
 
@@ -284,8 +314,108 @@ export interface MigrationPlanDto {
   targetEngine: 'sqlite' | 'mysql' | 'postgres';
   executable: boolean;
   dryRun: boolean;
+  connId?: string | null;
+  generation?: number | null;
+  schemaHash?: string | null;
+  ttlSeconds?: number;
+  expiresAtEpochMs?: number | null;
+  diffSummary?: string[];
   statements: PlannedStatementDto[];
   warnings: MigrationWarningDto[];
+}
+
+export type TlsModeDto = 'disable' | 'prefer' | 'require' | 'verifyCa' | 'verifyFull';
+
+export interface TlsConfigDto {
+  enabled: boolean;
+  mode: TlsModeDto;
+  caCertPath?: string | null;
+  clientCertPath?: string | null;
+  clientKeyPath?: string | null;
+  clientKeyRef?: string | null;
+}
+
+export type SshAuthMethodDto = 'key_file' | 'keyring_pem' | 'user_pass' | 'agent';
+
+export interface SshConfigDto {
+  enabled: boolean;
+  host?: string | null;
+  port: number;
+  username?: string | null;
+  authMethod: SshAuthMethodDto;
+  keyFilePath?: string | null;
+  keyRef?: string | null;
+  passRef?: string | null;
+  secretRef?: string | null;
+  keepaliveSecs: number;
+  strictHostKey: boolean;
+}
+
+export type ProxyKindDto = 'http' | 'socks5';
+
+export interface ProxyConfigDto {
+  enabled: boolean;
+  kind: ProxyKindDto;
+  host?: string | null;
+  port: number;
+  username?: string | null;
+  authRef?: string | null;
+}
+
+export interface DiagnosticStepDto {
+  stage: string;
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface ConnectionDiagnosticDto {
+  category: string;
+  code: ErrorCode;
+  stage: string;
+  summary: string;
+  detail: string;
+  suggestions: string[];
+  retryable: boolean;
+}
+
+export interface ConnectionTestResultDto {
+  ok: boolean;
+  latencyMs: number;
+  serverVersion?: string | null;
+  databases: string[];
+  schemas: string[];
+  steps: DiagnosticStepDto[];
+  diagnostic?: ConnectionDiagnosticDto | null;
+}
+
+export interface CatalogDiscoveryResponseDto {
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  currentDatabase?: string | null;
+  currentSchema?: string | null;
+  databases: string[];
+  schemas: string[];
+}
+
+export type PickFileKindDto =
+  | 'sqliteDb'
+  | 'tlsCaCert'
+  | 'tlsClientCert'
+  | 'tlsClientKey'
+  | 'sshKeyFile';
+
+export interface PickFileRequestDto {
+  kind: PickFileKindDto;
+  allowCreate?: boolean;
+  title?: string | null;
+}
+
+export interface PickFileResponseDto {
+  cancelled: boolean;
+  path?: string | null;
+  fileName?: string | null;
+  fileSizeBytes?: number | null;
+  exists: boolean;
 }
 
 export interface ConnectionSummaryDto {
@@ -293,11 +423,22 @@ export interface ConnectionSummaryDto {
   name?: string | null;
   engine: 'sqlite' | 'mysql' | 'postgres';
   environment: 'DEV' | 'STAGING' | 'PROD';
+  groupName?: string | null;
+  favorite?: boolean;
+  sortOrder?: number;
   host?: string | null;
   port?: number | null;
   database: string;
+  defaultSchema?: string | null;
   username?: string | null;
   readOnly: boolean;
+  useTls?: boolean;
+  tls?: TlsConfigDto;
+  ssh?: SshConfigDto;
+  proxy?: ProxyConfigDto;
+  hasPassword?: boolean;
+  lastConnectedAt?: string | null;
+  lastError?: ConnectionDiagnosticDto | null;
   generation: number;
   state: 'connecting' | 'ready' | 'degraded' | 'closed';
 }
@@ -306,13 +447,28 @@ export interface CreateConnectionRequest {
   name: string;
   engine: 'sqlite' | 'mysql' | 'postgres';
   environment: 'DEV' | 'STAGING' | 'PROD';
+  groupName?: string | null;
+  favorite?: boolean;
+  sortOrder?: number | null;
   host?: string | null;
   port?: number | null;
   database: string;
+  defaultSchema?: string | null;
   username?: string | null;
   password?: string | null;
   readOnly?: boolean;
   useTls?: boolean;
+  tls?: TlsConfigDto | null;
+  ssh?: SshConfigDto | null;
+  proxy?: ProxyConfigDto | null;
+  tlsClientKeyPem?: string | null;
+  importTlsKeyFromPath?: boolean;
+  sshPassword?: string | null;
+  sshPrivateKeyPem?: string | null;
+  sshPassphrase?: string | null;
+  importSshKeyFromPath?: boolean;
+  proxyPassword?: string | null;
+  sourceConnId?: string | null;
 }
 
 export interface UpdateConnectionRequest {
@@ -321,13 +477,68 @@ export interface UpdateConnectionRequest {
   name: string;
   engine: 'sqlite' | 'mysql' | 'postgres';
   environment: 'DEV' | 'STAGING' | 'PROD';
+  groupName?: string | null;
+  favorite?: boolean | null;
+  sortOrder?: number | null;
   host?: string | null;
   port?: number | null;
   database: string;
+  defaultSchema?: string | null;
   username?: string | null;
   password?: string | null;
   readOnly?: boolean;
   useTls?: boolean;
+  tls?: TlsConfigDto | null;
+  ssh?: SshConfigDto | null;
+  proxy?: ProxyConfigDto | null;
+  tlsClientKeyPem?: string | null;
+  importTlsKeyFromPath?: boolean;
+  sshPassword?: string | null;
+  sshPrivateKeyPem?: string | null;
+  sshPassphrase?: string | null;
+  importSshKeyFromPath?: boolean;
+  proxyPassword?: string | null;
+}
+
+export interface TestConnectionRequest {
+  connId?: string | null;
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  host?: string | null;
+  port?: number | null;
+  database: string;
+  defaultSchema?: string | null;
+  username?: string | null;
+  password?: string | null;
+  readOnly?: boolean;
+  useTls?: boolean;
+  tls?: TlsConfigDto | null;
+  ssh?: SshConfigDto | null;
+  proxy?: ProxyConfigDto | null;
+  tlsClientKeyPem?: string | null;
+  sshPassword?: string | null;
+  sshPrivateKeyPem?: string | null;
+  sshPassphrase?: string | null;
+  proxyPassword?: string | null;
+}
+
+export interface UpdateConnectionMetaRequest {
+  connId: string;
+  groupName?: string | null;
+  favorite: boolean;
+  sortOrder?: number | null;
+}
+
+export interface ReorderConnectionsRequest {
+  orderedIds: string[];
+}
+
+export interface DuplicateConnectionRequest {
+  connId: string;
+  name?: string | null;
+}
+
+export interface ReconnectConnectionRequest {
+  connId: string;
 }
 
 export interface DeleteConnectionRequest {
@@ -370,9 +581,13 @@ export interface SchemaColumnDto {
 }
 
 export interface ForeignKeyMetaDto {
+  constraintId?: number | null;
+  seq?: number;
   fromColumn: string;
   toTable: string;
   toColumn: string;
+  onDelete?: string | null;
+  onUpdate?: string | null;
 }
 
 export interface SchemaTableDto {
@@ -383,11 +598,107 @@ export interface SchemaTableDto {
   rowCountEstimate?: number | null;
 }
 
+export type SchemaObjectKindDto =
+  | 'table'
+  | 'view'
+  | 'index'
+  | 'trigger'
+  | 'function'
+  | 'procedure';
+
+export interface SchemaViewDto {
+  schema?: string | null;
+  name: string;
+  columns: SchemaColumnDto[];
+  definitionSql?: string | null;
+  isMaterialized?: boolean;
+}
+
+export interface SchemaIndexDto {
+  schema?: string | null;
+  name: string;
+  tableName: string;
+  columns: string[];
+  unique: boolean;
+  isPrimary: boolean;
+  method?: string | null;
+  definitionSql?: string | null;
+}
+
+export interface SchemaTriggerDto {
+  schema?: string | null;
+  name: string;
+  tableName: string;
+  timing?: string | null;
+  events: string[];
+  definitionSql?: string | null;
+}
+
+export type RoutineKindDto = 'function' | 'procedure';
+
+export interface SchemaRoutineDto {
+  schema?: string | null;
+  name: string;
+  kind: RoutineKindDto;
+  language?: string | null;
+  returnType?: string | null;
+  arguments?: string | null;
+  definitionSql?: string | null;
+}
+
 export interface SchemaSnapshotDto {
   connId: string;
   generation: number;
   schemaHash: string;
+  schemas?: string[];
   tables: SchemaTableDto[];
+  views?: SchemaViewDto[];
+  indexes?: SchemaIndexDto[];
+  triggers?: SchemaTriggerDto[];
+  routines?: SchemaRoutineDto[];
+}
+
+export interface SchemaListObjectsRequestDto {
+  connId: string;
+  generation: number;
+  schema?: string | null;
+  kind: SchemaObjectKindDto;
+}
+
+export interface SchemaObjectListResponseDto {
+  connId: string;
+  generation: number;
+  schema?: string | null;
+  kind: SchemaObjectKindDto;
+  tables: SchemaTableDto[];
+  views: SchemaViewDto[];
+  indexes: SchemaIndexDto[];
+  triggers: SchemaTriggerDto[];
+  routines: SchemaRoutineDto[];
+}
+
+export interface SchemaObjectDetailRequestDto {
+  connId: string;
+  generation: number;
+  schema?: string | null;
+  kind: SchemaObjectKindDto;
+  name: string;
+  tableName?: string | null;
+}
+
+export interface SchemaObjectDetailDto {
+  connId: string;
+  generation: number;
+  kind: SchemaObjectKindDto;
+  schema?: string | null;
+  name: string;
+  tableName?: string | null;
+  ddlSql: string;
+  table?: SchemaTableDto | null;
+  view?: SchemaViewDto | null;
+  index?: SchemaIndexDto | null;
+  trigger?: SchemaTriggerDto | null;
+  routine?: SchemaRoutineDto | null;
 }
 
 export interface MigrationPlanRequestDto {
@@ -437,6 +748,48 @@ export async function deleteConnection(request: DeleteConnectionRequest): Promis
   return invoke<void>('connection_delete', { request });
 }
 
+export async function pickConnectionFile(
+  request: PickFileRequestDto,
+): Promise<PickFileResponseDto> {
+  return invoke<PickFileResponseDto>('connection_pick_file', { request });
+}
+
+export async function testConnection(
+  request: TestConnectionRequest,
+): Promise<ConnectionTestResultDto> {
+  return invoke<ConnectionTestResultDto>('connection_test', { request });
+}
+
+export async function reconnectConnection(
+  request: ReconnectConnectionRequest,
+): Promise<ConnectionSummaryDto> {
+  return invoke<ConnectionSummaryDto>('connection_reconnect', { request });
+}
+
+export async function duplicateConnection(
+  request: DuplicateConnectionRequest,
+): Promise<ConnectionSummaryDto> {
+  return invoke<ConnectionSummaryDto>('connection_duplicate', { request });
+}
+
+export async function updateConnectionMeta(
+  request: UpdateConnectionMetaRequest,
+): Promise<ConnectionSummaryDto> {
+  return invoke<ConnectionSummaryDto>('connection_update_meta', { request });
+}
+
+export async function reorderConnections(
+  request: ReorderConnectionsRequest,
+): Promise<ConnectionSummaryDto[]> {
+  return invoke<ConnectionSummaryDto[]>('connection_reorder', { request });
+}
+
+export async function discoverConnectionCatalog(
+  request: ConnectionLeaseRequest,
+): Promise<CatalogDiscoveryResponseDto> {
+  return invoke<CatalogDiscoveryResponseDto>('connection_discover_catalog', { request });
+}
+
 export async function executeSqlWrite(
   request: SqlExecuteWriteRequest,
 ): Promise<SqlExecuteWriteResponse> {
@@ -457,6 +810,18 @@ export async function fetchSchemaSnapshot(
   return invoke<SchemaSnapshotDto>('schema_snapshot', { request });
 }
 
+export async function listSchemaObjects(
+  request: SchemaListObjectsRequestDto,
+): Promise<SchemaObjectListResponseDto> {
+  return invoke<SchemaObjectListResponseDto>('schema_list_objects', { request });
+}
+
+export async function fetchSchemaObjectDetail(
+  request: SchemaObjectDetailRequestDto,
+): Promise<SchemaObjectDetailDto> {
+  return invoke<SchemaObjectDetailDto>('schema_object_detail', { request });
+}
+
 export interface RowChangeDto {
   primaryKey: Array<{ column: string; value: ValueEnvelopeV2 }>;
   versionColumn?: string | null;
@@ -469,6 +834,64 @@ export interface RowChangeDto {
 
 export async function commitGridTx(request: Record<string, unknown>): Promise<Record<string, unknown>> {
   return invoke<Record<string, unknown>>('grid_commit_tx', { request });
+}
+
+export interface FkPeekResponseDto {
+  targetTable: string;
+  targetColumn: string;
+  columns: SchemaColumnDto[];
+  rows: ValueEnvelopeV2[][];
+  totalMatched: number;
+  elapsedMs: number;
+}
+
+export interface ReadBlobResponseDto {
+  column: string;
+  byteLen: number;
+  returnedBytes: number;
+  truncated: boolean;
+  hex: string;
+  utf8Preview?: string | null;
+  mimeHint?: string | null;
+}
+
+export interface TableCountResponseDto {
+  exactCount: number;
+  elapsedMs: number;
+}
+
+export async function peekForeignKeyRow(request: {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  targetSchema?: string | null;
+  targetTable: string;
+  targetColumn: string;
+  lookupValue: ValueEnvelopeV2;
+  limit?: number;
+}): Promise<FkPeekResponseDto> {
+  return invoke<FkPeekResponseDto>('grid_fk_peek', { request });
+}
+
+export async function readGridBlobCell(request: {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  table: { schema?: string | null; name: string };
+  primaryKey: Array<{ column: string; value: ValueEnvelopeV2 }>;
+  column: string;
+  maxBytes?: number;
+}): Promise<ReadBlobResponseDto> {
+  return invoke<ReadBlobResponseDto>('grid_read_blob', { request });
+}
+
+export async function fetchExactTableCount(request: {
+  connId: string;
+  generation: number;
+  table: { schema?: string | null; name: string };
+  whereSql?: string | null;
+}): Promise<TableCountResponseDto> {
+  return invoke<TableCountResponseDto>('grid_table_count', { request });
 }
 
 export async function registerScopedTransferFile(relativePath: string): Promise<string> {
@@ -539,6 +962,175 @@ export async function deleteSavedQuery(id: string): Promise<void> {
   return invoke<void>('saved_query_delete', { id });
 }
 
+export type SqlDiagnosticSeverityDto = 'error' | 'warning' | 'info';
+
+export interface SqlDiagnosticDto {
+  severity: SqlDiagnosticSeverityDto;
+  code: string;
+  message: string;
+  fromUtf16: number;
+  toUtf16: number;
+  line: number;
+  col: number;
+}
+
+export interface QualifiedNameDto {
+  schema?: string | null;
+  name: string;
+}
+
+export interface SqlConsoleStatementDto {
+  index: number;
+  sql: string;
+  fromUtf16: number;
+  toUtf16: number;
+  startLine: number;
+  startCol: number;
+  endLine: number;
+  endCol: number;
+  kind: string;
+  isWrite: boolean;
+  isDdl: boolean;
+  hasWhere: boolean;
+  isDangerous: boolean;
+  targetObjects: QualifiedNameDto[];
+  summary: string;
+}
+
+export interface SqlAnalyzeResponseDto {
+  dialect: 'sqlite' | 'mysql' | 'postgres';
+  statements: SqlConsoleStatementDto[];
+  allReadOnly: boolean;
+  canExecuteMultiReadonly: boolean;
+  requiresConfirmation: boolean;
+  normalizedSqlHash: string;
+  diagnostics: SqlDiagnosticDto[];
+}
+
+export async function analyzeSqlConsole(request: {
+  connId: string;
+  generation: number;
+  sql: string;
+}): Promise<SqlAnalyzeResponseDto> {
+  return invoke<SqlAnalyzeResponseDto>('sql_analyze', { request });
+}
+
+export interface SqlTxStatusDto {
+  active: boolean;
+  connId: string;
+  generation: number;
+  ownerId: string;
+  startedAt?: string | null;
+  statementCount: number;
+  savepoints: string[];
+}
+
+export interface SqlTxExecResponseDto {
+  statementKind: string;
+  isWrite: boolean;
+  isDdl: boolean;
+  elapsedMs: number;
+  rowsAffected: number;
+  columns: string[];
+  rows: ValueEnvelopeV2[][];
+  truncated: boolean;
+  auditId?: string | null;
+  message: string;
+  txStatus: SqlTxStatusDto;
+}
+
+export async function getSqlTxStatus(
+  connId: string,
+  generation: number,
+  ownerId: string,
+): Promise<SqlTxStatusDto> {
+  return invoke<SqlTxStatusDto>('sql_tx_status', { connId, generation, ownerId });
+}
+
+export async function beginSqlTx(request: {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  writeCapability?: string | null;
+}): Promise<SqlTxStatusDto> {
+  return invoke<SqlTxStatusDto>('sql_tx_begin', { request });
+}
+
+export async function commitSqlTx(request: {
+  connId: string;
+  generation: number;
+  ownerId: string;
+}): Promise<SqlTxStatusDto> {
+  return invoke<SqlTxStatusDto>('sql_tx_commit', { request });
+}
+
+export async function rollbackSqlTx(request: {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  savepoint?: string | null;
+}): Promise<SqlTxStatusDto> {
+  return invoke<SqlTxStatusDto>('sql_tx_rollback', { request });
+}
+
+export async function manageSqlTxSavepoint(request: {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  name: string;
+  action: 'create' | 'release';
+}): Promise<SqlTxStatusDto> {
+  return invoke<SqlTxStatusDto>('sql_tx_savepoint', { request });
+}
+
+export async function execInSqlTx(request: {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  sql: string;
+  writeCapability?: string | null;
+  confirmedTargetName?: string | null;
+  rowLimit?: number | null;
+}): Promise<SqlTxExecResponseDto> {
+  return invoke<SqlTxExecResponseDto>('sql_tx_exec', { request });
+}
+
+export interface QueryHistoryDto {
+  id: string;
+  connId?: string | null;
+  taskId?: string | null;
+  generation: number;
+  statementHash: string;
+  sqlRedacted: string;
+  status: 'completed' | 'cancelled' | 'failed' | 'blocked';
+  durationMs?: number | null;
+  rowsReturned?: number | null;
+  createdAt: string;
+}
+
+export async function listQueryHistory(
+  connId?: string | null,
+  limit = 100,
+): Promise<QueryHistoryDto[]> {
+  return invoke<QueryHistoryDto[]>('query_history_list', {
+    connId: connId ?? null,
+    limit,
+  });
+}
+
+export async function recordQueryHistory(request: {
+  connId?: string | null;
+  taskId?: string | null;
+  generation: number;
+  engine?: 'sqlite' | 'mysql' | 'postgres' | null;
+  sql: string;
+  status: 'completed' | 'cancelled' | 'failed' | 'blocked';
+  durationMs?: number | null;
+  rowsReturned?: number | null;
+}): Promise<QueryHistoryDto> {
+  return invoke<QueryHistoryDto>('query_history_record', { request });
+}
+
 export async function getErLayout(connId: string, schemaHash: string): Promise<string | null> {
   return invoke<string | null>('er_layout_get', { request: { connId, schemaHash } });
 }
@@ -572,6 +1164,15 @@ export interface TableDiffEntryDto {
   fkDiffs: ForeignKeyDiffEntryDto[];
 }
 
+export interface ObjectDiffEntryDto {
+  kind: SchemaObjectKindDto;
+  schema?: string | null;
+  name: string;
+  diffKind: 'added' | 'removed' | 'modified' | 'unchanged';
+  sourceDetail?: string | null;
+  targetDetail?: string | null;
+}
+
 export interface SchemaDiffReportDto {
   sourceEngine: 'sqlite' | 'mysql' | 'postgres';
   targetEngine: 'sqlite' | 'mysql' | 'postgres';
@@ -584,8 +1185,12 @@ export interface SchemaDiffReportDto {
     removedTables: number;
     modifiedTables: number;
     unchangedTables: number;
+    addedObjects?: number;
+    removedObjects?: number;
+    modifiedObjects?: number;
   };
   tableDiffs: TableDiffEntryDto[];
+  objectDiffs?: ObjectDiffEntryDto[];
   statements: PlannedStatementDto[];
   warnings: MigrationWarningDto[];
 }
@@ -726,4 +1331,247 @@ export async function execRedisCommand(request: {
   writeCapability?: string | null;
 }): Promise<RedisExecResponseDto> {
   return invoke<RedisExecResponseDto>('redis_exec', { request });
+}
+
+// ============================================================================
+// P1 Ops & Maintenance Loop DTOs and IPC Helpers
+// ============================================================================
+
+export interface BackupRequestDto {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  destinationHandle: string;
+  tables?: string[];
+  includeSchema?: boolean;
+  includeData?: boolean;
+  dropIfExists?: boolean;
+  maskMode?: 'masked' | 'unmaskedAuthorized';
+  writeCapability?: string | null;
+}
+
+export interface BackupResultDto {
+  taskId: string;
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  tablesBackedUp: number;
+  rowsWritten: number;
+  bytesWritten: number;
+  maskMode: 'masked' | 'unmaskedAuthorized';
+  cancelled: boolean;
+  destinationPath?: string | null;
+  auditId: string;
+}
+
+export interface RestorePreviewResponseDto {
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  statementCount: number;
+  ddlCount: number;
+  dmlCount: number;
+  dangerousCount: number;
+  targetTables: string[];
+  warnings: string[];
+  requiresConfirmation: boolean;
+  confirmationTarget: string;
+  requiresWriteCapability: boolean;
+  sampleStatements: string[];
+}
+
+export interface RestoreExecuteResponseDto {
+  taskId: string;
+  statementsExecuted: number;
+  rowsAffected: number;
+  cancelled: boolean;
+  auditId: string;
+  message: string;
+}
+
+export interface AuditRecordRowDto {
+  id: string;
+  connId?: string | null;
+  generation: number;
+  ownerIdHash: string;
+  action: string;
+  requestHash: string;
+  targetObject?: string | null;
+  metadataJson: string;
+  encryptionKeyRef?: string | null;
+  hasBeforePayload: boolean;
+  hasAfterPayload: boolean;
+  status: string;
+  createdAt: string;
+  expiresAt?: string | null;
+}
+
+export interface AuditListFilterDto {
+  connId?: string | null;
+  action?: string | null;
+  status?: string | null;
+  search?: string | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface AuditListPageDto {
+  records: AuditRecordRowDto[];
+  totalCount: number;
+  keyRef: string;
+}
+
+export interface AuditRecordDetailDto {
+  record: AuditRecordRowDto;
+  integrityVerified: boolean;
+  verificationError?: string | null;
+  beforePreview?: string | null;
+  afterPreview?: string | null;
+}
+
+export type PiiClassDto =
+  | 'email'
+  | 'phone'
+  | 'token'
+  | 'secret'
+  | 'identity'
+  | 'structuredJson';
+
+export interface PiiRuleRecordDto {
+  id: string;
+  connectionId?: string | null;
+  tableName: string;
+  columnName: string;
+  piiClass: string;
+  maskStrategy: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ActiveTaskSummaryDto {
+  taskId: string;
+  connId?: string | null;
+  generation: number;
+  ownerId: string;
+  windowLabel: string;
+  rowsRead: number;
+  cancelRequested: boolean;
+}
+
+export interface ActiveTransferSummaryDto {
+  taskId: string;
+  kind: string;
+  connId?: string | null;
+  startedAt: string;
+  cancelRequested: boolean;
+}
+
+export interface ServerSessionInfoDto {
+  sessionId: string;
+  user: string;
+  database?: string | null;
+  state: string;
+  waitEvent?: string | null;
+  blockingPids: string[];
+  durationSecs?: number | null;
+  queryRedacted: string;
+  isLongRunning: boolean;
+  cancellable: boolean;
+}
+
+export interface EngineMetricItemDto {
+  key: string;
+  label: string;
+  value: string;
+}
+
+export interface ActivitySnapshotResponseDto {
+  connId: string;
+  generation: number;
+  engine: 'sqlite' | 'mysql' | 'postgres';
+  capturedAt: string;
+  localQueryTasks: ActiveTaskSummaryDto[];
+  localTransferTasks: ActiveTransferSummaryDto[];
+  localTransactions: SqlTxStatusDto[];
+  serverSessions: ServerSessionInfoDto[];
+  engineMetrics: EngineMetricItemDto[];
+  notes: string[];
+}
+
+export type ActivityCancelTargetKindDto =
+  | 'localQueryTask'
+  | 'localTransferTask'
+  | 'localTransaction'
+  | 'serverSession';
+
+export interface ActivityCancelResponseDto {
+  cancelled: boolean;
+  status: string;
+  message: string;
+  auditId?: string | null;
+}
+
+export async function startLogicalBackup(request: BackupRequestDto): Promise<BackupResultDto> {
+  return invoke<BackupResultDto>('backup_start', { request });
+}
+
+export async function previewLogicalRestore(request: {
+  connId: string;
+  generation: number;
+  sourceHandle: string;
+}): Promise<RestorePreviewResponseDto> {
+  return invoke<RestorePreviewResponseDto>('restore_preview', { request });
+}
+
+export async function executeLogicalRestore(request: {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  sourceHandle: string;
+  writeCapability?: string | null;
+  confirmedTargetName?: string | null;
+}): Promise<RestoreExecuteResponseDto> {
+  return invoke<RestoreExecuteResponseDto>('restore_execute', { request });
+}
+
+export async function listAuditRecords(filter?: AuditListFilterDto): Promise<AuditListPageDto> {
+  return invoke<AuditListPageDto>('audit_list', { filter: filter ?? null });
+}
+
+export async function inspectAuditRecord(auditId: string): Promise<AuditRecordDetailDto> {
+  return invoke<AuditRecordDetailDto>('audit_detail', { auditId });
+}
+
+export async function listPiiRules(connId?: string | null): Promise<PiiRuleRecordDto[]> {
+  return invoke<PiiRuleRecordDto[]>('pii_rule_list', { connId: connId ?? null });
+}
+
+export async function savePiiRule(request: {
+  connId?: string | null;
+  tableName: string;
+  columnName: string;
+  piiClass: PiiClassDto;
+  maskStrategy?: string;
+  enabled?: boolean;
+}): Promise<PiiRuleRecordDto> {
+  return invoke<PiiRuleRecordDto>('pii_rule_save', { request });
+}
+
+export async function deletePiiRule(id: string): Promise<void> {
+  return invoke<void>('pii_rule_delete', { id });
+}
+
+export async function fetchActivitySnapshot(
+  connId: string,
+  generation: number,
+): Promise<ActivitySnapshotResponseDto> {
+  return invoke<ActivitySnapshotResponseDto>('activity_snapshot', { connId, generation });
+}
+
+export async function cancelActivitySession(request: {
+  connId: string;
+  generation: number;
+  ownerId: string;
+  targetKind: ActivityCancelTargetKindDto;
+  targetId: string;
+  writeCapability?: string | null;
+}): Promise<ActivityCancelResponseDto> {
+  return invoke<ActivityCancelResponseDto>('activity_cancel_session', { request });
 }

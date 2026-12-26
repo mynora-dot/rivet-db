@@ -1,18 +1,70 @@
+import type {
+  ConnectionDiagnosticDto,
+  ConnectionSummaryDto,
+  ProxyConfigDto,
+  SshConfigDto,
+  TlsConfigDto,
+} from '../ipc/query_v1';
+
 export type EngineKind = 'sqlite' | 'mysql' | 'postgres';
 export type Environment = 'DEV' | 'STAGING' | 'PROD';
+export type ConnectionState = 'connecting' | 'ready' | 'degraded' | 'closed';
 
+/**
+ * UI projection of a registered connection.
+ * Intentionally NEVER holds database passwords, SSH keys, passphrases, or proxy secrets.
+ */
 export interface ConnectionView {
   id: string;
   name: string;
   engine: EngineKind;
   environment: Environment;
+  groupName?: string | null;
+  favorite?: boolean;
+  sortOrder?: number;
   host?: string | null;
   port?: number | null;
   database: string;
+  defaultSchema?: string | null;
   username?: string | null;
   readOnly: boolean;
   useTls?: boolean;
+  tls?: TlsConfigDto;
+  ssh?: SshConfigDto;
+  proxy?: ProxyConfigDto;
+  hasPassword?: boolean;
+  state?: ConnectionState;
+  lastConnectedAt?: string | null;
+  lastError?: ConnectionDiagnosticDto | null;
   serverVersion?: string;
+}
+
+export function connectionSummaryToView(item: ConnectionSummaryDto): ConnectionView {
+  return {
+    id: item.connId,
+    name:
+      item.name ||
+      (item.connId === 'sqlite-default' ? 'sample_ecommerce.db' : item.database),
+    engine: item.engine,
+    environment: item.environment,
+    groupName: item.groupName ?? null,
+    favorite: Boolean(item.favorite),
+    sortOrder: item.sortOrder ?? 0,
+    host: item.host ?? null,
+    port: item.port ?? null,
+    database: item.database,
+    defaultSchema: item.defaultSchema ?? null,
+    username: item.username ?? null,
+    readOnly: item.readOnly,
+    useTls: Boolean(item.useTls || item.tls?.enabled),
+    tls: item.tls,
+    ssh: item.ssh,
+    proxy: item.proxy,
+    hasPassword: Boolean(item.hasPassword),
+    state: item.state,
+    lastConnectedAt: item.lastConnectedAt ?? null,
+    lastError: item.lastError ?? null,
+  };
 }
 
 /**

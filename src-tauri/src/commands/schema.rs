@@ -1,7 +1,10 @@
 use crate::api::protocol_v1::{ApiError, ErrorCode};
 use crate::api::schema::{MigrationPlan, MigrationPlanRequest};
 use crate::drivers::lease::ConnectionRegistry;
-use crate::drivers::{ConnectionGeneration, ConnectionLease, EngineDriver};
+use crate::drivers::{
+    ConnectionGeneration, ConnectionLease, EngineDriver, SchemaObjectDetail, SchemaObjectKind,
+    SchemaObjectListResponse,
+};
 use crate::schema::planner::plan_ddl_migration;
 use crate::security::audit::{
     hash_audit_field, AuditAction, AuditRecordInput, AuditSink, AuditStatus,
@@ -50,21 +53,24 @@ impl DdlPlanStore {
         map.insert(entry.plan.plan_id.clone(), entry);
     }
 
-    /// Atomically consumes a previously previewed plan, verifying `conn_id`, `generation`, and TTL.
-    pub fn take_verified(
+    /// Verifies a previously previewed plan (`conn_id`, `generation`, and TTL) WITHOUT removing
+    /// it yet, so if pre-flight checks or DB execution fails, the plan remains retained for
+    /// user inspection and safe retry (P0-E).
+    pub fn verify_retained(
         &self,
         plan_id: &str,
         conn_id: &str,
         generation: u64,
     ) -> Result<StoredDdlPlan, ApiError> {
         let mut map = self.plans.lock().unwrap();
-        let Some(entry) = map.remove(plan_id) else {
+        let Some(entry) = map.get(plan_id).cloned() else {
             return Err(ApiError::new(
                 ErrorCode::MigrationInvalid,
                 format!("DDL plan '{plan_id}' not found, already executed, or expired"),
             ));
         };
         if Instant::now().duration_since(entry.created_at) >= DDL_PLAN_TTL {
+            map.remove(plan_id);
             return Err(ApiError::new(
                 ErrorCode::MigrationInvalid,
                 format!("DDL plan '{plan_id}' expired; regenerate preview before executing"),
@@ -85,6 +91,28 @@ impl DdlPlanStore {
                 ),
             ));
         }
+        Ok(entry)
+    }
+
+    /// Marks a plan as consumed after successful commit (or schema drift invalidation).
+    pub fn consume(&self, plan_id: &str) {
+        self.plans.lock().unwrap().remove(plan_id);
+    }
+
+    /// Inspects whether a plan is still retained in the store (used for tests & UI retry).
+    pub fn contains_plan(&self, plan_id: &str) -> bool {
+        self.plans.lock().unwrap().contains_key(plan_id)
+    }
+
+    /// Atomically consumes a previously previewed plan, verifying `conn_id`, `generation`, and TTL.
+    pub fn take_verified(
+        &self,
+        plan_id: &str,
+        conn_id: &str,
+        generation: u64,
+    ) -> Result<StoredDdlPlan, ApiError> {
+        let entry = self.verify_retained(plan_id, conn_id, generation)?;
+        self.consume(plan_id);
         Ok(entry)
     }
 
@@ -163,7 +191,7 @@ pub fn plan_ddl_with_stores(
     plans: &DdlPlanStore,
     request: MigrationPlanRequest,
 ) -> Result<MigrationPlan, ApiError> {
-    let plan = plan_ddl_migration(&request)?;
+    let mut plan = plan_ddl_migration(&request)?;
     let lease = ConnectionLease {
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),
@@ -178,6 +206,13 @@ pub fn plan_ddl_with_stores(
         },
         Err(_) => None,
     };
+
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    plan.conn_id = Some(request.conn_id.clone());
+    plan.generation = Some(request.generation);
+    plan.schema_hash = schema_hash.clone();
+    plan.ttl_seconds = DDL_PLAN_TTL.as_secs();
+    plan.expires_at_epoch_ms = Some(now_ms + DDL_PLAN_TTL.as_millis() as u64);
 
     plans.store(StoredDdlPlan {
         plan: plan.clone(),
@@ -228,14 +263,22 @@ pub fn execute_ddl_with_stores(
     let cfg = registry.get_config(&lease.conn_id)?;
     let driver = registry.driver_for_lease(&lease)?;
 
-    let stored = plans.take_verified(&request.plan_id, &request.conn_id, request.generation)?;
+    let stored = plans.verify_retained(&request.plan_id, &request.conn_id, request.generation)?;
     let plan = stored.plan;
 
     if !plan.executable {
         return Err(ApiError::new(
             ErrorCode::MigrationInvalid,
             "migration plan is non-executable (report-only or requires manual table rebuild)",
-        ));
+        )
+        .with_details(serde_json::json!({
+            "planId": plan.plan_id,
+            "planRetained": true,
+            "recoverySteps": [
+                "该计划包含当前引擎不支持原地 ALTER 的变更（如 SQLite 修改列/外键/CHECK）或属于跨引擎比对",
+                "请复制生成的 DDL 并在维护窗口执行显式表重建迁移，或调整设计稿后重新 Dry-Run"
+            ],
+        })));
     }
 
     // Verify live SQLite schema has not drifted since preview
@@ -245,10 +288,21 @@ pub fn execute_ddl_with_stores(
         let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
         let current_hash = compute_sqlite_schema_fingerprint(&db_path)?;
         if current_hash != expected_hash {
+            plans.consume(&plan.plan_id);
             return Err(ApiError::new(
                 ErrorCode::Conflict,
                 "live table schema changed since DDL preview; regenerate plan before executing",
-            ));
+            )
+            .with_details(serde_json::json!({
+                "planId": plan.plan_id,
+                "planRetained": false,
+                "expectedSchemaHash": expected_hash,
+                "currentSchemaHash": current_hash,
+                "recoverySteps": [
+                    "检测到数据库真实结构在 Dry-Run 后已发生变化（Schema Drift）",
+                    "请刷新左侧对象树以同步最新表结构，再重新点击 Dry-Run 生成新迁移计划"
+                ],
+            })));
         }
     }
 
@@ -266,7 +320,14 @@ pub fn execute_ddl_with_stores(
                     "destructive DDL requires exact table name confirmation '{}'",
                     stored.table.name
                 ),
-            ));
+            )
+            .with_details(serde_json::json!({
+                "planId": plan.plan_id,
+                "planRetained": true,
+                "recoverySteps": [
+                    format!("计划 {} 已保留，请输入准确表名 '{}' 完成二次确认后重试", plan.plan_id, stored.table.name)
+                ],
+            })));
         }
     }
 
@@ -276,6 +337,13 @@ pub fn execute_ddl_with_stores(
                 ErrorCode::Forbidden,
                 "DDL execution on read-only/PROD connection requires explicit ddl WriteCapability",
             )
+            .with_details(serde_json::json!({
+                "planId": plan.plan_id,
+                "planRetained": true,
+                "recoverySteps": [
+                    "计划已保留；请点击「申请生产临时解锁」获取 ddl 权限令牌后直接重试执行"
+                ],
+            }))
         })?;
         capabilities
             .verify_token(
@@ -383,8 +451,32 @@ pub fn execute_ddl_with_stores(
     if let Err(err) = exec_result {
         let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
         let _ = audit_sink.flush();
-        return Err(err);
+        let is_drift = err.code == ErrorCode::Conflict;
+        if is_drift {
+            plans.consume(&plan.plan_id);
+        }
+        return Err(err.with_details(serde_json::json!({
+            "planId": plan.plan_id,
+            "planRetained": !is_drift,
+            "auditId": audit_id,
+            "auditStatus": "failed",
+            "recoverySteps": if is_drift {
+                vec![
+                    "写入锁内检测到并发 Schema Drift，事务已安全回滚".to_string(),
+                    format!("失败审计记录 {audit_id} 已持久化"),
+                    "请刷新表结构并重新执行 Dry-Run 生成新计划".to_string(),
+                ]
+            } else {
+                vec![
+                    "事务已自动回滚，目标表未被部分修改".to_string(),
+                    format!("失败审计记录 {audit_id} 已落盘（状态: failed）"),
+                    format!("原迁移计划 {} 已保留（TTL {}s 内有效），排查约束/名称冲突后可重试或重新 Dry-Run", plan.plan_id, DDL_PLAN_TTL.as_secs()),
+                ]
+            },
+        })));
     }
+
+    plans.consume(&plan.plan_id);
 
     let after_bytes = serde_json::to_vec(&serde_json::json!({
         "executedStatements": runnable.len(),
@@ -443,7 +535,7 @@ pub async fn execute_ddl_async(
     }
 
     let cfg = registry.get_config(&lease.conn_id)?;
-    let stored = plans.take_verified(&request.plan_id, &request.conn_id, request.generation)?;
+    let stored = plans.verify_retained(&request.plan_id, &request.conn_id, request.generation)?;
     let plan = stored.plan;
 
     if !plan.executable {
@@ -594,8 +686,20 @@ pub async fn execute_ddl_async(
     if let Err(err) = exec_result {
         let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
         let _ = audit_sink.flush();
-        return Err(err);
+        return Err(err.with_details(serde_json::json!({
+            "planId": plan.plan_id,
+            "planRetained": true,
+            "auditId": audit_id,
+            "auditStatus": "failed",
+            "recoverySteps": [
+                "PostgreSQL 事务已自动回滚（MySQL 隐式提交 DDL 请先刷新对象树确认当前状态）",
+                format!("失败审计记录 {audit_id} 已持久化（状态: failed）"),
+                format!("原迁移计划 {} 已保留，修复冲突后可重试或重新 Dry-Run", plan.plan_id)
+            ],
+        })));
     }
+
+    plans.consume(&plan.plan_id);
 
     let after_bytes = serde_json::to_vec(&serde_json::json!({
         "executedStatements": runnable.len(),
@@ -679,4 +783,87 @@ pub async fn schema_diff(
         .map_err(ApiError::from)?;
 
     crate::schema::diff::diff_schema_snapshots(src_cfg.engine, tgt_cfg.engine, &src_snap, &tgt_snap)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaListObjectsRequest {
+    pub conn_id: String,
+    pub generation: u64,
+    #[serde(default)]
+    pub schema: Option<String>,
+    pub kind: SchemaObjectKind,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaObjectDetailRequest {
+    pub conn_id: String,
+    pub generation: u64,
+    #[serde(default)]
+    pub schema: Option<String>,
+    pub kind: SchemaObjectKind,
+    pub name: String,
+    #[serde(default)]
+    pub table_name: Option<String>,
+}
+
+/// Core testable on-demand object listing enforced by `ConnectionRegistry::driver_for_lease`.
+pub async fn list_schema_objects_with_registry(
+    registry: &ConnectionRegistry,
+    request: SchemaListObjectsRequest,
+) -> Result<SchemaObjectListResponse, ApiError> {
+    let lease = ConnectionLease {
+        conn_id: request.conn_id,
+        generation: ConnectionGeneration(request.generation),
+    };
+    let driver = registry.driver_for_lease(&lease)?;
+    driver
+        .list_objects(&lease, request.schema.as_deref(), request.kind)
+        .await
+        .map_err(ApiError::from)
+}
+
+/// Core testable single-object refresh / DDL inspector enforced by `ConnectionRegistry::driver_for_lease`.
+pub async fn get_schema_object_detail_with_registry(
+    registry: &ConnectionRegistry,
+    request: SchemaObjectDetailRequest,
+) -> Result<SchemaObjectDetail, ApiError> {
+    if request.name.trim().is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "object name must not be empty",
+        ));
+    }
+    let lease = ConnectionLease {
+        conn_id: request.conn_id,
+        generation: ConnectionGeneration(request.generation),
+    };
+    let driver = registry.driver_for_lease(&lease)?;
+    driver
+        .object_detail(
+            &lease,
+            request.schema.as_deref(),
+            request.kind,
+            request.name.trim(),
+            request.table_name.as_deref(),
+        )
+        .await
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+pub async fn schema_list_objects(
+    registry: State<'_, Arc<ConnectionRegistry>>,
+    request: SchemaListObjectsRequest,
+) -> Result<SchemaObjectListResponse, ApiError> {
+    list_schema_objects_with_registry(registry.as_ref(), request).await
+}
+
+#[tauri::command]
+pub async fn schema_object_detail(
+    registry: State<'_, Arc<ConnectionRegistry>>,
+    request: SchemaObjectDetailRequest,
+) -> Result<SchemaObjectDetail, ApiError> {
+    get_schema_object_detail_with_registry(registry.as_ref(), request).await
 }

@@ -182,6 +182,11 @@ export const SchemaDiffView: React.FC<SchemaDiffViewProps> = ({
                   <span className="warn">~{report.summary.modifiedTables} 修改</span>
                   <span className="danger">-{report.summary.removedTables} 移除</span>
                   <span>={report.summary.unchangedTables} 一致</span>
+                  {(report.objectDiffs?.length ?? 0) > 0 && (
+                    <span className="rv-muted">
+                      · 对象差异 {report.objectDiffs?.length ?? 0}
+                    </span>
+                  )}
                 </div>
 
                 <div className="rv-grid-toolbar-group">
@@ -281,6 +286,33 @@ export const SchemaDiffView: React.FC<SchemaDiffViewProps> = ({
                 </div>
               );
             })}
+
+            {(report.objectDiffs?.length ?? 0) > 0 && (
+              <div className="rv-history-item" style={{ gap: 6 }}>
+                <div className="rv-history-meta mono">
+                  <strong style={{ color: 'var(--text-primary)' }}>
+                    非表对象差异（Views / Indexes / Triggers / Routines · {report.objectDiffs?.length}）
+                  </strong>
+                </div>
+                {report.objectDiffs!.map((od, i) => {
+                  const badge = KIND_BADGE[od.diffKind] ?? { label: od.diffKind, cls: '' };
+                  return (
+                    <div
+                      key={`${od.kind}-${od.schema ?? ''}-${od.name}-${i}`}
+                      className="rv-history-meta mono"
+                      style={{ paddingLeft: 12 }}
+                    >
+                      <span className={`rv-status-pill ${badge.cls}`}>{badge.label}</span>
+                      <span className="rv-muted">{od.kind.toUpperCase()}</span>
+                      <strong style={{ color: 'var(--text-primary)' }}>
+                        {od.schema ? `${od.schema}.` : ''}
+                        {od.name}
+                      </strong>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {report.statements.length > 0 && (
               <div className="rv-history-item" style={{ gap: 8 }}>

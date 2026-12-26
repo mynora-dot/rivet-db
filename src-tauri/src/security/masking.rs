@@ -83,14 +83,95 @@ struct RevealGrant {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPiiRule {
+    pub id: String,
+    pub connection_id: Option<String>,
+    pub table_name: String,
+    pub column_name: String,
+    pub pii_class: PiiClass,
+    pub mask_strategy: String,
+    pub enabled: bool,
+}
+
 #[derive(Default)]
 pub struct DefaultMaskingPolicy {
     reveals: Mutex<HashMap<String, RevealGrant>>,
+    custom_rules: Mutex<Vec<CustomPiiRule>>,
 }
 
 impl DefaultMaskingPolicy {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Replaces the in-memory custom PII rules snapshot (synced from `rivet_meta.db::pii_rules`).
+    pub fn set_custom_rules(&self, rules: Vec<CustomPiiRule>) {
+        *self.custom_rules.lock().unwrap() = rules;
+    }
+
+    pub fn list_custom_rules(&self) -> Vec<CustomPiiRule> {
+        self.custom_rules.lock().unwrap().clone()
+    }
+
+    fn custom_rule_class(
+        &self,
+        conn_id: &str,
+        table_name: Option<&str>,
+        column_name: &str,
+    ) -> Option<PiiClass> {
+        let rules = self.custom_rules.lock().unwrap();
+        let col_lower = column_name.to_ascii_lowercase();
+        let tbl_lower = table_name.map(|t| t.to_ascii_lowercase());
+        // Prefer connection-specific rules over global (`connection_id == None`) rules
+        let mut fallback: Option<PiiClass> = None;
+        for rule in rules.iter() {
+            if !rule.enabled {
+                continue;
+            }
+            if rule.column_name.to_ascii_lowercase() != col_lower {
+                continue;
+            }
+            let tbl_matches = rule.table_name == "*"
+                || tbl_lower
+                    .as_deref()
+                    .map(|t| rule.table_name.eq_ignore_ascii_case(t))
+                    .unwrap_or(false);
+            if !tbl_matches {
+                continue;
+            }
+            match rule.connection_id.as_deref() {
+                Some(cid) if cid == conn_id => return Some(rule.pii_class),
+                None => fallback = Some(rule.pii_class),
+                _ => {}
+            }
+        }
+        fallback
+    }
+
+    pub fn classify_with_context(
+        &self,
+        ctx: &MaskingContext,
+        column: &ColumnMeta,
+        value: &ValueEnvelopeV2,
+    ) -> PiiClass {
+        if matches!(value, ValueEnvelopeV2::Null { .. }) {
+            return PiiClass::None;
+        }
+        let heuristic = self.classify(column, value);
+        // Never allow a custom rule to downgrade Secret/Token detection (fail-closed)
+        if matches!(heuristic, PiiClass::Secret | PiiClass::Token) {
+            return heuristic;
+        }
+        if let Some(custom) =
+            self.custom_rule_class(&ctx.conn_id, ctx.table_name.as_deref(), &column.name)
+        {
+            if custom != PiiClass::None {
+                return custom;
+            }
+        }
+        heuristic
     }
 
     /// Issues a short-lived, single-row `MaskAction::Grid` reveal token.
@@ -247,7 +328,7 @@ impl MaskingPolicy for DefaultMaskingPolicy {
         }
 
         for (col, cell) in row.columns.iter().zip(row.cells.iter_mut()) {
-            let class = self.classify(col, cell);
+            let class = self.classify_with_context(ctx, col, cell);
             if class != PiiClass::None {
                 *cell = mask_envelope_value(class, cell);
             }
@@ -265,7 +346,7 @@ impl MaskingPolicy for DefaultMaskingPolicy {
         }
         for row in rows {
             for (col, cell) in row.columns.iter().zip(row.cells.iter()) {
-                let class = self.classify(col, cell);
+                let class = self.classify_with_context(ctx, col, cell);
                 if class != PiiClass::None && !is_already_masked(cell) {
                     return Err(MaskingError::RevealDenied(format!(
                         "unmasked PII ({class:?}) detected in column '{}' for {:?} egress",
@@ -433,7 +514,7 @@ fn json_value_contains_pii(val: &serde_json::Value) -> bool {
     }
 }
 
-fn mask_json_string(text: &str) -> String {
+pub fn mask_json_string(text: &str) -> String {
     let Ok(mut val) = serde_json::from_str::<serde_json::Value>(text) else {
         return "[MASKED_JSON]".into();
     };

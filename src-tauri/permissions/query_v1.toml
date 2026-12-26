@@ -14,3 +14,38 @@ commands.allow = ["query_v1_ack"]
 identifier = "allow-query-v1-cancel"
 description = "Allow cancelling an owned query_v1 task"
 commands.allow = ["query_v1_cancel"]
+
+[[permission]]
+identifier = "allow-sql-analyze"
+description = "Allow running Rust SqlGuard diagnostics and read-only statement splitting for SQL console"
+commands.allow = ["sql_analyze"]
+
+[[permission]]
+identifier = "allow-sql-tx-status"
+description = "Allow reading active explicit transaction status for a SQL console session"
+commands.allow = ["sql_tx_status"]
+
+[[permission]]
+identifier = "allow-sql-tx-begin"
+description = "Allow starting an explicit database transaction bound to a connection lease and tab"
+commands.allow = ["sql_tx_begin"]
+
+[[permission]]
+identifier = "allow-sql-tx-commit"
+description = "Allow committing an active explicit database transaction"
+commands.allow = ["sql_tx_commit"]
+
+[[permission]]
+identifier = "allow-sql-tx-rollback"
+description = "Allow rolling back an active explicit database transaction or rolling back to a savepoint"
+commands.allow = ["sql_tx_rollback"]
+
+[[permission]]
+identifier = "allow-sql-tx-savepoint"
+description = "Allow creating or releasing a named savepoint inside an active transaction"
+commands.allow = ["sql_tx_savepoint"]
+
+[[permission]]
+identifier = "allow-sql-tx-exec"
+description = "Allow executing a single SqlGuard-checked statement inside an active transaction"
+commands.allow = ["sql_tx_exec"]

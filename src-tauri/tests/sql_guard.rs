@@ -214,3 +214,32 @@ fn fail_closed_on_malformed_or_unknown_sql() {
         );
     }
 }
+
+#[test]
+fn drop_object_variants_extract_exact_target_name_and_require_confirmation() {
+    let g = guard();
+    let cases = [
+        (SqlDialect::Postgres, "DROP MATERIALIZED VIEW IF EXISTS analytics.mv_sales;", Some("analytics"), "mv_sales"),
+        (SqlDialect::Postgres, "DROP VIEW public.v_vip_orders;", Some("public"), "v_vip_orders"),
+        (SqlDialect::Mysql, "DROP INDEX `idx_orders_user` ON `orders`;", None, "idx_orders_user"),
+        (SqlDialect::Sqlite, "DROP TRIGGER \"trg_orders_bump_version\";", None, "trg_orders_bump_version"),
+        (SqlDialect::Postgres, "DROP FUNCTION public.calc_total(integer);", Some("public"), "calc_total"),
+        (SqlDialect::Mysql, "DROP PROCEDURE IF EXISTS `sp_cleanup`;", None, "sp_cleanup"),
+    ];
+    for (dialect, sql, expected_schema, expected_name) in cases {
+        let res = g
+            .analyze(SqlGuardRequest {
+                dialect,
+                sql,
+                mode: SqlExecutionMode::Ddl,
+                allow_multi_statement: false,
+            })
+            .unwrap_or_else(|e| panic!("expected valid DDL DROP for `{sql}`, got {e:?}"));
+        assert!(res.requires_confirmation, "DROP must require confirmation: {sql}");
+        assert!(res.statements[0].is_ddl);
+        assert!(res.statements[0].is_dangerous);
+        let tgt = res.target_objects.first().expect("target extracted");
+        assert_eq!(tgt.schema.as_deref(), expected_schema, "schema mismatch for {sql}");
+        assert_eq!(tgt.name, expected_name, "name mismatch for {sql}");
+    }
+}

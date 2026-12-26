@@ -1,14 +1,17 @@
+use crate::api::connection::{CatalogDiscoveryResponse, TlsMode};
 use crate::api::protocol_v1::{FloatSpecial, ValueEnvelopeV2};
-use crate::api::schema::compute_stable_schema_hash;
+use crate::api::schema::compute_full_schema_hash;
 use crate::drivers::cancel::{
     compute_mysql_backend_fingerprint, verify_mysql_kill_target, CancelResult,
     MysqlObservedProcess, MysqlProcessTarget,
 };
 use crate::drivers::error::{redact_connection_error, DriverError};
+use crate::drivers::tunnel::{establish_tunnel, ActiveTunnel};
 use crate::drivers::{
     BackendIdentity, ColumnMeta, ConnectionGeneration, ConnectionLease, DriverCapabilities,
-    DriverConnectionConfig, DriverFuture, EngineKind, PingInfo, QueryLease, RivetDriver,
-    SchemaSnapshot, TableMeta,
+    DriverConnectionConfig, DriverFuture, EngineKind, ForeignKeyMeta, IndexMeta, PingInfo,
+    QueryLease, RivetDriver, RoutineKind, RoutineMeta, SchemaObjectDetail, SchemaObjectKind,
+    SchemaObjectListResponse, SchemaSnapshot, TableMeta, TriggerMeta, ViewMeta,
 };
 use crate::security::sql_guard::{
     DefaultSqlGuard, SqlDialect, SqlExecutionMode, SqlGuard, SqlGuardRequest,
@@ -16,7 +19,7 @@ use crate::security::sql_guard::{
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
-use sqlx::mysql::{MySql, MySqlConnection, MySqlPoolOptions, MySqlRow};
+use sqlx::mysql::{MySql, MySqlConnectOptions, MySqlConnection, MySqlPoolOptions, MySqlRow, MySqlSslMode};
 use sqlx::pool::PoolConnection;
 use sqlx::{Column, Connection as SqlxConnection, MySqlPool, Row, TypeInfo, ValueRef};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -29,6 +32,7 @@ struct MysqlPoolPair {
     query_pool: MySqlPool,
     /// Dedicated control pool reserved strictly for verified `KILL QUERY` inspection/signaling.
     control_pool: MySqlPool,
+    tunnel: Option<ActiveTunnel>,
 }
 
 /// Dedicated physical MySQL query session pinning ONE `PoolConnection<MySql>`
@@ -151,6 +155,15 @@ impl MysqlDriver {
 
     pub fn has_separate_control_pool(&self, conn_id: &str) -> bool {
         self.pools.lock().unwrap().contains_key(conn_id)
+    }
+
+    /// Returns a cloned `control_pool` handle for activity monitoring and safe `KILL QUERY`.
+    pub fn control_pool(&self, conn_id: &str) -> Option<MySqlPool> {
+        self.pools
+            .lock()
+            .unwrap()
+            .get(conn_id)
+            .map(|p| p.control_pool.clone())
     }
 
     /// Synchronizes this driver's pool generation with `ConnectionRegistry` as single source of truth.
@@ -392,6 +405,557 @@ impl MysqlDriver {
             }
         }
     }
+    /// Lists databases visible to the authenticated MySQL account.
+    pub async fn discover_catalog(
+        &self,
+        lease: &ConnectionLease,
+    ) -> Result<CatalogDiscoveryResponse, DriverError> {
+        let (pool, _) = self.resolve_pools(lease)?;
+        let current_database: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?
+            .flatten();
+        let db_rows = sqlx::query("SHOW DATABASES")
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+        let mut databases = Vec::with_capacity(db_rows.len());
+        for row in db_rows {
+            if let Ok(name) = mysql_text(&row, 0) {
+                databases.push(name);
+            }
+        }
+        databases.sort();
+        Ok(CatalogDiscoveryResponse {
+            engine: EngineKind::Mysql,
+            current_database: current_database.clone(),
+            current_schema: current_database,
+            databases,
+            schemas: Vec::new(),
+        })
+    }
+
+    pub async fn list_objects(
+        &self,
+        lease: &ConnectionLease,
+        schema: Option<&str>,
+        kind: SchemaObjectKind,
+    ) -> Result<SchemaObjectListResponse, DriverError> {
+        let (pool, _) = self.resolve_pools(lease)?;
+        let filter_schema = schema.map(str::trim).filter(|s| !s.is_empty());
+        let mut resp = SchemaObjectListResponse {
+            conn_id: lease.conn_id.clone(),
+            generation: lease.generation.0,
+            schema: filter_schema.map(str::to_string),
+            kind,
+            tables: Vec::new(),
+            views: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+            routines: Vec::new(),
+        };
+        match kind {
+            SchemaObjectKind::Table => {
+                resp.tables = collect_mysql_tables(&pool).await?;
+            }
+            SchemaObjectKind::View => {
+                resp.views = collect_mysql_views(&pool).await?;
+            }
+            SchemaObjectKind::Index => {
+                resp.indexes = collect_mysql_indexes(&pool).await?;
+            }
+            SchemaObjectKind::Trigger => {
+                resp.triggers = collect_mysql_triggers(&pool).await?;
+            }
+            SchemaObjectKind::Function => {
+                resp.routines = collect_mysql_routines(&pool)
+                    .await?
+                    .into_iter()
+                    .filter(|r| r.kind == RoutineKind::Function)
+                    .collect();
+            }
+            SchemaObjectKind::Procedure => {
+                resp.routines = collect_mysql_routines(&pool)
+                    .await?
+                    .into_iter()
+                    .filter(|r| r.kind == RoutineKind::Procedure)
+                    .collect();
+            }
+        }
+        Ok(resp)
+    }
+
+    pub async fn object_detail(
+        &self,
+        lease: &ConnectionLease,
+        _schema: Option<&str>,
+        kind: SchemaObjectKind,
+        name: &str,
+        table_name: Option<&str>,
+    ) -> Result<SchemaObjectDetail, DriverError> {
+        let (pool, _) = self.resolve_pools(lease)?;
+        let q = |s: &str| format!("`{}`", s.replace('`', "``"));
+        match kind {
+            SchemaObjectKind::Table => {
+                let tables = collect_mysql_tables(&pool).await?;
+                let tbl = tables
+                    .into_iter()
+                    .find(|t| t.name == name)
+                    .ok_or_else(|| DriverError::InvalidRequest(format!("table '{name}' not found")))?;
+                let show_sql = format!("SHOW CREATE TABLE {}", q(&tbl.name));
+                let ddl = sqlx::query(&show_sql)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| mysql_text(&r, 1).ok())
+                    .unwrap_or_default();
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: tbl.schema.clone(),
+                    name: tbl.name.clone(),
+                    table_name: Some(tbl.name.clone()),
+                    ddl_sql: ddl,
+                    table: Some(tbl),
+                    view: None,
+                    index: None,
+                    trigger: None,
+                    routine: None,
+                })
+            }
+            SchemaObjectKind::View => {
+                let views = collect_mysql_views(&pool).await?;
+                let v = views
+                    .into_iter()
+                    .find(|v| v.name == name)
+                    .ok_or_else(|| DriverError::InvalidRequest(format!("view '{name}' not found")))?;
+                let show_sql = format!("SHOW CREATE VIEW {}", q(&v.name));
+                let ddl = sqlx::query(&show_sql)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| mysql_text(&r, 1).ok())
+                    .or_else(|| v.definition_sql.clone())
+                    .unwrap_or_default();
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: v.schema.clone(),
+                    name: v.name.clone(),
+                    table_name: None,
+                    ddl_sql: ddl,
+                    table: None,
+                    view: Some(v),
+                    index: None,
+                    trigger: None,
+                    routine: None,
+                })
+            }
+            SchemaObjectKind::Index => {
+                let indexes = collect_mysql_indexes(&pool).await?;
+                let idx = indexes
+                    .into_iter()
+                    .find(|i| {
+                        i.name == name
+                            && table_name.is_none_or(|t| t.is_empty() || i.table_name == t)
+                    })
+                    .ok_or_else(|| DriverError::InvalidRequest(format!("index '{name}' not found")))?;
+                let cols = idx
+                    .columns
+                    .iter()
+                    .map(|c| q(c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ddl = if idx.is_primary {
+                    format!("ALTER TABLE {} ADD PRIMARY KEY ({cols});", q(&idx.table_name))
+                } else {
+                    let uniq = if idx.unique { "UNIQUE " } else { "" };
+                    format!(
+                        "CREATE {uniq}INDEX {} ON {} ({cols});",
+                        q(&idx.name),
+                        q(&idx.table_name)
+                    )
+                };
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: idx.schema.clone(),
+                    name: idx.name.clone(),
+                    table_name: Some(idx.table_name.clone()),
+                    ddl_sql: ddl,
+                    table: None,
+                    view: None,
+                    index: Some(idx),
+                    trigger: None,
+                    routine: None,
+                })
+            }
+            SchemaObjectKind::Trigger => {
+                let triggers = collect_mysql_triggers(&pool).await?;
+                let tr = triggers
+                    .into_iter()
+                    .find(|t| t.name == name)
+                    .ok_or_else(|| {
+                        DriverError::InvalidRequest(format!("trigger '{name}' not found"))
+                    })?;
+                let show_sql = format!("SHOW CREATE TRIGGER {}", q(&tr.name));
+                let ddl = sqlx::query(&show_sql)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| mysql_text(&r, 2).ok())
+                    .or_else(|| tr.definition_sql.clone())
+                    .unwrap_or_default();
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: tr.schema.clone(),
+                    name: tr.name.clone(),
+                    table_name: Some(tr.table_name.clone()),
+                    ddl_sql: ddl,
+                    table: None,
+                    view: None,
+                    index: None,
+                    trigger: Some(tr),
+                    routine: None,
+                })
+            }
+            SchemaObjectKind::Function | SchemaObjectKind::Procedure => {
+                let want_kind = if kind == SchemaObjectKind::Procedure {
+                    RoutineKind::Procedure
+                } else {
+                    RoutineKind::Function
+                };
+                let routines = collect_mysql_routines(&pool).await?;
+                let r = routines
+                    .into_iter()
+                    .find(|r| r.name == name && r.kind == want_kind)
+                    .ok_or_else(|| {
+                        DriverError::InvalidRequest(format!("routine '{name}' not found"))
+                    })?;
+                let kw = if want_kind == RoutineKind::Procedure {
+                    "PROCEDURE"
+                } else {
+                    "FUNCTION"
+                };
+                let show_sql = format!("SHOW CREATE {kw} {}", q(&r.name));
+                let ddl = sqlx::query(&show_sql)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|row| mysql_text(&row, 2).ok())
+                    .or_else(|| r.definition_sql.clone())
+                    .unwrap_or_default();
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: r.schema.clone(),
+                    name: r.name.clone(),
+                    table_name: None,
+                    ddl_sql: ddl,
+                    table: None,
+                    view: None,
+                    index: None,
+                    trigger: None,
+                    routine: Some(r),
+                })
+            }
+        }
+    }
+}
+
+/// Decodes a MySQL metadata value that is text in meaning but may be exposed by
+/// the server as either `VARCHAR` or `VARBINARY`.
+///
+/// Some MySQL-compatible servers report `information_schema` identifier columns
+/// (`TABLE_SCHEMA`, `TABLE_NAME`, `COLUMN_NAME`, etc.) as `VARBINARY`. `sqlx`
+/// correctly rejects decoding those values directly into `String`, so retry
+/// with the wire bytes and preserve the metadata as UTF-8 text.
+fn mysql_text(row: &MySqlRow, idx: usize) -> Result<String, DriverError> {
+    match row.try_get::<String, _>(idx) {
+        Ok(value) => Ok(value),
+        Err(string_err) => {
+            let bytes: Vec<u8> = row.try_get(idx).map_err(|bytes_err| {
+                DriverError::Internal(format!(
+                    "failed to decode MySQL metadata column {idx} as text ({string_err}) \
+                     or bytes ({bytes_err})"
+                ))
+            })?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+}
+
+fn mysql_optional_text(row: &MySqlRow, idx: usize) -> Option<String> {
+    match row.try_get::<Option<String>, _>(idx) {
+        Ok(value) => value,
+        Err(_) => row
+            .try_get::<Option<Vec<u8>>, _>(idx)
+            .ok()
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+    }
+}
+
+async fn collect_mysql_tables(pool: &MySqlPool) -> Result<Vec<TableMeta>, DriverError> {
+    let pk_rows = sqlx::query(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
+         FROM information_schema.KEY_COLUMN_USAGE
+         WHERE CONSTRAINT_NAME = 'PRIMARY'
+           AND TABLE_SCHEMA = DATABASE()",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut pk_set: HashSet<(String, String, String)> = HashSet::new();
+    for row in pk_rows {
+        let s = mysql_text(&row, 0)?;
+        let t = mysql_text(&row, 1)?;
+        let c = mysql_text(&row, 2)?;
+        pk_set.insert((s, t, c));
+    }
+
+    let fk_rows = sqlx::query(
+        "SELECT kcu.TABLE_SCHEMA, kcu.TABLE_NAME, kcu.COLUMN_NAME,
+                kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME,
+                kcu.ORDINAL_POSITION
+         FROM information_schema.KEY_COLUMN_USAGE kcu
+         WHERE kcu.TABLE_SCHEMA = DATABASE()
+           AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+         ORDER BY kcu.TABLE_NAME, kcu.ORDINAL_POSITION",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut fks_by_table: HashMap<(String, String), Vec<ForeignKeyMeta>> = HashMap::new();
+    for row in fk_rows {
+        let s = match mysql_text(&row, 0) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let t = match mysql_text(&row, 1) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let fc = match mysql_text(&row, 2) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let tt = match mysql_text(&row, 3) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let tc = match mysql_text(&row, 4) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let seq: i64 = row.try_get::<u32, _>(5).map(i64::from).unwrap_or(0);
+        fks_by_table
+            .entry((s, t))
+            .or_default()
+            .push(ForeignKeyMeta {
+                from_column: fc,
+                to_table: tt,
+                to_column: tc,
+                constraint_id: None,
+                seq,
+                on_update: None,
+                on_delete: None,
+            });
+    }
+
+    let col_rows = sqlx::query(
+        "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE, (c.IS_NULLABLE = 'YES') AS nullable
+         FROM information_schema.COLUMNS c
+         JOIN information_schema.TABLES t
+           ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+         WHERE c.TABLE_SCHEMA = DATABASE()
+           AND t.TABLE_TYPE = 'BASE TABLE'
+         ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut grouped: BTreeMap<(String, String), Vec<ColumnMeta>> = BTreeMap::new();
+    for row in col_rows {
+        let schema = mysql_text(&row, 0)?;
+        let table = mysql_text(&row, 1)?;
+        let col_name = mysql_text(&row, 2)?;
+        let data_type = mysql_text(&row, 3)?;
+        let nullable: bool = row.try_get::<i64, _>(4).map(|n| n != 0).unwrap_or(true);
+        let is_primary_key = pk_set.contains(&(schema.clone(), table.clone(), col_name.clone()));
+
+        grouped
+            .entry((schema, table))
+            .or_default()
+            .push(ColumnMeta {
+                name: col_name,
+                data_type,
+                nullable,
+                is_primary_key,
+            });
+    }
+
+    Ok(grouped
+        .into_iter()
+        .map(|((schema, name), columns)| {
+            let fks = fks_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+            TableMeta {
+                schema: Some(schema),
+                name,
+                columns,
+                foreign_keys: fks,
+                row_count_estimate: None,
+            }
+        })
+        .collect())
+}
+
+async fn collect_mysql_views(pool: &MySqlPool) -> Result<Vec<ViewMeta>, DriverError> {
+    let rows = sqlx::query(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION
+         FROM information_schema.VIEWS
+         WHERE TABLE_SCHEMA = DATABASE()
+         ORDER BY TABLE_NAME",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let schema = mysql_text(&row, 0)?;
+        let name = mysql_text(&row, 1)?;
+        let definition_sql = mysql_optional_text(&row, 2);
+        out.push(ViewMeta {
+            schema: Some(schema),
+            name,
+            columns: Vec::new(),
+            definition_sql,
+            is_materialized: false,
+        });
+    }
+    Ok(out)
+}
+
+async fn collect_mysql_indexes(pool: &MySqlPool) -> Result<Vec<IndexMeta>, DriverError> {
+    let rows = sqlx::query(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, INDEX_TYPE
+         FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = DATABASE()
+         ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut grouped: BTreeMap<(String, String, String), IndexMeta> = BTreeMap::new();
+    for row in rows {
+        let schema = mysql_text(&row, 0)?;
+        let table_name = mysql_text(&row, 1)?;
+        let idx_name = mysql_text(&row, 2)?;
+        let non_unique: i64 = row.try_get(3).unwrap_or(1);
+        let col_name = mysql_optional_text(&row, 4).unwrap_or_default();
+        let method = mysql_optional_text(&row, 6);
+
+        let entry = grouped
+            .entry((schema.clone(), table_name.clone(), idx_name.clone()))
+            .or_insert_with(|| IndexMeta {
+                schema: Some(schema),
+                is_primary: idx_name == "PRIMARY",
+                name: idx_name,
+                table_name,
+                columns: Vec::new(),
+                unique: non_unique == 0,
+                method,
+                definition_sql: None,
+            });
+        if !col_name.is_empty() {
+            entry.columns.push(col_name);
+        }
+    }
+    Ok(grouped.into_values().collect())
+}
+
+async fn collect_mysql_triggers(pool: &MySqlPool) -> Result<Vec<TriggerMeta>, DriverError> {
+    let rows = sqlx::query(
+        "SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT
+         FROM information_schema.TRIGGERS
+         WHERE TRIGGER_SCHEMA = DATABASE()
+         ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let schema = mysql_text(&row, 0)?;
+        let name = mysql_text(&row, 1)?;
+        let table_name = mysql_text(&row, 2)?;
+        let timing = mysql_optional_text(&row, 3);
+        let event = mysql_optional_text(&row, 4);
+        let stmt = mysql_optional_text(&row, 5);
+        out.push(TriggerMeta {
+            schema: Some(schema),
+            name,
+            table_name,
+            timing,
+            events: event.into_iter().collect(),
+            definition_sql: stmt,
+        });
+    }
+    Ok(out)
+}
+
+async fn collect_mysql_routines(pool: &MySqlPool) -> Result<Vec<RoutineMeta>, DriverError> {
+    let rows = sqlx::query(
+        "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, ROUTINE_DEFINITION
+         FROM information_schema.ROUTINES
+         WHERE ROUTINE_SCHEMA = DATABASE()
+         ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let schema = mysql_text(&row, 0)?;
+        let name = mysql_text(&row, 1)?;
+        let rtype = mysql_optional_text(&row, 2).unwrap_or_default();
+        let return_type = mysql_optional_text(&row, 3);
+        let definition_sql = mysql_optional_text(&row, 4);
+        out.push(RoutineMeta {
+            schema: Some(schema),
+            name,
+            kind: if rtype.eq_ignore_ascii_case("PROCEDURE") {
+                RoutineKind::Procedure
+            } else {
+                RoutineKind::Function
+            },
+            language: Some("SQL".into()),
+            return_type,
+            arguments: None,
+            definition_sql,
+        });
+    }
+    Ok(out)
 }
 
 /// Rolls back any open transaction and restores clean session defaults so cancelled
@@ -428,29 +992,131 @@ impl RivetDriver for MysqlDriver {
 
     fn connect(&self, cfg: DriverConnectionConfig) -> DriverFuture<'_, ConnectionLease> {
         Box::pin(async move {
-            let uri = cfg.ephemeral_uri.clone().ok_or_else(|| {
-                DriverError::InvalidRequest(
-                    "MySQL connect requires resolved credentials (ephemeral_uri)".into(),
+            let has_custom_tls = cfg.tls.ca_cert_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || cfg.tls.client_cert_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || cfg.tls.client_key_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || cfg.resolved_secrets.tls_client_key_pem.is_some()
+                || matches!(cfg.tls.mode, TlsMode::VerifyCa | TlsMode::VerifyFull);
+            let needs_tunnel = cfg.ssh.enabled || cfg.proxy.enabled;
+            let use_options = has_custom_tls || needs_tunnel || cfg.ephemeral_uri.is_none();
+
+            let (query_pool, control_pool, tunnel) = if !use_options {
+                let uri = cfg.ephemeral_uri.clone().ok_or_else(|| {
+                    DriverError::InvalidRequest(
+                        "MySQL connect requires resolved credentials (ephemeral_uri)".into(),
+                    )
+                })?;
+                let qp = MySqlPoolOptions::new()
+                    .max_connections(4)
+                    .acquire_timeout(Duration::from_secs(8))
+                    .connect(&uri)
+                    .await
+                    .map_err(|e| {
+                        DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
+                    })?;
+                let cp = MySqlPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(8))
+                    .connect(&uri)
+                    .await
+                    .map_err(|e| {
+                        DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
+                    })?;
+                (qp, cp, None)
+            } else {
+                cfg.tls
+                    .validate()
+                    .map_err(|e| DriverError::TlsConfigInvalid(e.message))?;
+                let target_host = cfg
+                    .host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .ok_or_else(|| {
+                        DriverError::InvalidRequest("host is required for MySQL connections".into())
+                    })?;
+                let target_port = cfg.port.unwrap_or(3306);
+
+                let tunnel = establish_tunnel(
+                    &cfg.ssh,
+                    &cfg.proxy,
+                    cfg.resolved_secrets.ssh_password.as_ref(),
+                    cfg.resolved_secrets.ssh_private_key_pem.as_ref(),
+                    cfg.resolved_secrets.ssh_passphrase.as_ref(),
+                    cfg.resolved_secrets.proxy_password.as_ref(),
+                    target_host,
+                    target_port,
                 )
-            })?;
+                .await?;
 
-            let query_pool = MySqlPoolOptions::new()
-                .max_connections(4)
-                .acquire_timeout(Duration::from_secs(8))
-                .connect(&uri)
-                .await
-                .map_err(|e| {
-                    DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
-                })?;
+                let (dial_host, dial_port) = match tunnel.as_ref() {
+                    Some(t) => ("127.0.0.1", t.local_port()),
+                    None => (target_host, target_port),
+                };
 
-            let control_pool = MySqlPoolOptions::new()
-                .max_connections(1)
-                .acquire_timeout(Duration::from_secs(8))
-                .connect(&uri)
-                .await
-                .map_err(|e| {
-                    DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
-                })?;
+                let ssl_mode = match cfg.tls.mode {
+                    TlsMode::Disable if cfg.tls.enabled => MySqlSslMode::Required,
+                    TlsMode::Disable => MySqlSslMode::Disabled,
+                    TlsMode::Prefer => MySqlSslMode::Preferred,
+                    TlsMode::Require => MySqlSslMode::Required,
+                    TlsMode::VerifyCa => MySqlSslMode::VerifyCa,
+                    TlsMode::VerifyFull => MySqlSslMode::VerifyIdentity,
+                };
+
+                let mut opts = MySqlConnectOptions::new()
+                    .host(dial_host)
+                    .port(dial_port)
+                    .database(&cfg.database)
+                    .ssl_mode(ssl_mode);
+
+                if let Some(ref u) = cfg.username {
+                    if !u.trim().is_empty() {
+                        opts = opts.username(u.trim());
+                    }
+                }
+                if let Some(ref pwd) = cfg.resolved_secrets.db_password {
+                    if let Ok(s) = std::str::from_utf8(pwd.as_bytes()) {
+                        if !s.is_empty() {
+                            opts = opts.password(s);
+                        }
+                    }
+                }
+                if let Some(ref ca) = cfg.tls.ca_cert_path {
+                    if !ca.trim().is_empty() {
+                        opts = opts.ssl_ca(ca.trim());
+                    }
+                }
+                if let Some(ref cert) = cfg.tls.client_cert_path {
+                    if !cert.trim().is_empty() {
+                        opts = opts.ssl_client_cert(cert.trim());
+                    }
+                }
+                if let Some(ref key_pem) = cfg.resolved_secrets.tls_client_key_pem {
+                    opts = opts.ssl_client_key_from_pem(key_pem.as_bytes());
+                } else if let Some(ref kp) = cfg.tls.client_key_path {
+                    if !kp.trim().is_empty() {
+                        opts = opts.ssl_client_key(kp.trim());
+                    }
+                }
+
+                let qp = MySqlPoolOptions::new()
+                    .max_connections(4)
+                    .acquire_timeout(Duration::from_secs(8))
+                    .connect_with(opts.clone())
+                    .await
+                    .map_err(|e| {
+                        DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
+                    })?;
+                let cp = MySqlPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(8))
+                    .connect_with(opts)
+                    .await
+                    .map_err(|e| {
+                        DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
+                    })?;
+                (qp, cp, tunnel)
+            };
 
             let next_gen = {
                 let mut map = self.pools.lock().unwrap();
@@ -464,6 +1130,7 @@ impl RivetDriver for MysqlDriver {
                         generation: next_gen,
                         query_pool,
                         control_pool,
+                        tunnel,
                     },
                 );
                 next_gen
@@ -496,87 +1163,35 @@ impl RivetDriver for MysqlDriver {
     fn schema_snapshot(&self, lease: ConnectionLease) -> DriverFuture<'_, SchemaSnapshot> {
         Box::pin(async move {
             let (pool, _) = self.resolve_pools(&lease)?;
-
-            let pk_rows = sqlx::query(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
-                 FROM information_schema.KEY_COLUMN_USAGE
-                 WHERE CONSTRAINT_NAME = 'PRIMARY'
-                   AND TABLE_SCHEMA = DATABASE()",
-            )
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
-
-            let mut pk_set: HashSet<(String, String, String)> = HashSet::new();
-            for row in pk_rows {
-                let s: String = row
-                    .try_get(0)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let t: String = row
-                    .try_get(1)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let c: String = row
-                    .try_get(2)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                pk_set.insert((s, t, c));
-            }
-
-            let col_rows = sqlx::query(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, (IS_NULLABLE = 'YES') AS nullable
-                 FROM information_schema.COLUMNS
-                 WHERE TABLE_SCHEMA = DATABASE()
-                 ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
-            )
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
-
-            let mut grouped: BTreeMap<(String, String), Vec<ColumnMeta>> = BTreeMap::new();
-            for row in col_rows {
-                let schema: String = row
-                    .try_get(0)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let table: String = row
-                    .try_get(1)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let col_name: String = row
-                    .try_get(2)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let data_type: String = row
-                    .try_get(3)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let nullable: bool = row.try_get::<i64, _>(4).map(|n| n != 0).unwrap_or(true);
-                let is_primary_key =
-                    pk_set.contains(&(schema.clone(), table.clone(), col_name.clone()));
-
-                grouped
-                    .entry((schema, table))
-                    .or_default()
-                    .push(ColumnMeta {
-                        name: col_name,
-                        data_type,
-                        nullable,
-                        is_primary_key,
-                    });
-            }
-
-            let tables: Vec<TableMeta> = grouped
-                .into_iter()
-                .map(|((schema, name), columns)| TableMeta {
-                    schema: Some(schema),
-                    name,
-                    columns,
-                    foreign_keys: vec![],
-                    row_count_estimate: None,
-                })
-                .collect();
-
-            let schema_hash = compute_stable_schema_hash(EngineKind::Mysql, &tables);
+            let current_db: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let tables = collect_mysql_tables(&pool).await?;
+            let views = collect_mysql_views(&pool).await.unwrap_or_default();
+            let indexes = collect_mysql_indexes(&pool).await.unwrap_or_default();
+            let triggers = collect_mysql_triggers(&pool).await.unwrap_or_default();
+            let routines = collect_mysql_routines(&pool).await.unwrap_or_default();
+            let schema_hash = compute_full_schema_hash(
+                EngineKind::Mysql,
+                &tables,
+                &views,
+                &indexes,
+                &triggers,
+                &routines,
+            );
             Ok(SchemaSnapshot {
                 conn_id: lease.conn_id,
                 generation: lease.generation.0,
                 schema_hash,
+                schemas: current_db.into_iter().collect(),
                 tables,
+                views,
+                indexes,
+                triggers,
+                routines,
             })
         })
     }
@@ -596,9 +1211,12 @@ impl RivetDriver for MysqlDriver {
                     None => None,
                 }
             };
-            if let Some(p) = pair {
+            if let Some(mut p) = pair {
                 p.query_pool.close().await;
                 p.control_pool.close().await;
+                if let Some(mut t) = p.tunnel.take() {
+                    t.shutdown();
+                }
             }
             Ok(())
         })

@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { formatEnvelopeForGrid } from '../grid/masking';
 import { resolveShortcutAction } from '../sql/shortcuts';
-import { DEFAULT_POSTGRES_PROD_CONNECTION } from '../store/connection';
+import {
+  connectionSummaryToView,
+  DEFAULT_POSTGRES_PROD_CONNECTION,
+  type ConnectionView,
+} from '../store/connection';
 import { isCapabilityActiveForDisplay } from '../store/security';
 import { selectActiveTabConnection } from '../store/selectors';
 import { createWorkspaceStore } from '../store/workspace';
+import { groupConnections, sortConnections } from './organization';
 
 describe('PostgreSQL Frontend Security, Unlock Display & Masking (T2-09)', () => {
   it('reflects Rust capability expiry and auto-relocks immediately on generation bump', async () => {
@@ -73,5 +78,91 @@ describe('PostgreSQL Frontend Security, Unlock Display & Masking (T2-09)', () =>
         },
       ),
     ).toBe('NONE');
+  });
+
+  it('sorts, groups, and pins favorite connections without storing secrets in ConnectionView', () => {
+    const base: ConnectionView[] = [
+      connectionSummaryToView({
+        connId: 'c-dev',
+        name: 'Dev SQLite',
+        engine: 'sqlite',
+        environment: 'DEV',
+        groupName: 'Local',
+        favorite: false,
+        sortOrder: 2,
+        database: 'dev.db',
+        readOnly: false,
+        generation: 1,
+        state: 'ready',
+        lastConnectedAt: '2026-12-26T01:00:00Z',
+      }),
+      connectionSummaryToView({
+        connId: 'c-prod',
+        name: 'Prod PG',
+        engine: 'postgres',
+        environment: 'PROD',
+        groupName: 'Core',
+        favorite: true,
+        sortOrder: 1,
+        database: 'orders',
+        defaultSchema: 'public',
+        readOnly: true,
+        generation: 3,
+        state: 'degraded',
+        lastConnectedAt: '2026-12-26T05:00:00Z',
+        lastError: {
+          category: 'connectionRefused',
+          code: 'CONNECTION_FAILED',
+          stage: 'connect',
+          summary: '目标端口拒绝连接',
+          detail: 'connection refused',
+          suggestions: ['检查服务是否启动'],
+          retryable: true,
+        },
+      }),
+      connectionSummaryToView({
+        connId: 'c-staging',
+        name: 'Alpha Staging',
+        engine: 'mysql',
+        environment: 'STAGING',
+        groupName: null,
+        favorite: false,
+        sortOrder: 0,
+        database: 'shop',
+        readOnly: false,
+        generation: 1,
+        state: 'ready',
+        lastConnectedAt: '2026-12-26T03:00:00Z',
+      }),
+    ];
+
+    expect(sortConnections(base, 'manual').map((c) => c.id)).toEqual([
+      'c-prod',
+      'c-staging',
+      'c-dev',
+    ]);
+    expect(sortConnections(base, 'name').map((c) => c.id)).toEqual([
+      'c-staging',
+      'c-dev',
+      'c-prod',
+    ]);
+    expect(sortConnections(base, 'environment').map((c) => c.id)).toEqual([
+      'c-prod',
+      'c-staging',
+      'c-dev',
+    ]);
+    expect(sortConnections(base, 'recent').map((c) => c.id)).toEqual([
+      'c-prod',
+      'c-staging',
+      'c-dev',
+    ]);
+
+    const grouped = groupConnections(base, 'manual');
+    expect(grouped.favorites.map((c) => c.id)).toEqual(['c-prod']);
+    expect(grouped.groups.map((g) => g.name)).toEqual(['Core', 'Local']);
+    expect(grouped.ungrouped.map((c) => c.id)).toEqual(['c-staging']);
+    expect(Object.keys(base[1]!)).not.toContain('password');
+    expect(base[1]?.state).toBe('degraded');
+    expect(base[1]?.lastError?.retryable).toBe(true);
   });
 });

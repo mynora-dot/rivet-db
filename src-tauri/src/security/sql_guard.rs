@@ -1208,8 +1208,10 @@ fn analyze_truncate(index: usize, tokens: &[Token]) -> Result<StatementAnalysis,
 
 fn analyze_drop(index: usize, tokens: &[Token]) -> Result<StatementAnalysis, SqlGuardError> {
     let mut i = 1usize;
-    // Skip object kind (TABLE, INDEX, VIEW, SCHEMA, DATABASE, TRIGGER, etc.)
-    if word_at(tokens, i).is_some() {
+    // Skip object kind (TABLE, VIEW, MATERIALIZED VIEW, INDEX, SCHEMA, DATABASE, TRIGGER, FUNCTION, PROCEDURE, etc.)
+    if word_at(tokens, i) == Some("MATERIALIZED") && word_at(tokens, i + 1) == Some("VIEW") {
+        i += 2;
+    } else if word_at(tokens, i).is_some() {
         i += 1;
     } else {
         return Err(SqlGuardError::ParseFailed(
@@ -1358,4 +1360,676 @@ fn hash_normalized_statements(stmts: &[&[Token]]) -> String {
         }
     }
     format!("fnv1a64:{hash:016x}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SqlDiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlDiagnostic {
+    pub severity: SqlDiagnosticSeverity,
+    pub code: String,
+    pub message: String,
+    pub from_utf16: usize,
+    pub to_utf16: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlStatementSpan {
+    pub index: usize,
+    pub sql: String,
+    pub from_utf16: usize,
+    pub to_utf16: usize,
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlConsoleStatement {
+    pub index: usize,
+    pub sql: String,
+    pub from_utf16: usize,
+    pub to_utf16: usize,
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub kind: StatementKind,
+    pub is_write: bool,
+    pub is_ddl: bool,
+    pub has_where: bool,
+    pub is_dangerous: bool,
+    pub target_objects: Vec<QualifiedName>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlAnalyzeResponse {
+    pub dialect: SqlDialect,
+    pub statements: Vec<SqlConsoleStatement>,
+    pub all_read_only: bool,
+    pub can_execute_multi_readonly: bool,
+    pub requires_confirmation: bool,
+    pub normalized_sql_hash: String,
+    pub diagnostics: Vec<SqlDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlSpanError {
+    pub message: String,
+    pub from_utf16: usize,
+    pub to_utf16: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+fn byte_offset_to_utf16_and_line_col(sql: &str, target_byte: usize) -> (usize, usize, usize) {
+    let clamped = target_byte.min(sql.len());
+    let mut utf16 = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (idx, ch) in sql.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        utf16 += ch.len_utf16();
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (utf16, line, col)
+}
+
+/// Splits a SQL script into individual statements with exact UTF-16 & line/column spans,
+/// honoring dialect comments, string literals, PG dollar-quoted strings, quoted identifiers,
+/// and parenthesis nesting. Fails closed on unterminated literals/comments or mismatched parens.
+pub fn split_sql_statements_with_spans(
+    dialect: SqlDialect,
+    sql: &str,
+) -> Result<Vec<SqlStatementSpan>, SqlSpanError> {
+    let mut spans = Vec::new();
+    let mut chars_iter = sql.char_indices().peekable();
+    let mut pos_chars: Vec<(usize, char)> = Vec::new();
+    while let Some(pair) = chars_iter.next() {
+        pos_chars.push(pair);
+    }
+    let len = pos_chars.len();
+    let mut i = 0usize;
+    let mut stmt_start_byte: Option<usize> = None;
+    let mut stmt_end_byte: usize = 0;
+    let mut paren_depth: i32 = 0;
+    let mut last_open_paren_byte: usize = 0;
+
+    let make_err = |byte_start: usize, byte_end: usize, msg: String| -> SqlSpanError {
+        let (from_utf16, line, col) = byte_offset_to_utf16_and_line_col(sql, byte_start);
+        let (to_utf16, _, _) = byte_offset_to_utf16_and_line_col(sql, byte_end.max(byte_start));
+        SqlSpanError {
+            message: msg,
+            from_utf16,
+            to_utf16: to_utf16.max(from_utf16),
+            line,
+            col,
+        }
+    };
+
+    let push_span = |spans: &mut Vec<SqlStatementSpan>, start_b: usize, end_b: usize| {
+        if end_b <= start_b || end_b > sql.len() {
+            return;
+        }
+        let raw_slice = &sql[start_b..end_b];
+        let trimmed = raw_slice.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lead_ws = raw_slice.len() - raw_slice.trim_start().len();
+        let actual_start = start_b + lead_ws;
+        let actual_end = actual_start + trimmed.len();
+        let (from_utf16, start_line, start_col) =
+            byte_offset_to_utf16_and_line_col(sql, actual_start);
+        let (to_utf16, end_line, end_col) = byte_offset_to_utf16_and_line_col(sql, actual_end);
+        spans.push(SqlStatementSpan {
+            index: spans.len(),
+            sql: trimmed.to_string(),
+            from_utf16,
+            to_utf16,
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+        });
+    };
+
+    while i < len {
+        let (b_idx, c) = pos_chars[i];
+        let next_b = b_idx + c.len_utf8();
+
+        if c.is_whitespace() || c == '\u{FEFF}' {
+            i += 1;
+            continue;
+        }
+
+        // Line comment --
+        if c == '-' && i + 1 < len && pos_chars[i + 1].1 == '-' {
+            i += 2;
+            while i < len && pos_chars[i].1 != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // MySQL # line comment
+        if c == '#' && dialect == SqlDialect::Mysql {
+            i += 1;
+            while i < len && pos_chars[i].1 != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment /* ... */
+        if c == '/' && i + 1 < len && pos_chars[i + 1].1 == '*' {
+            if dialect == SqlDialect::Mysql && i + 2 < len && pos_chars[i + 2].1 == '!' {
+                return Err(make_err(
+                    b_idx,
+                    (b_idx + 3).min(sql.len()),
+                    "MySQL executable conditional comments (/*! ... */) are rejected".into(),
+                ));
+            }
+            let start_com = b_idx;
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if dialect == SqlDialect::Postgres
+                    && pos_chars[i].1 == '/'
+                    && i + 1 < len
+                    && pos_chars[i + 1].1 == '*'
+                {
+                    depth += 1;
+                    i += 2;
+                } else if pos_chars[i].1 == '*' && i + 1 < len && pos_chars[i + 1].1 == '/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return Err(make_err(
+                    start_com,
+                    sql.len(),
+                    "unterminated block comment".into(),
+                ));
+            }
+            continue;
+        }
+
+        if stmt_start_byte.is_none() && c != ';' {
+            stmt_start_byte = Some(b_idx);
+        }
+
+        // PG dollar-quoted string
+        if c == '$' && dialect == SqlDialect::Postgres {
+            let plain_chars: Vec<char> = pos_chars[i..].iter().map(|(_, ch)| *ch).collect();
+            if let Some((rel_tag_end, tag)) = parse_dollar_tag(&plain_chars, 0) {
+                let start_dq = b_idx;
+                i += rel_tag_end;
+                let mut closed = false;
+                while i < len {
+                    if pos_chars[i].1 == '$' {
+                        let rem: Vec<char> = pos_chars[i..].iter().map(|(_, ch)| *ch).collect();
+                        if let Some((rel_close, close_tag)) = parse_dollar_tag(&rem, 0) {
+                            if close_tag == tag {
+                                i += rel_close;
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(make_err(
+                        start_dq,
+                        sql.len(),
+                        "unterminated PostgreSQL dollar-quoted string".into(),
+                    ));
+                }
+                stmt_end_byte = if i < len { pos_chars[i].0 } else { sql.len() };
+                continue;
+            }
+        }
+
+        // Single-quoted string literal
+        if c == '\''
+            || (dialect == SqlDialect::Postgres
+                && (c == 'e' || c == 'E')
+                && i + 1 < len
+                && pos_chars[i + 1].1 == '\'')
+        {
+            let start_q = b_idx;
+            let backslash_escape = dialect == SqlDialect::Mysql || c == 'e' || c == 'E';
+            if c == 'e' || c == 'E' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            let mut closed = false;
+            while i < len {
+                let ch = pos_chars[i].1;
+                if backslash_escape && ch == '\\' {
+                    if i + 1 >= len {
+                        return Err(make_err(
+                            start_q,
+                            sql.len(),
+                            "unterminated escape sequence in string literal".into(),
+                        ));
+                    }
+                    i += 2;
+                    continue;
+                }
+                if ch == '\'' {
+                    if i + 1 < len && pos_chars[i + 1].1 == '\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(make_err(
+                    start_q,
+                    sql.len(),
+                    "unterminated single-quoted string literal".into(),
+                ));
+            }
+            stmt_end_byte = if i < len { pos_chars[i].0 } else { sql.len() };
+            continue;
+        }
+
+        // Quoted identifiers: "..." or `...`
+        if c == '"' || c == '`' {
+            if c == '`' && dialect == SqlDialect::Postgres {
+                return Err(make_err(
+                    b_idx,
+                    next_b,
+                    "unexpected backtick in PostgreSQL dialect".into(),
+                ));
+            }
+            let quote = c;
+            let start_id = b_idx;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if pos_chars[i].1 == quote {
+                    if i + 1 < len && pos_chars[i + 1].1 == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(make_err(
+                    start_id,
+                    sql.len(),
+                    format!("unterminated {quote}-quoted identifier"),
+                ));
+            }
+            stmt_end_byte = if i < len { pos_chars[i].0 } else { sql.len() };
+            continue;
+        }
+
+        // SQLite bracket identifier [...]
+        if c == '[' && dialect == SqlDialect::Sqlite {
+            let start_br = b_idx;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if pos_chars[i].1 == ']' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(make_err(
+                    start_br,
+                    sql.len(),
+                    "unterminated bracket identifier".into(),
+                ));
+            }
+            stmt_end_byte = if i < len { pos_chars[i].0 } else { sql.len() };
+            continue;
+        }
+
+        match c {
+            '(' => {
+                if paren_depth == 0 {
+                    last_open_paren_byte = b_idx;
+                }
+                paren_depth += 1;
+                stmt_end_byte = next_b;
+            }
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(make_err(
+                        b_idx,
+                        next_b,
+                        "unmatched closing parenthesis".into(),
+                    ));
+                }
+                stmt_end_byte = next_b;
+            }
+            ';' if paren_depth == 0 => {
+                if let Some(sb) = stmt_start_byte.take() {
+                    push_span(&mut spans, sb, stmt_end_byte);
+                }
+            }
+            _ => {
+                stmt_end_byte = next_b;
+            }
+        }
+        i += 1;
+    }
+
+    if paren_depth > 0 {
+        return Err(make_err(
+            last_open_paren_byte,
+            (last_open_paren_byte + 1).min(sql.len()),
+            "unclosed opening parenthesis".into(),
+        ));
+    }
+
+    if let Some(sb) = stmt_start_byte.take() {
+        push_span(&mut spans, sb, stmt_end_byte);
+    }
+
+    Ok(spans)
+}
+
+/// Authoritative Rust SQL console analyzer powering CodeMirror diagnostics, multi-statement
+/// read-only execution planning, and write/danger badges without ever weakening `DefaultSqlGuard`.
+pub fn analyze_sql_for_console(
+    dialect: SqlDialect,
+    sql: &str,
+    connection_read_only: bool,
+) -> SqlAnalyzeResponse {
+    if sql.trim().is_empty() {
+        return SqlAnalyzeResponse {
+            dialect,
+            statements: Vec::new(),
+            all_read_only: true,
+            can_execute_multi_readonly: false,
+            requires_confirmation: false,
+            normalized_sql_hash: String::new(),
+            diagnostics: Vec::new(),
+        };
+    }
+
+    let spans = match split_sql_statements_with_spans(dialect, sql) {
+        Ok(s) => s,
+        Err(span_err) => {
+            return SqlAnalyzeResponse {
+                dialect,
+                statements: Vec::new(),
+                all_read_only: false,
+                can_execute_multi_readonly: false,
+                requires_confirmation: false,
+                normalized_sql_hash: String::new(),
+                diagnostics: vec![SqlDiagnostic {
+                    severity: SqlDiagnosticSeverity::Error,
+                    code: "SQL_PARSE_FAILED".into(),
+                    message: span_err.message,
+                    from_utf16: span_err.from_utf16,
+                    to_utf16: span_err.to_utf16.max(span_err.from_utf16 + 1),
+                    line: span_err.line,
+                    col: span_err.col,
+                }],
+            };
+        }
+    };
+
+    let mut statements = Vec::with_capacity(spans.len());
+    let mut diagnostics = Vec::new();
+    let mut all_read_only = true;
+    let mut requires_confirmation = false;
+    let mut has_parse_error = false;
+
+    for span in &spans {
+        match DefaultSqlGuard.analyze(SqlGuardRequest {
+            dialect,
+            sql: &span.sql,
+            mode: SqlExecutionMode::Ddl,
+            allow_multi_statement: false,
+        }) {
+            Ok(analysis) => {
+                if let Some(stmt) = analysis.statements.first() {
+                    if stmt.is_write || stmt.is_ddl {
+                        all_read_only = false;
+                        if connection_read_only {
+                            diagnostics.push(SqlDiagnostic {
+                                severity: SqlDiagnosticSeverity::Warning,
+                                code: "SQL_WRITE_BLOCKED".into(),
+                                message: format!(
+                                    "当前连接处于只读保护（{}），执行写入/DDL 前需解锁 WriteCapability",
+                                    stmt.summary
+                                ),
+                                from_utf16: span.from_utf16,
+                                to_utf16: span.to_utf16,
+                                line: span.start_line,
+                                col: span.start_col,
+                            });
+                        }
+                    }
+                    if stmt.is_dangerous {
+                        requires_confirmation = true;
+                        diagnostics.push(SqlDiagnostic {
+                            severity: SqlDiagnosticSeverity::Warning,
+                            code: "DANGEROUS_SQL_CONFIRMATION_REQUIRED".into(),
+                            message: format!("高危语句（{}）：执行前需要输入目标对象名确认", stmt.summary),
+                            from_utf16: span.from_utf16,
+                            to_utf16: span.to_utf16,
+                            line: span.start_line,
+                            col: span.start_col,
+                        });
+                    }
+                    statements.push(SqlConsoleStatement {
+                        index: span.index,
+                        sql: span.sql.clone(),
+                        from_utf16: span.from_utf16,
+                        to_utf16: span.to_utf16,
+                        start_line: span.start_line,
+                        start_col: span.start_col,
+                        end_line: span.end_line,
+                        end_col: span.end_col,
+                        kind: stmt.kind,
+                        is_write: stmt.is_write,
+                        is_ddl: stmt.is_ddl,
+                        has_where: stmt.has_where,
+                        is_dangerous: stmt.is_dangerous,
+                        target_objects: stmt.target_objects.clone(),
+                        summary: stmt.summary.clone(),
+                    });
+                }
+            }
+            Err(err) => {
+                has_parse_error = true;
+                all_read_only = false;
+                diagnostics.push(SqlDiagnostic {
+                    severity: SqlDiagnosticSeverity::Error,
+                    code: match err {
+                        SqlGuardError::InvalidSql(_) => "INVALID_SQL",
+                        SqlGuardError::ParseFailed(_) => "SQL_PARSE_FAILED",
+                        SqlGuardError::MultiStatementBlocked { .. } => "MULTI_STATEMENT_BLOCKED",
+                        SqlGuardError::WriteBlocked { .. } => "SQL_WRITE_BLOCKED",
+                        SqlGuardError::DangerousConfirmationRequired { .. } => {
+                            "DANGEROUS_SQL_CONFIRMATION_REQUIRED"
+                        }
+                    }
+                    .into(),
+                    message: err.to_string(),
+                    from_utf16: span.from_utf16,
+                    to_utf16: span.to_utf16,
+                    line: span.start_line,
+                    col: span.start_col,
+                });
+            }
+        }
+    }
+
+    if spans.len() > 1 && !all_read_only && !has_parse_error {
+        if let Some(first_write) = statements.iter().find(|s| s.is_write || s.is_ddl) {
+            diagnostics.push(SqlDiagnostic {
+                severity: SqlDiagnosticSeverity::Error,
+                code: "MULTI_STATEMENT_BLOCKED".into(),
+                message: "含写入或 DDL 的多语句脚本禁止批量执行；请选中单条写语句单独执行".into(),
+                from_utf16: first_write.from_utf16,
+                to_utf16: first_write.to_utf16,
+                line: first_write.start_line,
+                col: first_write.start_col,
+            });
+        }
+    }
+
+    let normalized_sql_hash = DefaultSqlGuard
+        .analyze(SqlGuardRequest {
+            dialect,
+            sql,
+            mode: SqlExecutionMode::Ddl,
+            allow_multi_statement: true,
+        })
+        .map(|a| a.normalized_sql_hash)
+        .unwrap_or_default();
+
+    let can_execute_multi_readonly = !has_parse_error && !statements.is_empty() && all_read_only;
+
+    SqlAnalyzeResponse {
+        dialect,
+        statements,
+        all_read_only: !has_parse_error && all_read_only,
+        can_execute_multi_readonly,
+        requires_confirmation,
+        normalized_sql_hash,
+        diagnostics,
+    }
+}
+
+/// Rust-side SQL literal redactor so persisted query history NEVER stores raw string/number PII.
+/// Returns `(sql_redacted, statement_hash)`.
+pub fn redact_sql_literals(dialect: SqlDialect, sql: &str) -> (String, String) {
+    let chars: Vec<char> = sql.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(sql.len());
+
+    while i < len {
+        let c = chars[i];
+        // Line comment --
+        if c == '-' && i + 1 < len && chars[i + 1] == '-' {
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // MySQL # comment
+        if c == '#' && dialect == SqlDialect::Mysql {
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if c == '/' && i + 1 < len && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // PG dollar string
+        if c == '$' && dialect == SqlDialect::Postgres {
+            if let Some((tag_end, tag)) = parse_dollar_tag(&chars, i) {
+                i = tag_end;
+                while i < len {
+                    if chars[i] == '$' {
+                        if let Some((close_end, close_tag)) = parse_dollar_tag(&chars, i) {
+                            if close_tag == tag {
+                                i = close_end;
+                                break;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                out.push_str("'?'");
+                continue;
+            }
+        }
+        // Single-quoted string literal
+        if c == '\'' {
+            let backslash_escape = dialect == SqlDialect::Mysql;
+            i = consume_single_quoted(&chars, i, backslash_escape).unwrap_or(len);
+            out.push_str("'?'");
+            continue;
+        }
+        // Numeric literal
+        if c.is_ascii_digit() {
+            let prev_is_ident = out
+                .chars()
+                .last()
+                .map(|p| p.is_ascii_alphanumeric() || p == '_' || p == '$')
+                .unwrap_or(false);
+            if !prev_is_ident {
+                while i < len && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == '_') {
+                    i += 1;
+                }
+                out.push('?');
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+
+    let normalized = out
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(';')
+        .trim()
+        .to_string();
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let prime: u64 = 0x0000_0100_0000_01b3;
+    for b in normalized.to_ascii_uppercase().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(prime);
+    }
+    let statement_hash = format!("fnv1a64:{hash:016x}");
+    (normalized, statement_hash)
 }

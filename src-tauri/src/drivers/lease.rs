@@ -1,3 +1,4 @@
+use crate::api::connection::{ConnectionDiagnostic, ProxyConfig, SshConfig, TlsConfig};
 use crate::api::protocol_v1::{ApiError, ErrorCode};
 use crate::drivers::{
     BackendIdentity, ConnectionGeneration, ConnectionLease, DriverConnectionConfig, EngineDriver,
@@ -43,22 +44,86 @@ pub struct ConnectionSummary {
     pub name: Option<String>,
     pub engine: crate::drivers::EngineKind,
     pub environment: Environment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub sort_order: i64,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub database: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_schema: Option<String>,
     pub username: Option<String>,
     pub read_only: bool,
+    #[serde(default)]
+    pub use_tls: bool,
+    #[serde(default)]
+    pub tls: TlsConfig,
+    #[serde(default)]
+    pub ssh: SshConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<ConnectionDiagnostic>,
     pub generation: u64,
     pub state: ConnectionState,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionOrgMetadata {
+    pub group_name: Option<String>,
+    pub favorite: bool,
+    pub sort_order: i64,
+    pub last_connected_at: Option<String>,
 }
 
 pub struct ConnectionEntry {
     pub name: Option<String>,
     pub config: DriverConnectionConfig,
     pub environment: Environment,
+    pub group_name: Option<String>,
+    pub favorite: bool,
+    pub sort_order: i64,
+    pub last_connected_at: Option<String>,
+    pub last_error: Option<ConnectionDiagnostic>,
     pub generation: AtomicU64,
     pub state: ConnectionState,
-    pub driver: Arc<EngineDriver>,
+    pub driver: Option<Arc<EngineDriver>>,
+}
+
+impl ConnectionEntry {
+    fn to_summary(&self) -> ConnectionSummary {
+        ConnectionSummary {
+            conn_id: self.config.conn_id.clone(),
+            name: self.name.clone(),
+            engine: self.config.engine,
+            environment: self.environment,
+            group_name: self.group_name.clone(),
+            favorite: self.favorite,
+            sort_order: self.sort_order,
+            host: self.config.host.clone(),
+            port: self.config.port,
+            database: self.config.database.clone(),
+            default_schema: self.config.default_schema.clone(),
+            username: self.config.username.clone(),
+            read_only: self.config.read_only,
+            use_tls: self.config.tls.enabled,
+            tls: self.config.tls.clone(),
+            ssh: self.config.ssh.clone(),
+            proxy: self.config.proxy.clone(),
+            has_password: self.config.credential_ref.is_some(),
+            last_connected_at: self.last_connected_at.clone(),
+            last_error: self.last_error.clone(),
+            generation: self.generation.load(Ordering::SeqCst),
+            state: self.state,
+        }
+    }
 }
 
 pub type RevokeHook = Arc<dyn Fn(&str, ConnectionGeneration, RevokeReason) + Send + Sync>;
@@ -101,19 +166,47 @@ impl ConnectionRegistry {
         environment: Environment,
         driver: Arc<EngineDriver>,
     ) -> Result<ConnectionLease, ApiError> {
+        self.register_with_metadata(
+            config,
+            environment,
+            None,
+            ConnectionOrgMetadata::default(),
+            ConnectionState::Ready,
+            None,
+            Some(driver),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_with_metadata(
+        &self,
+        config: DriverConnectionConfig,
+        environment: Environment,
+        name: Option<String>,
+        org: ConnectionOrgMetadata,
+        state: ConnectionState,
+        last_error: Option<ConnectionDiagnostic>,
+        driver: Option<Arc<EngineDriver>>,
+    ) -> Result<ConnectionLease, ApiError> {
         if config.conn_id.trim().is_empty() {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
                 "conn_id must not be empty",
             ));
         }
-        let conn_id = config.conn_id.clone();
+        let safe_config = config.sanitized();
+        let conn_id = safe_config.conn_id.clone();
         let entry = ConnectionEntry {
-            name: None,
-            config,
+            name,
+            config: safe_config,
             environment,
+            group_name: org.group_name,
+            favorite: org.favorite,
+            sort_order: org.sort_order,
+            last_connected_at: org.last_connected_at,
+            last_error,
             generation: AtomicU64::new(1),
-            state: ConnectionState::Ready,
+            state,
             driver,
         };
         self.entries.lock().unwrap().insert(conn_id.clone(), entry);
@@ -129,25 +222,77 @@ impl ConnectionRegistry {
         }
     }
 
+    pub fn set_connection_state(
+        &self,
+        conn_id: &str,
+        state: ConnectionState,
+        last_error: Option<ConnectionDiagnostic>,
+    ) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(conn_id) {
+            entry.state = state;
+            entry.last_error = last_error;
+        }
+    }
+
+    pub fn set_last_connected_at(&self, conn_id: &str, ts: String) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(conn_id) {
+            entry.last_connected_at = Some(ts);
+        }
+    }
+
+    pub fn update_org_metadata(
+        &self,
+        conn_id: &str,
+        group_name: Option<String>,
+        favorite: bool,
+        sort_order: Option<i64>,
+    ) -> Result<ConnectionSummary, ApiError> {
+        let mut map = self.entries.lock().unwrap();
+        let entry = map.get_mut(conn_id).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::ConnectionClosed,
+                format!("connection '{conn_id}' is not registered"),
+            )
+        })?;
+        entry.group_name = group_name;
+        entry.favorite = favorite;
+        if let Some(order) = sort_order {
+            entry.sort_order = order;
+        }
+        Ok(entry.to_summary())
+    }
+
+    pub fn apply_sort_orders(&self, ordered_ids: &[String]) {
+        let mut map = self.entries.lock().unwrap();
+        for (idx, cid) in ordered_ids.iter().enumerate() {
+            if let Some(entry) = map.get_mut(cid) {
+                entry.sort_order = idx as i64;
+            }
+        }
+    }
+
+    pub fn get_summary(&self, conn_id: &str) -> Result<ConnectionSummary, ApiError> {
+        let map = self.entries.lock().unwrap();
+        map.get(conn_id)
+            .map(ConnectionEntry::to_summary)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ConnectionClosed,
+                    format!("connection '{conn_id}' is not registered"),
+                )
+            })
+    }
+
     pub fn list_connections(&self) -> Vec<ConnectionSummary> {
         let map = self.entries.lock().unwrap();
-        let mut out: Vec<ConnectionSummary> = map
-            .values()
-            .map(|e| ConnectionSummary {
-                conn_id: e.config.conn_id.clone(),
-                name: e.name.clone(),
-                engine: e.config.engine,
-                environment: e.environment,
-                host: e.config.host.clone(),
-                port: e.config.port,
-                database: e.config.database.clone(),
-                username: e.config.username.clone(),
-                read_only: e.config.read_only,
-                generation: e.generation.load(Ordering::SeqCst),
-                state: e.state,
-            })
-            .collect();
-        out.sort_by(|a, b| a.conn_id.cmp(&b.conn_id));
+        let mut out: Vec<ConnectionSummary> = map.values().map(ConnectionEntry::to_summary).collect();
+        out.sort_by(|a, b| {
+            b.favorite
+                .cmp(&a.favorite)
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+                .then_with(|| a.name.as_deref().unwrap_or(&a.conn_id).cmp(b.name.as_deref().unwrap_or(&b.conn_id)))
+                .then_with(|| a.conn_id.cmp(&b.conn_id))
+        });
         out
     }
 
@@ -226,7 +371,14 @@ impl ConnectionRegistry {
                 ),
             ));
         }
-        Ok(Arc::clone(&entry.driver))
+        entry.driver.clone().ok_or_else(|| {
+            let msg = entry
+                .last_error
+                .as_ref()
+                .map(|d| d.detail.clone())
+                .unwrap_or_else(|| format!("connection '{}' is {:?}", lease.conn_id, entry.state));
+            ApiError::new(ErrorCode::ConnectionFailed, msg)
+        })
     }
 
     pub fn lease_query(
@@ -280,14 +432,16 @@ impl ConnectionRegistry {
             (
                 ConnectionGeneration(prev),
                 ConnectionGeneration(prev + 1),
-                Arc::clone(&entry.driver),
+                entry.driver.clone(),
             )
         };
 
         // R2-14: Fire revocation hooks FIRST while the remote driver pool still accepts `old_gen`
         // for `pg_cancel_backend` / `KILL QUERY`, then advance the driver's pool generation!
         self.notify_revoke(conn_id, old_gen, RevokeReason::StaleGeneration);
-        driver.sync_generation(conn_id, new_gen.0);
+        if let Some(drv) = driver {
+            drv.sync_generation(conn_id, new_gen.0);
+        }
         Ok(new_gen)
     }
 
@@ -302,6 +456,7 @@ impl ConnectionRegistry {
             })?;
             let prev = entry.generation.fetch_add(1, Ordering::SeqCst);
             entry.state = ConnectionState::Closed;
+            entry.driver = None;
             ConnectionGeneration(prev)
         };
 
@@ -309,8 +464,10 @@ impl ConnectionRegistry {
         Ok(old_gen)
     }
 
-    /// Replaces a registered connection's configuration, environment, display name, and live driver,
-    /// atomically bumping `conn_generation` and revoking all tasks/capabilities bound to the old generation.
+    /// Replaces or recovers a registered connection's configuration, environment, display name,
+    /// organization metadata, and live driver. Atomically bumps `conn_generation` and revokes
+    /// all tasks/capabilities bound to the old generation.
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_connection(
         &self,
         conn_id: &str,
@@ -319,7 +476,29 @@ impl ConnectionRegistry {
         config: DriverConnectionConfig,
         environment: Environment,
         new_driver: Arc<EngineDriver>,
-    ) -> Result<(Arc<EngineDriver>, ConnectionLease, ConnectionLease), ApiError> {
+    ) -> Result<(Option<Arc<EngineDriver>>, ConnectionLease, ConnectionLease), ApiError> {
+        self.replace_connection_with_org(
+            conn_id,
+            Some(expected_generation),
+            name,
+            config,
+            environment,
+            None,
+            new_driver,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_connection_with_org(
+        &self,
+        conn_id: &str,
+        expected_generation: Option<u64>,
+        name: Option<String>,
+        config: DriverConnectionConfig,
+        environment: Environment,
+        org: Option<ConnectionOrgMetadata>,
+        new_driver: Arc<EngineDriver>,
+    ) -> Result<(Option<Arc<EngineDriver>>, ConnectionLease, ConnectionLease), ApiError> {
         let (old_driver, old_gen, new_gen) = {
             let mut map = self.entries.lock().unwrap();
             let entry = map.get_mut(conn_id).ok_or_else(|| {
@@ -329,21 +508,32 @@ impl ConnectionRegistry {
                 )
             })?;
             let cur = entry.generation.load(Ordering::SeqCst);
-            if cur != expected_generation {
-                return Err(ApiError::new(
-                    ErrorCode::StaleGeneration,
-                    format!(
-                        "stale connection generation {expected_generation} (current {cur}) for '{conn_id}'"
-                    ),
-                ));
+            if let Some(exp) = expected_generation {
+                if cur != exp {
+                    return Err(ApiError::new(
+                        ErrorCode::StaleGeneration,
+                        format!(
+                            "stale connection generation {exp} (current {cur}) for '{conn_id}'"
+                        ),
+                    ));
+                }
             }
             let next_gen = cur + 1;
             entry.generation.store(next_gen, Ordering::SeqCst);
-            let prev_driver = std::mem::replace(&mut entry.driver, Arc::clone(&new_driver));
+            let prev_driver = std::mem::replace(&mut entry.driver, Some(Arc::clone(&new_driver)));
             entry.name = name;
-            entry.config = config;
+            entry.config = config.sanitized();
             entry.environment = environment;
+            if let Some(o) = org {
+                entry.group_name = o.group_name;
+                entry.favorite = o.favorite;
+                entry.sort_order = o.sort_order;
+                if o.last_connected_at.is_some() {
+                    entry.last_connected_at = o.last_connected_at;
+                }
+            }
             entry.state = ConnectionState::Ready;
+            entry.last_error = None;
             (
                 prev_driver,
                 ConnectionGeneration(cur),
@@ -367,7 +557,7 @@ impl ConnectionRegistry {
     }
 
     /// Removes a connection entry completely and fires revocation hooks.
-    pub fn remove(&self, conn_id: &str) -> Result<(Arc<EngineDriver>, ConnectionLease), ApiError> {
+    pub fn remove(&self, conn_id: &str) -> Result<(Option<Arc<EngineDriver>>, ConnectionLease), ApiError> {
         let removed = {
             let mut map = self.entries.lock().unwrap();
             map.remove(conn_id)

@@ -120,6 +120,7 @@ async fn pg_cancel_rejects_closed_lease_and_runs_live_cancel_when_url_provided()
             credential_ref: None,
             ephemeral_uri: Some(pg_url),
             read_only: true,
+                ..Default::default()
         })
         .await
         .expect("connect live PG");

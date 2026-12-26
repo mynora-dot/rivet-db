@@ -1,15 +1,20 @@
+use crate::api::connection::{
+    validate_schema_identifier, CatalogDiscoveryResponse, TlsMode,
+};
 use crate::api::protocol_v1::{ApiError, ErrorCode, FloatSpecial, ValueEnvelopeV2};
-use crate::api::schema::compute_stable_schema_hash;
+use crate::api::schema::compute_full_schema_hash;
 use crate::drivers::cancel::{
     compute_pg_backend_fingerprint, verify_pg_cancel_target, CancelResult, PgBackendTarget,
     PgObservedBackend,
 };
 use crate::drivers::error::{redact_connection_error, DriverError};
+use crate::drivers::tunnel::{establish_tunnel, ActiveTunnel};
 use crate::drivers::value::{bind_decimal, parse_int64_text};
 use crate::drivers::{
     BackendIdentity, ColumnMeta, ConnectionGeneration, ConnectionLease, DriverCapabilities,
-    DriverConnectionConfig, DriverFuture, EngineKind, PingInfo, QueryLease, RivetDriver,
-    SchemaSnapshot, TableMeta,
+    DriverConnectionConfig, DriverFuture, EngineKind, ForeignKeyMeta, IndexMeta, PingInfo,
+    QueryLease, RivetDriver, RoutineKind, RoutineMeta, SchemaObjectDetail, SchemaObjectKind,
+    SchemaObjectListResponse, SchemaSnapshot, TableMeta, TriggerMeta, ViewMeta,
 };
 use crate::security::keyring::{CredentialKind, CredentialRef, CredentialStore, SecretBytes};
 use crate::security::sql_guard::{
@@ -21,7 +26,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::pool::PoolConnection;
-use sqlx::postgres::{PgPoolOptions, PgRow, Postgres};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode, Postgres};
 use sqlx::{Column, Connection as SqlxConnection, PgPool, Row, TypeInfo, ValueRef};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -33,6 +38,7 @@ struct PgPoolPair {
     query_pool: PgPool,
     /// Dedicated control pool reserved strictly for fixed `pg_cancel_backend` verification SQL.
     control_pool: PgPool,
+    tunnel: Option<ActiveTunnel>,
 }
 
 /// Dedicated physical PostgreSQL query session pinning ONE `PoolConnection<Postgres>`
@@ -173,6 +179,15 @@ impl PostgresDriver {
             .unwrap()
             .get(conn_id)
             .map(|p| p.query_pool.clone())
+    }
+
+    /// Returns a cloned `control_pool` handle for activity monitoring and safe backend cancellation.
+    pub fn control_pool(&self, conn_id: &str) -> Option<PgPool> {
+        self.pools
+            .lock()
+            .unwrap()
+            .get(conn_id)
+            .map(|p| p.control_pool.clone())
     }
 
     /// Returns whether an isolated `control_pool` exists alongside `query_pool`.
@@ -444,6 +459,615 @@ impl PostgresDriver {
             }
         }
     }
+    /// Lists databases and user schemas on the live PostgreSQL connection.
+    pub async fn discover_catalog(
+        &self,
+        lease: &ConnectionLease,
+    ) -> Result<CatalogDiscoveryResponse, DriverError> {
+        let (pool, _) = self.resolve_pools(lease)?;
+        let current_database: Option<String> = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+        let current_schema: Option<String> = sqlx::query_scalar("SELECT current_schema()::text")
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?
+            .flatten();
+        let databases: Vec<String> = sqlx::query_scalar(
+            "SELECT datname::text FROM pg_database WHERE datistemplate = false ORDER BY datname",
+        )
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+        let schemas: Vec<String> = sqlx::query_scalar(
+            "SELECT schema_name::text FROM information_schema.schemata
+             WHERE schema_name NOT IN ('pg_catalog', 'information_schema')
+               AND schema_name NOT LIKE 'pg_toast%'
+               AND schema_name NOT LIKE 'pg_temp%'
+             ORDER BY schema_name",
+        )
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+        Ok(CatalogDiscoveryResponse {
+            engine: EngineKind::Postgres,
+            current_database,
+            current_schema,
+            databases,
+            schemas,
+        })
+    }
+
+    pub async fn list_objects(
+        &self,
+        lease: &ConnectionLease,
+        schema: Option<&str>,
+        kind: SchemaObjectKind,
+    ) -> Result<SchemaObjectListResponse, DriverError> {
+        let (pool, _) = self.resolve_pools(lease)?;
+        let filter_schema = schema.map(str::trim).filter(|s| !s.is_empty());
+        let mut resp = SchemaObjectListResponse {
+            conn_id: lease.conn_id.clone(),
+            generation: lease.generation.0,
+            schema: filter_schema.map(str::to_string),
+            kind,
+            tables: Vec::new(),
+            views: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+            routines: Vec::new(),
+        };
+        match kind {
+            SchemaObjectKind::Table => {
+                resp.tables = collect_pg_tables(&pool, filter_schema).await?;
+            }
+            SchemaObjectKind::View => {
+                resp.views = collect_pg_views(&pool, filter_schema).await?;
+            }
+            SchemaObjectKind::Index => {
+                resp.indexes = collect_pg_indexes(&pool, filter_schema).await?;
+            }
+            SchemaObjectKind::Trigger => {
+                resp.triggers = collect_pg_triggers(&pool, filter_schema).await?;
+            }
+            SchemaObjectKind::Function => {
+                resp.routines = collect_pg_routines(&pool, filter_schema)
+                    .await?
+                    .into_iter()
+                    .filter(|r| r.kind == RoutineKind::Function)
+                    .collect();
+            }
+            SchemaObjectKind::Procedure => {
+                resp.routines = collect_pg_routines(&pool, filter_schema)
+                    .await?
+                    .into_iter()
+                    .filter(|r| r.kind == RoutineKind::Procedure)
+                    .collect();
+            }
+        }
+        Ok(resp)
+    }
+
+    pub async fn object_detail(
+        &self,
+        lease: &ConnectionLease,
+        schema: Option<&str>,
+        kind: SchemaObjectKind,
+        name: &str,
+        table_name: Option<&str>,
+    ) -> Result<SchemaObjectDetail, DriverError> {
+        let (pool, _) = self.resolve_pools(lease)?;
+        let filter_schema = schema.map(str::trim).filter(|s| !s.is_empty());
+        match kind {
+            SchemaObjectKind::Table => {
+                let tables = collect_pg_tables(&pool, filter_schema).await?;
+                let tbl = tables
+                    .into_iter()
+                    .find(|t| t.name == name)
+                    .ok_or_else(|| DriverError::InvalidRequest(format!("table '{name}' not found")))?;
+                let ddl = synthesize_pg_table_ddl(&tbl);
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: tbl.schema.clone(),
+                    name: tbl.name.clone(),
+                    table_name: Some(tbl.name.clone()),
+                    ddl_sql: ddl,
+                    table: Some(tbl),
+                    view: None,
+                    index: None,
+                    trigger: None,
+                    routine: None,
+                })
+            }
+            SchemaObjectKind::View => {
+                let views = collect_pg_views(&pool, filter_schema).await?;
+                let v = views
+                    .into_iter()
+                    .find(|v| v.name == name)
+                    .ok_or_else(|| DriverError::InvalidRequest(format!("view '{name}' not found")))?;
+                let kw = if v.is_materialized { "MATERIALIZED VIEW" } else { "VIEW" };
+                let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+                let qual = match v.schema.as_deref() {
+                    Some(sc) => format!("{}.{}", q(sc), q(&v.name)),
+                    None => q(&v.name),
+                };
+                let body = v.definition_sql.clone().unwrap_or_default();
+                let ddl = if body.trim_start().to_ascii_uppercase().starts_with("CREATE ") {
+                    body
+                } else {
+                    format!("CREATE {kw} {qual} AS\n{}", body.trim())
+                };
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: v.schema.clone(),
+                    name: v.name.clone(),
+                    table_name: None,
+                    ddl_sql: ddl,
+                    table: None,
+                    view: Some(v),
+                    index: None,
+                    trigger: None,
+                    routine: None,
+                })
+            }
+            SchemaObjectKind::Index => {
+                let indexes = collect_pg_indexes(&pool, filter_schema).await?;
+                let idx = indexes
+                    .into_iter()
+                    .find(|i| {
+                        i.name == name
+                            && table_name.is_none_or(|t| t.is_empty() || i.table_name == t)
+                    })
+                    .ok_or_else(|| DriverError::InvalidRequest(format!("index '{name}' not found")))?;
+                let ddl = idx.definition_sql.clone().unwrap_or_default();
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: idx.schema.clone(),
+                    name: idx.name.clone(),
+                    table_name: Some(idx.table_name.clone()),
+                    ddl_sql: ddl,
+                    table: None,
+                    view: None,
+                    index: Some(idx),
+                    trigger: None,
+                    routine: None,
+                })
+            }
+            SchemaObjectKind::Trigger => {
+                let triggers = collect_pg_triggers(&pool, filter_schema).await?;
+                let tr = triggers
+                    .into_iter()
+                    .find(|t| {
+                        t.name == name
+                            && table_name.is_none_or(|tn| tn.is_empty() || t.table_name == tn)
+                    })
+                    .ok_or_else(|| {
+                        DriverError::InvalidRequest(format!("trigger '{name}' not found"))
+                    })?;
+                let ddl = tr.definition_sql.clone().unwrap_or_default();
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: tr.schema.clone(),
+                    name: tr.name.clone(),
+                    table_name: Some(tr.table_name.clone()),
+                    ddl_sql: ddl,
+                    table: None,
+                    view: None,
+                    index: None,
+                    trigger: Some(tr),
+                    routine: None,
+                })
+            }
+            SchemaObjectKind::Function | SchemaObjectKind::Procedure => {
+                let want_kind = if kind == SchemaObjectKind::Procedure {
+                    RoutineKind::Procedure
+                } else {
+                    RoutineKind::Function
+                };
+                let routines = collect_pg_routines(&pool, filter_schema).await?;
+                let r = routines
+                    .into_iter()
+                    .find(|r| r.name == name && r.kind == want_kind)
+                    .ok_or_else(|| {
+                        DriverError::InvalidRequest(format!("routine '{name}' not found"))
+                    })?;
+                let ddl = r.definition_sql.clone().unwrap_or_default();
+                Ok(SchemaObjectDetail {
+                    conn_id: lease.conn_id.clone(),
+                    generation: lease.generation.0,
+                    kind,
+                    schema: r.schema.clone(),
+                    name: r.name.clone(),
+                    table_name: None,
+                    ddl_sql: ddl,
+                    table: None,
+                    view: None,
+                    index: None,
+                    trigger: None,
+                    routine: Some(r),
+                })
+            }
+        }
+    }
+}
+
+async fn collect_pg_schemas(pool: &PgPool) -> Result<Vec<String>, DriverError> {
+    sqlx::query_scalar(
+        "SELECT schema_name::text FROM information_schema.schemata
+         WHERE schema_name NOT IN ('pg_catalog', 'information_schema')
+           AND schema_name NOT LIKE 'pg_toast%'
+           AND schema_name NOT LIKE 'pg_temp%'
+         ORDER BY schema_name",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))
+}
+
+async fn collect_pg_tables(
+    pool: &PgPool,
+    filter_schema: Option<&str>,
+) -> Result<Vec<TableMeta>, DriverError> {
+    let pk_rows = sqlx::query(
+        "SELECT kcu.table_schema::text, kcu.table_name::text, kcu.column_name::text
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu
+           ON tc.constraint_name = kcu.constraint_name
+          AND tc.table_schema = kcu.table_schema
+         WHERE tc.constraint_type = 'PRIMARY KEY'
+           AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
+           AND ($1::text IS NULL OR tc.table_schema = $1)",
+    )
+    .bind(filter_schema)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut pk_set: HashSet<(String, String, String)> = HashSet::new();
+    for row in pk_rows {
+        let s: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let t: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let c: String = row.try_get(2).map_err(|e| DriverError::Internal(e.to_string()))?;
+        pk_set.insert((s, t, c));
+    }
+
+    let fk_rows = sqlx::query(
+        "SELECT kcu.table_schema::text, kcu.table_name::text, kcu.column_name::text,
+                ccu.table_name::text, ccu.column_name::text,
+                rc.update_rule::text, rc.delete_rule::text, kcu.ordinal_position::bigint
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu
+           ON tc.constraint_name = kcu.constraint_name
+          AND tc.table_schema = kcu.table_schema
+         JOIN information_schema.referential_constraints rc
+           ON tc.constraint_name = rc.constraint_name
+          AND tc.table_schema = rc.constraint_schema
+         JOIN information_schema.constraint_column_usage ccu
+           ON ccu.constraint_name = tc.constraint_name
+          AND ccu.constraint_schema = tc.table_schema
+         WHERE tc.constraint_type = 'FOREIGN KEY'
+           AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
+           AND ($1::text IS NULL OR tc.table_schema = $1)
+         ORDER BY kcu.table_schema, kcu.table_name, kcu.ordinal_position",
+    )
+    .bind(filter_schema)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut fks_by_table: HashMap<(String, String), Vec<ForeignKeyMeta>> = HashMap::new();
+    for row in fk_rows {
+        let s: String = match row.try_get(0) { Ok(v) => v, Err(_) => continue };
+        let t: String = match row.try_get(1) { Ok(v) => v, Err(_) => continue };
+        let fc: String = match row.try_get(2) { Ok(v) => v, Err(_) => continue };
+        let tt: String = match row.try_get(3) { Ok(v) => v, Err(_) => continue };
+        let tc: String = match row.try_get(4) { Ok(v) => v, Err(_) => continue };
+        let upd: Option<String> = row.try_get(5).ok();
+        let del: Option<String> = row.try_get(6).ok();
+        let ord: i64 = row.try_get(7).unwrap_or(0);
+        fks_by_table
+            .entry((s, t))
+            .or_default()
+            .push(ForeignKeyMeta {
+                from_column: fc,
+                to_table: tt,
+                to_column: tc,
+                constraint_id: None,
+                seq: ord,
+                on_update: upd.filter(|x| x != "NO ACTION"),
+                on_delete: del.filter(|x| x != "NO ACTION"),
+            });
+    }
+
+    let col_rows = sqlx::query(
+        "SELECT c.table_schema::text,
+                c.table_name::text,
+                c.column_name::text,
+                c.udt_name::text,
+                (c.is_nullable = 'YES') AS nullable
+         FROM information_schema.columns c
+         JOIN information_schema.tables t
+           ON c.table_schema = t.table_schema
+          AND c.table_name = t.table_name
+         WHERE t.table_type = 'BASE TABLE'
+           AND c.table_schema NOT IN ('pg_catalog', 'information_schema')
+           AND ($1::text IS NULL OR c.table_schema = $1)
+         ORDER BY c.table_schema, c.table_name, c.ordinal_position",
+    )
+    .bind(filter_schema)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut grouped: BTreeMap<(String, String), Vec<ColumnMeta>> = BTreeMap::new();
+    for row in col_rows {
+        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let table: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let col_name: String = row.try_get(2).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let data_type: String = row.try_get(3).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let nullable: bool = row.try_get(4).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let is_primary_key = pk_set.contains(&(schema.clone(), table.clone(), col_name.clone()));
+
+        grouped
+            .entry((schema, table))
+            .or_default()
+            .push(ColumnMeta {
+                name: col_name,
+                data_type,
+                nullable,
+                is_primary_key,
+            });
+    }
+
+    Ok(grouped
+        .into_iter()
+        .map(|((schema, name), columns)| {
+            let fks = fks_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+            TableMeta {
+                schema: Some(schema),
+                name,
+                columns,
+                foreign_keys: fks,
+                row_count_estimate: None,
+            }
+        })
+        .collect())
+}
+
+async fn collect_pg_views(
+    pool: &PgPool,
+    filter_schema: Option<&str>,
+) -> Result<Vec<ViewMeta>, DriverError> {
+    let view_rows = sqlx::query(
+        "SELECT table_schema::text, table_name::text, view_definition::text, false AS is_mat
+         FROM information_schema.views
+         WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+           AND ($1::text IS NULL OR table_schema = $1)
+         UNION ALL
+         SELECT schemaname::text, matviewname::text, definition::text, true AS is_mat
+         FROM pg_matviews
+         WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+           AND ($1::text IS NULL OR schemaname = $1)
+         ORDER BY 1, 2",
+    )
+    .bind(filter_schema)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut out = Vec::with_capacity(view_rows.len());
+    for row in view_rows {
+        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let name: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let def: Option<String> = row.try_get(2).ok();
+        let is_materialized: bool = row.try_get(3).unwrap_or(false);
+        out.push(ViewMeta {
+            schema: Some(schema),
+            name,
+            columns: Vec::new(),
+            definition_sql: def,
+            is_materialized,
+        });
+    }
+    Ok(out)
+}
+
+async fn collect_pg_indexes(
+    pool: &PgPool,
+    filter_schema: Option<&str>,
+) -> Result<Vec<IndexMeta>, DriverError> {
+    let rows = sqlx::query(
+        "SELECT n.nspname::text,
+                c.relname::text AS index_name,
+                t.relname::text AS table_name,
+                i.indisunique,
+                i.indisprimary,
+                am.amname::text AS method,
+                pg_get_indexdef(i.indexrelid)::text AS index_def
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         JOIN pg_class t ON t.oid = i.indrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_am am ON am.oid = c.relam
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND n.nspname NOT LIKE 'pg_toast%'
+           AND ($1::text IS NULL OR n.nspname = $1)
+         ORDER BY n.nspname, t.relname, c.relname",
+    )
+    .bind(filter_schema)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let name: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let table_name: String = row.try_get(2).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let unique: bool = row.try_get(3).unwrap_or(false);
+        let is_primary: bool = row.try_get(4).unwrap_or(false);
+        let method: Option<String> = row.try_get(5).ok();
+        let definition_sql: Option<String> = row.try_get(6).ok();
+        out.push(IndexMeta {
+            schema: Some(schema),
+            name,
+            table_name,
+            columns: Vec::new(),
+            unique,
+            is_primary,
+            method,
+            definition_sql,
+        });
+    }
+    Ok(out)
+}
+
+async fn collect_pg_triggers(
+    pool: &PgPool,
+    filter_schema: Option<&str>,
+) -> Result<Vec<TriggerMeta>, DriverError> {
+    let rows = sqlx::query(
+        "SELECT n.nspname::text,
+                tr.tgname::text,
+                tbl.relname::text,
+                pg_get_triggerdef(tr.oid, true)::text
+         FROM pg_trigger tr
+         JOIN pg_class tbl ON tbl.oid = tr.tgrelid
+         JOIN pg_namespace n ON n.oid = tbl.relnamespace
+         WHERE NOT tr.tgisinternal
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND ($1::text IS NULL OR n.nspname = $1)
+         ORDER BY n.nspname, tbl.relname, tr.tgname",
+    )
+    .bind(filter_schema)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let name: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let table_name: String = row.try_get(2).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let definition_sql: Option<String> = row.try_get(3).ok();
+        let upper = definition_sql.as_deref().unwrap_or("").to_ascii_uppercase();
+        let timing = if upper.contains(" INSTEAD OF ") {
+            Some("INSTEAD OF".into())
+        } else if upper.contains(" BEFORE ") {
+            Some("BEFORE".into())
+        } else if upper.contains(" AFTER ") {
+            Some("AFTER".into())
+        } else {
+            None
+        };
+        let mut events = Vec::new();
+        for ev in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"] {
+            if upper.contains(&format!(" {ev} ")) {
+                events.push(ev.to_string());
+            }
+        }
+        out.push(TriggerMeta {
+            schema: Some(schema),
+            name,
+            table_name,
+            timing,
+            events,
+            definition_sql,
+        });
+    }
+    Ok(out)
+}
+
+async fn collect_pg_routines(
+    pool: &PgPool,
+    filter_schema: Option<&str>,
+) -> Result<Vec<RoutineMeta>, DriverError> {
+    let rows = sqlx::query(
+        "SELECT n.nspname::text,
+                p.proname::text,
+                p.prokind::text,
+                l.lanname::text,
+                pg_get_function_result(p.oid)::text,
+                pg_get_function_identity_arguments(p.oid)::text,
+                CASE WHEN l.lanname = 'internal' THEN NULL ELSE pg_get_functiondef(p.oid)::text END
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         JOIN pg_language l ON l.oid = p.prolang
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND n.nspname NOT LIKE 'pg_toast%'
+           AND p.prokind IN ('f', 'p')
+           AND ($1::text IS NULL OR n.nspname = $1)
+         ORDER BY n.nspname, p.proname",
+    )
+    .bind(filter_schema)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let name: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let prokind: String = row.try_get(2).unwrap_or_else(|_| "f".into());
+        let language: Option<String> = row.try_get(3).ok();
+        let return_type: Option<String> = row.try_get(4).ok();
+        let arguments: Option<String> = row.try_get(5).ok();
+        let definition_sql: Option<String> = row.try_get(6).ok();
+        out.push(RoutineMeta {
+            schema: Some(schema),
+            name,
+            kind: if prokind == "p" {
+                RoutineKind::Procedure
+            } else {
+                RoutineKind::Function
+            },
+            language,
+            return_type,
+            arguments,
+            definition_sql,
+        });
+    }
+    Ok(out)
+}
+
+fn synthesize_pg_table_ddl(tbl: &TableMeta) -> String {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let qual = match tbl.schema.as_deref() {
+        Some(sc) => format!("{}.{}", q(sc), q(&tbl.name)),
+        None => q(&tbl.name),
+    };
+    let pks: Vec<String> = tbl
+        .columns
+        .iter()
+        .filter(|c| c.is_primary_key)
+        .map(|c| q(&c.name))
+        .collect();
+    let mut lines: Vec<String> = tbl
+        .columns
+        .iter()
+        .map(|c| {
+            let mut s = format!("  {} {}", q(&c.name), c.data_type);
+            if !c.nullable {
+                s.push_str(" NOT NULL");
+            }
+            s
+        })
+        .collect();
+    if !pks.is_empty() {
+        lines.push(format!("  PRIMARY KEY ({})", pks.join(", ")));
+    }
+    format!("CREATE TABLE {qual} (\n{}\n);", lines.join(",\n"))
 }
 
 impl RivetDriver for PostgresDriver {
@@ -466,30 +1090,144 @@ impl RivetDriver for PostgresDriver {
 
     fn connect(&self, cfg: DriverConnectionConfig) -> DriverFuture<'_, ConnectionLease> {
         Box::pin(async move {
-            let uri = cfg.ephemeral_uri.clone().ok_or_else(|| {
-                DriverError::InvalidRequest(
-                    "PostgreSQL connect requires resolved credentials (ephemeral_uri)".into(),
+            let has_custom_tls = cfg.tls.ca_cert_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || cfg.tls.client_cert_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || cfg.tls.client_key_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || cfg.resolved_secrets.tls_client_key_pem.is_some()
+                || matches!(cfg.tls.mode, TlsMode::VerifyCa | TlsMode::VerifyFull);
+            let needs_tunnel = cfg.ssh.enabled || cfg.proxy.enabled;
+            let use_options = has_custom_tls
+                || needs_tunnel
+                || cfg.default_schema.is_some()
+                || cfg.ephemeral_uri.is_none();
+
+            let (query_pool, control_pool, tunnel) = if !use_options {
+                let uri = cfg.ephemeral_uri.clone().ok_or_else(|| {
+                    DriverError::InvalidRequest(
+                        "PostgreSQL connect requires resolved credentials (ephemeral_uri)".into(),
+                    )
+                })?;
+                let qp = PgPoolOptions::new()
+                    .max_connections(4)
+                    .acquire_timeout(Duration::from_secs(8))
+                    .connect(&uri)
+                    .await
+                    .map_err(|e| {
+                        DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
+                    })?;
+                let cp = PgPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(8))
+                    .connect(&uri)
+                    .await
+                    .map_err(|e| {
+                        DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
+                    })?;
+                (qp, cp, None)
+            } else {
+                cfg.tls
+                    .validate()
+                    .map_err(|e| DriverError::TlsConfigInvalid(e.message))?;
+                let target_host = cfg
+                    .host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .ok_or_else(|| {
+                        DriverError::InvalidRequest(
+                            "host is required for PostgreSQL connections".into(),
+                        )
+                    })?;
+                let target_port = cfg.port.unwrap_or(5432);
+
+                let tunnel = establish_tunnel(
+                    &cfg.ssh,
+                    &cfg.proxy,
+                    cfg.resolved_secrets.ssh_password.as_ref(),
+                    cfg.resolved_secrets.ssh_private_key_pem.as_ref(),
+                    cfg.resolved_secrets.ssh_passphrase.as_ref(),
+                    cfg.resolved_secrets.proxy_password.as_ref(),
+                    target_host,
+                    target_port,
                 )
-            })?;
+                .await?;
 
-            let query_pool = PgPoolOptions::new()
-                .max_connections(4)
-                .acquire_timeout(Duration::from_secs(8))
-                .connect(&uri)
-                .await
-                .map_err(|e| {
-                    DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
-                })?;
+                let (dial_host, dial_port) = match tunnel.as_ref() {
+                    Some(t) => ("127.0.0.1", t.local_port()),
+                    None => (target_host, target_port),
+                };
 
-            // Separate minimal control pool reserved exclusively for `pg_cancel_backend`
-            let control_pool = PgPoolOptions::new()
-                .max_connections(1)
-                .acquire_timeout(Duration::from_secs(8))
-                .connect(&uri)
-                .await
-                .map_err(|e| {
-                    DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
-                })?;
+                let ssl_mode = match cfg.tls.mode {
+                    TlsMode::Disable if cfg.tls.enabled => PgSslMode::Require,
+                    TlsMode::Disable => PgSslMode::Disable,
+                    TlsMode::Prefer => PgSslMode::Prefer,
+                    TlsMode::Require => PgSslMode::Require,
+                    TlsMode::VerifyCa => PgSslMode::VerifyCa,
+                    TlsMode::VerifyFull => PgSslMode::VerifyFull,
+                };
+
+                let mut opts = PgConnectOptions::new()
+                    .host(dial_host)
+                    .port(dial_port)
+                    .database(&cfg.database)
+                    .ssl_mode(ssl_mode);
+
+                if let Some(ref u) = cfg.username {
+                    if !u.trim().is_empty() {
+                        opts = opts.username(u.trim());
+                    }
+                }
+                if let Some(ref pwd) = cfg.resolved_secrets.db_password {
+                    if let Ok(s) = std::str::from_utf8(pwd.as_bytes()) {
+                        if !s.is_empty() {
+                            opts = opts.password(s);
+                        }
+                    }
+                }
+                if let Some(ref ca) = cfg.tls.ca_cert_path {
+                    if !ca.trim().is_empty() {
+                        opts = opts.ssl_root_cert(ca.trim());
+                    }
+                }
+                if let Some(ref cert) = cfg.tls.client_cert_path {
+                    if !cert.trim().is_empty() {
+                        opts = opts.ssl_client_cert(cert.trim());
+                    }
+                }
+                if let Some(ref key_pem) = cfg.resolved_secrets.tls_client_key_pem {
+                    opts = opts.ssl_client_key_from_pem(key_pem.as_bytes());
+                } else if let Some(ref kp) = cfg.tls.client_key_path {
+                    if !kp.trim().is_empty() {
+                        opts = opts.ssl_client_key(kp.trim());
+                    }
+                }
+                if let Some(ref schema) = cfg.default_schema {
+                    let trimmed = schema.trim();
+                    if !trimmed.is_empty() {
+                        let valid_schema = validate_schema_identifier(trimmed)
+                            .map_err(|e| DriverError::InvalidRequest(e.message))?;
+                        opts = opts.options([("search_path", valid_schema)]);
+                    }
+                }
+
+                let qp = PgPoolOptions::new()
+                    .max_connections(4)
+                    .acquire_timeout(Duration::from_secs(8))
+                    .connect_with(opts.clone())
+                    .await
+                    .map_err(|e| {
+                        DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
+                    })?;
+                let cp = PgPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(8))
+                    .connect_with(opts)
+                    .await
+                    .map_err(|e| {
+                        DriverError::ConnectionFailed(redact_connection_error(&e.to_string()))
+                    })?;
+                (qp, cp, tunnel)
+            };
 
             let next_gen = {
                 let mut map = self.pools.lock().unwrap();
@@ -503,6 +1241,7 @@ impl RivetDriver for PostgresDriver {
                         generation: next_gen,
                         query_pool,
                         control_pool,
+                        tunnel,
                     },
                 );
                 next_gen
@@ -538,102 +1277,30 @@ impl RivetDriver for PostgresDriver {
     fn schema_snapshot(&self, lease: ConnectionLease) -> DriverFuture<'_, SchemaSnapshot> {
         Box::pin(async move {
             let (pool, _) = self.resolve_pools(&lease)?;
-
-            // 1. Fetch primary key columns for all user schemas
-            let pk_rows = sqlx::query(
-                "SELECT kcu.table_schema::text, kcu.table_name::text, kcu.column_name::text
-                 FROM information_schema.table_constraints tc
-                 JOIN information_schema.key_column_usage kcu
-                   ON tc.constraint_name = kcu.constraint_name
-                  AND tc.table_schema = kcu.table_schema
-                 WHERE tc.constraint_type = 'PRIMARY KEY'
-                   AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')",
-            )
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
-
-            let mut pk_set: HashSet<(String, String, String)> = HashSet::new();
-            for row in pk_rows {
-                let s: String = row
-                    .try_get(0)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let t: String = row
-                    .try_get(1)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let c: String = row
-                    .try_get(2)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                pk_set.insert((s, t, c));
-            }
-
-            // 2. Fetch all user tables & columns in deterministic order
-            let col_rows = sqlx::query(
-                "SELECT c.table_schema::text,
-                        c.table_name::text,
-                        c.column_name::text,
-                        c.udt_name::text,
-                        (c.is_nullable = 'YES') AS nullable
-                 FROM information_schema.columns c
-                 JOIN information_schema.tables t
-                   ON c.table_schema = t.table_schema
-                  AND c.table_name = t.table_name
-                 WHERE t.table_type IN ('BASE TABLE', 'VIEW')
-                   AND c.table_schema NOT IN ('pg_catalog', 'information_schema')
-                 ORDER BY c.table_schema, c.table_name, c.ordinal_position",
-            )
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
-
-            let mut grouped: BTreeMap<(String, String), Vec<ColumnMeta>> = BTreeMap::new();
-            for row in col_rows {
-                let schema: String = row
-                    .try_get(0)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let table: String = row
-                    .try_get(1)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let col_name: String = row
-                    .try_get(2)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let data_type: String = row
-                    .try_get(3)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let nullable: bool = row
-                    .try_get(4)
-                    .map_err(|e| DriverError::Internal(e.to_string()))?;
-                let is_primary_key =
-                    pk_set.contains(&(schema.clone(), table.clone(), col_name.clone()));
-
-                grouped
-                    .entry((schema, table))
-                    .or_default()
-                    .push(ColumnMeta {
-                        name: col_name,
-                        data_type,
-                        nullable,
-                        is_primary_key,
-                    });
-            }
-
-            let tables: Vec<TableMeta> = grouped
-                .into_iter()
-                .map(|((schema, name), columns)| TableMeta {
-                    schema: Some(schema),
-                    name,
-                    columns,
-                    foreign_keys: vec![],
-                    row_count_estimate: None,
-                })
-                .collect();
-
-            let schema_hash = compute_stable_schema_hash(EngineKind::Postgres, &tables);
+            let schemas = collect_pg_schemas(&pool).await.unwrap_or_default();
+            let tables = collect_pg_tables(&pool, None).await?;
+            let views = collect_pg_views(&pool, None).await.unwrap_or_default();
+            let indexes = collect_pg_indexes(&pool, None).await.unwrap_or_default();
+            let triggers = collect_pg_triggers(&pool, None).await.unwrap_or_default();
+            let routines = collect_pg_routines(&pool, None).await.unwrap_or_default();
+            let schema_hash = compute_full_schema_hash(
+                EngineKind::Postgres,
+                &tables,
+                &views,
+                &indexes,
+                &triggers,
+                &routines,
+            );
             Ok(SchemaSnapshot {
                 conn_id: lease.conn_id,
                 generation: lease.generation.0,
                 schema_hash,
+                schemas,
                 tables,
+                views,
+                indexes,
+                triggers,
+                routines,
             })
         })
     }
@@ -653,9 +1320,12 @@ impl RivetDriver for PostgresDriver {
                     None => None,
                 }
             };
-            if let Some(p) = pair {
+            if let Some(mut p) = pair {
                 p.query_pool.close().await;
                 p.control_pool.close().await;
+                if let Some(mut t) = p.tunnel.take() {
+                    t.shutdown();
+                }
             }
             Ok(())
         })
@@ -1125,6 +1795,9 @@ pub fn save_pg_connection_with_refs(
         engine: EngineKind::Postgres,
         environment,
         group_name: None,
+        default_schema: None,
+        favorite: false,
+        sort_order: 0,
         host: Some(host),
         port: Some(port),
         database_name: database,
@@ -1132,6 +1805,7 @@ pub fn save_pg_connection_with_refs(
         credential_ref,
         tls_config_json,
         ssh_config_json,
+        proxy_config_json: "{}".into(),
         readonly_default,
     })
     .map_err(ApiError::from)

@@ -49,6 +49,7 @@ export interface CommandPaletteProps {
   onOpenSchemaDiff: () => void;
   onOpenAiAssistant: () => void;
   onOpenRedisWorkbench: () => void;
+  onOpenOpsWorkbench: () => void;
   onOpenSpikePanel: () => void;
   onClose: () => void;
 }
@@ -73,6 +74,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenSchemaDiff,
   onOpenAiAssistant,
   onOpenRedisWorkbench,
+  onOpenOpsWorkbench,
   onOpenSpikePanel,
   onClose,
 }) => {
@@ -159,6 +161,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         onSelect: onToggleTheme,
       },
       {
+        id: 'cmd-ops-workbench',
+        group: '外观与诊断',
+        label: '打开运维与安全中心（备份 / 恢复 / 活动监控 / 审计 / PII）',
+        icon: <IconActivity size={14} />,
+        keywords: 'ops backup restore audit activity monitor pii 备份 恢复 监控 审计 脱敏',
+        onSelect: onOpenOpsWorkbench,
+      },
+      {
         id: 'cmd-spike',
         group: '外观与诊断',
         label: '打开 Spike 1 流式背压诊断面板',
@@ -222,6 +232,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onNewSqlTab,
     onOpenAiAssistant,
     onOpenErDiagram,
+    onOpenOpsWorkbench,
     onOpenRedisWorkbench,
     onOpenSchemaDiff,
     onOpenSpikePanel,

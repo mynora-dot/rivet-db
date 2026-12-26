@@ -121,6 +121,7 @@ fn postgres_schema_hash_is_order_independent_and_lease_enforces_generation() {
                 credential_ref: Some("keyring://db-password/pg-prod-1".into()),
                 ephemeral_uri: None,
                 read_only: true,
+                ..Default::default()
             },
             driver,
         )
@@ -186,6 +187,7 @@ async fn postgres_high_precision_round_trip_fixture() {
             credential_ref: None,
             ephemeral_uri: Some(pg_url),
             read_only: false,
+                ..Default::default()
         })
         .await
         .expect("failed to connect to RIVET_TEST_PG_URL");

@@ -3,6 +3,7 @@ import {
   createInitialKeysetState,
   type KeysetPageState,
 } from '../grid/keyset';
+import type { FilterCombinator, GridFilterCondition } from '../grid/filters';
 import type { StagedInsertRow, StagedRowSnapshot } from '../grid/staging';
 import {
   cancelQueryV1,
@@ -30,7 +31,28 @@ import {
   type TaskView,
 } from './taskRegistry';
 
-export type TabKind = 'grid' | 'sql' | 'schema' | 'er' | 'diff' | 'redis' | 'spike1';
+export type TabKind = 'grid' | 'sql' | 'schema' | 'object' | 'er' | 'diff' | 'redis' | 'ops' | 'spike1';
+
+export type BatchCloseTabScope = 'other' | 'right' | 'left' | 'all';
+
+export function resolveBatchCloseTabIds(
+  tabs: ReadonlyArray<Pick<TabView, 'id'>>,
+  targetTabId: string,
+  scope: BatchCloseTabScope,
+): string[] {
+  if (scope === 'all') {
+    return tabs.map((t) => t.id);
+  }
+  const idx = tabs.findIndex((t) => t.id === targetTabId);
+  if (idx === -1) return [];
+  if (scope === 'other') {
+    return tabs.filter((t) => t.id !== targetTabId).map((t) => t.id);
+  }
+  if (scope === 'right') {
+    return tabs.slice(idx + 1).map((t) => t.id);
+  }
+  return tabs.slice(0, idx).map((t) => t.id);
+}
 
 export interface QueryResultSnapshot {
   columns: string[];
@@ -50,6 +72,10 @@ export interface GridTabState {
   filterCol: string;
   filterOp: GridFilterOp;
   filterVal: string;
+  filterConditions: GridFilterCondition[];
+  filterCombinator: FilterCombinator;
+  exactTotalRows: number | null;
+  lastLoadedAtMs: number | null;
   hasInitialized: boolean;
   stagedRows: Record<string, StagedRowSnapshot>;
   insertedRows: StagedInsertRow[];
@@ -63,10 +89,21 @@ export function createInitialGridTabState(): GridTabState {
     filterCol: '',
     filterOp: '=',
     filterVal: '',
+    filterConditions: [],
+    filterCombinator: 'AND',
+    exactTotalRows: null,
+    lastLoadedAtMs: null,
     hasInitialized: false,
     stagedRows: {},
     insertedRows: [],
   };
+}
+
+export interface TabObjectMeta {
+  kind: 'table' | 'view' | 'index' | 'trigger' | 'function' | 'procedure';
+  schema?: string | null;
+  name: string;
+  tableName?: string | null;
 }
 
 export interface TabView {
@@ -76,6 +113,7 @@ export interface TabView {
   connId: string;
   tableName?: string;
   schemaMode?: 'create' | 'alter';
+  objectMeta?: TabObjectMeta;
   sqlText: string;
   savedQueryId?: string;
   gridState?: GridTabState;
@@ -132,6 +170,7 @@ export interface WorkspaceStore {
     connId: string;
     tableName?: string;
     schemaMode?: 'create' | 'alter';
+    objectMeta?: TabObjectMeta;
     sqlText?: string;
     savedQueryId?: string;
   }): string;
@@ -141,6 +180,7 @@ export interface WorkspaceStore {
   setTabSavedQuery(tabId: string, savedQueryId: string | undefined, title?: string): void;
   updateTabGridState(tabId: string, updater: (prev: GridTabState) => GridTabState): void;
   closeTab(tabId: string): Promise<void>;
+  closeTabs(tabIds: string[], preferredActiveTabId?: string): Promise<void>;
 
   beginTaskStart(ownerId: string): boolean;
   endTaskStart(ownerId: string): void;
@@ -329,6 +369,7 @@ export function createWorkspaceStore(
         connId: input.connId,
         tableName: input.tableName,
         schemaMode: input.schemaMode,
+        objectMeta: input.objectMeta,
         sqlText: input.sqlText ?? 'SELECT 1;',
         savedQueryId: input.savedQueryId,
         gridState: input.kind === 'grid' ? createInitialGridTabState() : undefined,
@@ -456,6 +497,100 @@ export function createWorkspaceStore(
           delete nextById[tid];
         }
         delete nextByOwner[tabId];
+
+        return {
+          tabs: { tabs: remainingTabs, activeTabId: nextActive },
+          tasks: {
+            ...state.tasks,
+            byId: nextById,
+            byOwner: nextByOwner,
+          },
+        };
+      });
+    },
+
+    async closeTabs(tabIds, preferredActiveTabId) {
+      const targetIdSet = new Set(tabIds);
+      if (targetIdSet.size === 0) return;
+
+      const snapshot = get();
+      const taskIds = new Set<string>();
+      for (const tabId of targetIdSet) {
+        const ownedTaskIds = snapshot.tasks.byOwner[tabId] ?? [];
+        for (const tid of ownedTaskIds) taskIds.add(tid);
+      }
+      for (const tab of snapshot.tabs.tabs) {
+        if (targetIdSet.has(tab.id) && tab.activeTaskId) {
+          taskIds.add(tab.activeTaskId);
+        }
+      }
+
+      const toCancel: TaskView[] = [];
+      set((state) => {
+        const nextById = { ...state.tasks.byId };
+        const nextRetired = { ...state.tasks.retiredTaskIds };
+        const nextPending = { ...state.tasks.pendingOwners };
+        const nextClosed = { ...state.tasks.closedOwners };
+
+        for (const tabId of targetIdSet) {
+          delete nextPending[tabId];
+          nextClosed[tabId] = true;
+        }
+        for (const tid of taskIds) {
+          nextRetired[tid] = true;
+          const tv = nextById[tid];
+          if (tv) {
+            const marked: TaskView = { ...tv, disposing: true, status: 'Cancelling' };
+            nextById[tid] = marked;
+            toCancel.push(marked);
+          }
+        }
+        return {
+          tasks: {
+            ...state.tasks,
+            byId: nextById,
+            retiredTaskIds: nextRetired,
+            closedOwners: nextClosed,
+            pendingOwners: nextPending,
+          },
+        };
+      });
+
+      await Promise.allSettled(
+        toCancel.map((task) => cancelAdapter(task, `tab '${task.ownerId}' closed`)),
+      );
+
+      set((state) => {
+        const prevActiveIdx = state.tabs.tabs.findIndex((t) => t.id === state.tabs.activeTabId);
+        const remainingTabs = state.tabs.tabs.filter((t) => !targetIdSet.has(t.id));
+
+        let nextActive: string | null = null;
+        if (
+          state.tabs.activeTabId &&
+          remainingTabs.some((t) => t.id === state.tabs.activeTabId)
+        ) {
+          nextActive = state.tabs.activeTabId;
+        } else if (
+          preferredActiveTabId &&
+          remainingTabs.some((t) => t.id === preferredActiveTabId)
+        ) {
+          nextActive = preferredActiveTabId;
+        } else if (remainingTabs.length > 0) {
+          const fallbackIdx =
+            prevActiveIdx >= 0
+              ? Math.min(prevActiveIdx, remainingTabs.length - 1)
+              : remainingTabs.length - 1;
+          nextActive = remainingTabs[fallbackIdx]?.id ?? null;
+        }
+
+        const nextById = { ...state.tasks.byId };
+        const nextByOwner = { ...state.tasks.byOwner };
+        for (const tid of taskIds) {
+          delete nextById[tid];
+        }
+        for (const tabId of targetIdSet) {
+          delete nextByOwner[tabId];
+        }
 
         return {
           tabs: { tabs: remainingTabs, activeTabId: nextActive },
