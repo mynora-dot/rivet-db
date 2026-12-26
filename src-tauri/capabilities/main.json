@@ -74,6 +74,8 @@
     "allow-pii-rule-save",
     "allow-pii-rule-delete",
     "allow-activity-snapshot",
-    "allow-activity-cancel-session"
+    "allow-activity-cancel-session",
+    "allow-data-diff-preview",
+    "allow-data-sync-execute"
   ]
 }

@@ -371,6 +371,9 @@ pub fn run() {
             commands::ops::pii_rule_delete,
             commands::ops::activity_snapshot,
             commands::ops::activity_cancel_session,
+            // P1-Pro: Cross-table & cross-connection lossless Data Diff & atomic Data Sync
+            commands::data_sync::data_diff_preview,
+            commands::data_sync::data_sync_execute,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rivet Tauri application");

@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod connection;
+pub mod data_sync;
 pub mod grid;
 pub mod mutation;
 pub mod ops;

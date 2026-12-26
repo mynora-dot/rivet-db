@@ -49,3 +49,13 @@ commands.allow = ["activity_snapshot"]
 identifier = "allow-activity-cancel-session"
 description = "Allow cancelling a local Rivet task/transaction or verified remote database session"
 commands.allow = ["activity_cancel_session"]
+
+[[permission]]
+identifier = "allow-data-diff-preview"
+description = "Allow running lossless cross-table or cross-connection Data Diff preview under MaskingPolicy"
+commands.allow = ["data_diff_preview"]
+
+[[permission]]
+identifier = "allow-data-sync-execute"
+description = "Allow executing atomic transactional Data Sync or cross-connection table migration under WriteCapability and AEAD audit"
+commands.allow = ["data_sync_execute"]

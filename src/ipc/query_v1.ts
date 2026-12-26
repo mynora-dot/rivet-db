@@ -1575,3 +1575,95 @@ export async function cancelActivitySession(request: {
 }): Promise<ActivityCancelResponseDto> {
   return invoke<ActivityCancelResponseDto>('activity_cancel_session', { request });
 }
+
+// ============================================================================
+// P1-Pro: Cross-Table & Cross-Connection Data Diff / Sync DTOs and IPC Helpers
+// ============================================================================
+
+export interface ColumnMappingDto {
+  sourceColumn: string;
+  targetColumn: string;
+}
+
+export type DataDiffRowKindDto = 'insert' | 'update' | 'delete';
+
+export interface DataDiffSampleRowDto {
+  kind: DataDiffRowKindDto;
+  keyDisplay: string;
+  changedColumns: string[];
+  sourceValues?: ValueEnvelopeV2[] | null;
+  targetValues?: ValueEnvelopeV2[] | null;
+}
+
+export interface DataDiffPreviewResponseDto {
+  sourceEngine: 'sqlite' | 'mysql' | 'postgres';
+  targetEngine: 'sqlite' | 'mysql' | 'postgres';
+  keyColumns: string[];
+  mappedColumns: ColumnMappingDto[];
+  sourceRowCount: number;
+  targetRowCount: number;
+  insertCount: number;
+  updateCount: number;
+  deleteCount: number;
+  unchangedCount: number;
+  truncated: boolean;
+  samples: DataDiffSampleRowDto[];
+  targetRequiresWriteCapability: boolean;
+  sourceIsProd: boolean;
+  targetIsProd: boolean;
+  crossEnvMaskingRecommended: boolean;
+  confirmationTarget: string;
+  warnings: string[];
+}
+
+export type DataSyncModeDto = 'migrateAppend' | 'upsertSync' | 'fullMirror';
+
+export interface DataSyncExecuteResponseDto {
+  taskId: string;
+  mode: DataSyncModeDto;
+  inserted: number;
+  updated: number;
+  deleted: number;
+  skipped: number;
+  cancelled: boolean;
+  maskMode: 'masked' | 'unmaskedAuthorized';
+  auditId: string;
+  message: string;
+}
+
+export async function previewDataDiff(request: {
+  sourceConnId: string;
+  sourceGeneration: number;
+  sourceTable: { schema?: string | null; name: string };
+  targetConnId: string;
+  targetGeneration: number;
+  targetTable: { schema?: string | null; name: string };
+  ownerId: string;
+  keyColumns?: string[];
+  columnMappings?: ColumnMappingDto[];
+  maxRows?: number;
+  sampleLimit?: number;
+}): Promise<DataDiffPreviewResponseDto> {
+  return invoke<DataDiffPreviewResponseDto>('data_diff_preview', { request });
+}
+
+export async function executeDataSync(request: {
+  sourceConnId: string;
+  sourceGeneration: number;
+  sourceTable: { schema?: string | null; name: string };
+  targetConnId: string;
+  targetGeneration: number;
+  targetTable: { schema?: string | null; name: string };
+  ownerId: string;
+  mode: DataSyncModeDto;
+  keyColumns?: string[];
+  columnMappings?: ColumnMappingDto[];
+  truncateTargetFirst?: boolean;
+  maskMode?: 'masked' | 'unmaskedAuthorized';
+  sourceWriteCapability?: string | null;
+  targetWriteCapability?: string | null;
+  confirmedTargetName?: string | null;
+  maxRows?: number;
+}): Promise<DataSyncExecuteResponseDto> {
+  return invoke<DataSyncExecuteResponseDto>('data_sync_execute', { request });
+}

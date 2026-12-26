@@ -150,6 +150,7 @@ import { SchemaDesigner } from './schema/SchemaDesigner';
 import { extractDdlFailureRecovery, type DdlFailureRecoveryInfo } from './schema/types';
 import { SchemaDiffView } from './schema/SchemaDiffView';
 import { SqlConsole } from './sql/SqlConsole';
+import { groupSavedQueries } from './sql/savedQueries';
 import { resolveShortcutAction } from './sql/shortcuts';
 import {
   selectActiveTab,
@@ -2148,6 +2149,12 @@ function App() {
   } | null>(null);
   const [tableActionInput, setTableActionInput] = useState('');
   const [tableActionRunning, setTableActionRunning] = useState(false);
+  const [savedQuerySearch, setSavedQuerySearch] = useState('');
+  const [collapsedSavedFolders, setCollapsedSavedFolders] = useState<Record<string, boolean>>({});
+  const [editingSavedFolder, setEditingSavedFolder] = useState<{
+    query: SavedQueryDto;
+    folderInput: string;
+  } | null>(null);
   const tabbarRef = useRef<HTMLDivElement | null>(null);
   const transferSessionIdRef = useRef(0);
   const transferStageSeqRef = useRef(0);
@@ -4129,16 +4136,31 @@ function App() {
                   <span className="rv-sidebar-heading">已保存的查询</span>
                   <span className="rv-muted mono">{savedQueries.length}</span>
                 </div>
+                <div className="rv-search-box">
+                  <IconSearch size={12} />
+                  <input
+                    className="rv-search-input"
+                    placeholder="搜索标题、文件夹或 SQL..."
+                    value={savedQuerySearch}
+                    onChange={(e) => setSavedQuerySearch(e.target.value)}
+                  />
+                </div>
               </div>
               <div className="rv-sidebar-scroll">
-                {savedQueries.length === 0 ? (
-                  <div className="rv-grid-empty" style={{ padding: '24px 8px', fontSize: 12 }}>
-                    尚无已保存查询（可在 SQL 控制台点击「保存」）
-                  </div>
-                ) : (
-                  savedQueries.map((sq) => (
+                {(() => {
+                  const groupedSq = groupSavedQueries(savedQueries, savedQuerySearch);
+                  if (groupedSq.totalMatched === 0) {
+                    return (
+                      <div className="rv-grid-empty" style={{ padding: '24px 8px', fontSize: 12 }}>
+                        {savedQueries.length === 0
+                          ? '尚无已保存查询（可在 SQL 控制台点击「保存」）'
+                          : '无匹配的已保存查询'}
+                      </div>
+                    );
+                  }
+                  const renderSavedRow = (sq: SavedQueryDto, keyPrefix: string) => (
                     <div
-                      key={sq.id}
+                      key={`${keyPrefix}-${sq.id}`}
                       className="rv-history-item is-clickable"
                       onClick={() =>
                         openTab({
@@ -4152,40 +4174,179 @@ function App() {
                     >
                       <div
                         className="rv-history-meta"
-                        style={{ justifyContent: 'space-between', color: 'var(--text-primary)' }}
+                        style={{ justifyContent: 'space-between', color: 'var(--text-primary)', gap: 4 }}
                       >
-                        <strong className="rv-truncate" style={{ fontSize: 12 }}>
+                        <strong className="rv-truncate" style={{ fontSize: 12, flex: 1 }}>
                           {sq.title}
                         </strong>
-                        <button
-                          type="button"
-                          className="rv-icon-btn-xs"
-                          title="删除已保存查询"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void deleteSavedQuery(sq.id)
-                              .then(() => {
-                                toast.info(`已删除查询「${sq.title}」`);
-                                if (!isTauriRuntime) {
-      setSchemasByConnId({ 'sqlite-default': BROWSER_PREVIEW_SCHEMA });
-      setSecurityNotice('浏览器 UI 预览模式（完整数据库能力请通过 Tauri 桌面端启动）');
-      return;
-    }
-
-    void refreshSavedQueries();
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                          <button
+                            type="button"
+                            className="rv-icon-btn-xs"
+                            title={sq.pinned ? '取消置顶' : '置顶查询'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void saveNamedQuery({
+                                id: sq.id,
+                                connId: sq.connId ?? null,
+                                title: sq.title,
+                                sqlText: sq.sqlText,
+                                pinned: !sq.pinned,
                               })
-                              .catch((err) => toast.error(`删除失败: ${formatIpcError(err)}`));
-                          }}
-                        >
-                          <IconTrash size={11} />
-                        </button>
+                                .then(() => void refreshSavedQueries())
+                                .catch((err) => toast.error(`更新置顶失败: ${formatIpcError(err)}`));
+                            }}
+                          >
+                            <IconStar size={11} filled={sq.pinned} />
+                          </button>
+                          <button
+                            type="button"
+                            className="rv-icon-btn-xs"
+                            title="设置文件夹"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingSavedFolder({ query: sq, folderInput: sq.folder ?? '' });
+                            }}
+                          >
+                            <IconFolder size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="rv-icon-btn-xs"
+                            title="删除已保存查询"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void deleteSavedQuery(sq.id)
+                                .then(() => {
+                                  toast.info(`已删除查询「${sq.title}」`);
+                                  if (isTauriRuntime) {
+                                    void refreshSavedQueries();
+                                  }
+                                })
+                                .catch((err) => toast.error(`删除失败: ${formatIpcError(err)}`));
+                            }}
+                          >
+                            <IconTrash size={11} />
+                          </button>
+                        </div>
                       </div>
                       <div className="rv-history-sql mono rv-truncate" title={sq.sqlText}>
                         {sq.sqlText}
                       </div>
                     </div>
-                  ))
-                )}
+                  );
+
+                  return (
+                    <>
+                      {editingSavedFolder && (
+                        <form
+                          className="rv-ops-preview-box"
+                          style={{ margin: '6px 6px 10px' }}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const target = editingSavedFolder.query;
+                            const nextFolder = editingSavedFolder.folderInput.trim() || null;
+                            void saveNamedQuery({
+                              id: target.id,
+                              connId: target.connId ?? null,
+                              title: target.title,
+                              sqlText: target.sqlText,
+                              folder: nextFolder,
+                            })
+                              .then(() => {
+                                toast.success(
+                                  nextFolder
+                                    ? `已将「${target.title}」移入文件夹「${nextFolder}」`
+                                    : `已移出「${target.title}」的文件夹`,
+                                );
+                                setEditingSavedFolder(null);
+                                void refreshSavedQueries();
+                              })
+                              .catch((err) => toast.error(`更新文件夹失败: ${formatIpcError(err)}`));
+                          }}
+                        >
+                          <span style={{ fontSize: 11 }}>
+                            设置「{editingSavedFolder.query.title}」文件夹（留空移出）
+                          </span>
+                          <input
+                            type="text"
+                            className="rv-input"
+                            style={{ fontSize: 12 }}
+                            value={editingSavedFolder.folderInput}
+                            onChange={(e) =>
+                              setEditingSavedFolder((prev) =>
+                                prev ? { ...prev, folderInput: e.target.value } : null,
+                              )
+                            }
+                            placeholder="例如 运营报表 / 运维巡检"
+                            autoFocus
+                          />
+                          <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => setEditingSavedFolder(null)}
+                            >
+                              取消
+                            </button>
+                            <button type="submit" className="btn btn-sm btn-primary">
+                              保存
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {groupedSq.pinned.length > 0 && (
+                        <div className="rv-tree-category">
+                          <div className="rv-tree-category-header">
+                            <IconStar size={11} filled />
+                            <span>已置顶</span>
+                            <span className="mono">{groupedSq.pinned.length}</span>
+                          </div>
+                          {groupedSq.pinned.map((sq) => renderSavedRow(sq, 'pin'))}
+                        </div>
+                      )}
+
+                      {groupedSq.folders.map((folder) => {
+                        const collapsed =
+                          Boolean(collapsedSavedFolders[folder.name]) && !savedQuerySearch.trim();
+                        return (
+                          <div key={`sq-folder-${folder.name}`} className="rv-tree-category">
+                            <button
+                              type="button"
+                              className="rv-tree-category-header is-clickable"
+                              onClick={() =>
+                                setCollapsedSavedFolders((prev) => ({
+                                  ...prev,
+                                  [folder.name]: !prev[folder.name],
+                                }))
+                              }
+                            >
+                              {collapsed ? <IconFolder size={12} /> : <IconFolderOpen size={12} />}
+                              <span className="rv-truncate">{folder.name}</span>
+                              <span className="mono">{folder.items.length}</span>
+                            </button>
+                            {!collapsed &&
+                              folder.items.map((sq) => renderSavedRow(sq, `fld-${folder.name}`))}
+                          </div>
+                        );
+                      })}
+
+                      {groupedSq.unfiled.length > 0 && (
+                        <div className="rv-tree-category">
+                          {(groupedSq.pinned.length > 0 || groupedSq.folders.length > 0) && (
+                            <div className="rv-tree-category-header">
+                              <IconBookmark size={11} />
+                              <span>未分组</span>
+                              <span className="mono">{groupedSq.unfiled.length}</span>
+                            </div>
+                          )}
+                          {groupedSq.unfiled.map((sq) => renderSavedRow(sq, 'unfiled'))}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </>
           ) : (
@@ -4587,7 +4748,20 @@ function App() {
                 ownerId={activeTab.id}
                 schemaSnapshot={schemasByConnId[activeConn.id] ?? null}
                 capability={activeCap}
+                allConnections={Object.values(connectionsById)}
+                generationById={generationById}
+                schemasByConnId={schemasByConnId}
+                capabilityByConnId={capabilityByConnId}
                 onRequestUnlockProd={() => openModal('unlockProd')}
+                onRequestUnlockConnection={(targetConn, targetGen) => {
+                  setUnlockTargetOverride({
+                    connId: targetConn.id,
+                    connName: targetConn.name,
+                    generation: targetGen,
+                    ownerId: activeTab.id,
+                  });
+                  openModal('unlockProd');
+                }}
                 onSchemaChanged={() => {
                   void refreshSchemaForConn(activeConn.id, activeGen, true);
                 }}

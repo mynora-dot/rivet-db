@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { RestorePreviewResponseDto } from '../ipc/query_v1';
+import type {
+  DataDiffPreviewResponseDto,
+  RestorePreviewResponseDto,
+  SavedQueryDto,
+} from '../ipc/query_v1';
+import { groupSavedQueries } from '../sql/savedQueries';
 import type { TabView } from '../store/workspace';
 import {
   buildPersistedWorkspaceSnapshot,
+  evaluateDataSyncExecutionGate,
   evaluateRestoreExecutionGate,
   formatAuditActionLabel,
   formatAuditStatusLabel,
@@ -113,5 +119,104 @@ describe('P1 Ops Workbench safety gates & workspace persistence', () => {
     expect(restored).not.toBeNull();
     expect(restored!.tabs.map((t) => t.kind)).toEqual(['grid', 'ops']);
     expect(restored!.activeIndex).toBe(1);
+  });
+
+  it('enforces target PROD capability, PROD source unmasked capability, and mirror confirmation on Data Sync', () => {
+    const diff: DataDiffPreviewResponseDto = {
+      sourceEngine: 'sqlite',
+      targetEngine: 'sqlite',
+      keyColumns: ['id'],
+      mappedColumns: [{ sourceColumn: 'id', targetColumn: 'id' }],
+      sourceRowCount: 2,
+      targetRowCount: 2,
+      insertCount: 1,
+      updateCount: 1,
+      deleteCount: 1,
+      unchangedCount: 0,
+      truncated: false,
+      samples: [],
+      targetRequiresWriteCapability: true,
+      sourceIsProd: true,
+      targetIsProd: true,
+      crossEnvMaskingRecommended: false,
+      confirmationTarget: 'accounts',
+      warnings: [],
+    };
+
+    expect(
+      evaluateDataSyncExecutionGate(diff, 'upsertSync', false, 'masked', false, false, '').allowed,
+    ).toBe(false);
+
+    expect(
+      evaluateDataSyncExecutionGate(diff, 'upsertSync', false, 'unmaskedAuthorized', false, true, '')
+        .allowed,
+    ).toBe(false);
+
+    const mirrorNoConfirm = evaluateDataSyncExecutionGate(
+      diff,
+      'fullMirror',
+      false,
+      'masked',
+      false,
+      true,
+      'wrong',
+    );
+    expect(mirrorNoConfirm.allowed).toBe(false);
+    expect(mirrorNoConfirm.requiresConfirmation).toBe(true);
+
+    const mirrorOk = evaluateDataSyncExecutionGate(
+      diff,
+      'fullMirror',
+      false,
+      'masked',
+      false,
+      true,
+      'accounts',
+    );
+    expect(mirrorOk.allowed).toBe(true);
+  });
+
+  it('organizes saved queries into pinned, folders, and unfiled buckets with search filtering', () => {
+    const queries: SavedQueryDto[] = [
+      {
+        id: 'q1',
+        connId: 'sqlite-default',
+        title: 'VIP 订单统计',
+        sqlText: 'SELECT * FROM orders WHERE total_amount > 100;',
+        folder: '运营报表',
+        pinned: true,
+        createdAt: '2026-12-26T00:00:00Z',
+        updatedAt: '2026-12-26T02:00:00Z',
+      },
+      {
+        id: 'q2',
+        connId: 'sqlite-default',
+        title: '慢查询巡检',
+        sqlText: 'SELECT * FROM pg_stat_activity;',
+        folder: '运维巡检',
+        pinned: false,
+        createdAt: '2026-12-26T00:00:00Z',
+        updatedAt: '2026-12-26T01:00:00Z',
+      },
+      {
+        id: 'q3',
+        connId: 'sqlite-default',
+        title: '临时草稿',
+        sqlText: 'SELECT 1;',
+        folder: null,
+        pinned: false,
+        createdAt: '2026-12-26T00:00:00Z',
+        updatedAt: '2026-12-26T03:00:00Z',
+      },
+    ];
+
+    const grouped = groupSavedQueries(queries, '');
+    expect(grouped.pinned.map((q) => q.id)).toEqual(['q1']);
+    expect(grouped.folders.map((f) => f.name).sort()).toEqual(['运维巡检', '运营报表'].sort());
+    expect(grouped.unfiled.map((q) => q.id)).toEqual(['q3']);
+
+    const filtered = groupSavedQueries(queries, '巡检');
+    expect(filtered.totalMatched).toBe(1);
+    expect(filtered.folders[0]?.items[0]?.id).toBe('q2');
   });
 });

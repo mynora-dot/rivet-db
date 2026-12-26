@@ -1,7 +1,11 @@
-import type { RestorePreviewResponseDto } from '../ipc/query_v1';
+import type {
+  DataDiffPreviewResponseDto,
+  DataSyncModeDto,
+  RestorePreviewResponseDto,
+} from '../ipc/query_v1';
 import type { TabKind, TabObjectMeta, TabView } from '../store/workspace';
 
-export type OpsSubView = 'backup' | 'activity' | 'audit' | 'pii';
+export type OpsSubView = 'backup' | 'sync' | 'activity' | 'audit' | 'pii';
 
 export interface RestoreExecutionGate {
   allowed: boolean;
@@ -38,6 +42,59 @@ export function evaluateRestoreExecutionGate(
     }
   }
   return { allowed: true };
+}
+
+export interface DataSyncExecutionGate {
+  allowed: boolean;
+  requiresConfirmation: boolean;
+  reason?: string;
+}
+
+/**
+ * Pure UI helper mirroring Rust `data_sync_execute` pre-flight safety gates.
+ * Final enforcement ALWAYS resides in Rust (`commands/data_sync.rs`).
+ */
+export function evaluateDataSyncExecutionGate(
+  preview: DataDiffPreviewResponseDto | null,
+  mode: DataSyncModeDto,
+  truncateTargetFirst: boolean,
+  maskMode: 'masked' | 'unmaskedAuthorized',
+  hasSourceCapability: boolean,
+  hasTargetCapability: boolean,
+  confirmedTargetInput: string,
+): DataSyncExecutionGate {
+  if (!preview) {
+    return {
+      allowed: false,
+      requiresConfirmation: false,
+      reason: '请先执行无损数据比对预览',
+    };
+  }
+  const requiresConfirmation =
+    truncateTargetFirst || (mode === 'fullMirror' && preview.deleteCount > 0);
+
+  if (preview.targetRequiresWriteCapability && !hasTargetCapability) {
+    return {
+      allowed: false,
+      requiresConfirmation,
+      reason: '目标连接为只读/PROD 模式，请先解锁目标连接的 WriteCapability',
+    };
+  }
+  if (maskMode === 'unmaskedAuthorized' && preview.sourceIsProd && !hasSourceCapability) {
+    return {
+      allowed: false,
+      requiresConfirmation,
+      reason: '从 PROD 源表明文同步需要源连接的 export_unmasked WriteCapability',
+    };
+  }
+  if (requiresConfirmation && confirmedTargetInput.trim() !== preview.confirmationTarget) {
+    return {
+      allowed: false,
+      requiresConfirmation: true,
+      reason: `包含删除/清空操作，请输入目标表名「${preview.confirmationTarget}」确认`,
+    };
+  }
+  return { allowed: true, requiresConfirmation };
 }
 
 export function formatAuditActionLabel(action: string): string {

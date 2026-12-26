@@ -70,6 +70,8 @@ fn main() {
         "pii_rule_delete",
         "activity_snapshot",
         "activity_cancel_session",
+        "data_diff_preview",
+        "data_sync_execute",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to run tauri-build");

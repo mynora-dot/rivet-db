@@ -3,12 +3,14 @@ import {
   cancelActivitySession,
   cancelTransferTask,
   deletePiiRule,
+  executeDataSync,
   executeLogicalRestore,
   fetchActivitySnapshot,
   formatIpcError,
   inspectAuditRecord,
   listAuditRecords,
   listPiiRules,
+  previewDataDiff,
   previewLogicalRestore,
   registerScopedTransferFile,
   savePiiRule,
@@ -19,16 +21,21 @@ import {
   type AuditListPageDto,
   type AuditRecordDetailDto,
   type BackupResultDto,
+  type DataDiffPreviewResponseDto,
+  type DataSyncExecuteResponseDto,
+  type DataSyncModeDto,
   type PiiClassDto,
   type PiiRuleRecordDto,
   type RestoreExecuteResponseDto,
   type RestorePreviewResponseDto,
   type SchemaSnapshotDto,
+  type ValueEnvelopeV2,
 } from '../ipc/query_v1';
 import { toast } from '../components/Toast';
 import type { ConnectionView } from '../store/connection';
 import type { CapabilityView } from '../store/security';
 import {
+  evaluateDataSyncExecutionGate,
   evaluateRestoreExecutionGate,
   formatAuditActionLabel,
   formatAuditStatusLabel,
@@ -41,9 +48,21 @@ export interface OpsWorkbenchProps {
   ownerId: string;
   schemaSnapshot: SchemaSnapshotDto | null;
   capability?: CapabilityView;
+  allConnections?: ConnectionView[];
+  generationById?: Record<string, number>;
+  schemasByConnId?: Record<string, SchemaSnapshotDto>;
+  capabilityByConnId?: Record<string, CapabilityView>;
   initialSubView?: OpsSubView;
   onRequestUnlockProd: () => void;
+  onRequestUnlockConnection?: (conn: ConnectionView, generation: number) => void;
   onSchemaChanged?: () => void;
+}
+
+function shortEnvelopeText(v: ValueEnvelopeV2 | undefined): string {
+  if (!v) return '';
+  if (v.kind === 'null') return 'NULL';
+  if (v.kind === 'blob') return `BLOB(${v.byteLen}B)`;
+  return 'text' in v ? v.text : '';
 }
 
 const PII_CLASS_OPTIONS: Array<{ value: PiiClassDto; label: string }> = [
@@ -61,8 +80,13 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   ownerId,
   schemaSnapshot,
   capability,
+  allConnections,
+  generationById,
+  schemasByConnId,
+  capabilityByConnId,
   initialSubView = 'backup',
   onRequestUnlockProd,
+  onRequestUnlockConnection,
   onSchemaChanged,
 }) => {
   const [subView, setSubView] = useState<OpsSubView>(initialSubView);
@@ -132,6 +156,143 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   const [newRuleColumn, setNewRuleColumn] = useState('');
   const [newRuleClass, setNewRuleClass] = useState<PiiClassDto>('email');
   const [piiSaving, setPiiSaving] = useState(false);
+
+  // ==========================================================================
+  // 5. Cross-Table / Cross-Connection Data Diff & Sync state (P1-Pro)
+  // ==========================================================================
+  const connChoices = useMemo(
+    () => (allConnections && allConnections.length > 0 ? allConnections : [conn]),
+    [allConnections, conn],
+  );
+  const [syncSourceConnId, setSyncSourceConnId] = useState(conn.id);
+  const [syncTargetConnId, setSyncTargetConnId] = useState(conn.id);
+  const syncSourceTables = useMemo(
+    () => (schemasByConnId?.[syncSourceConnId] ?? (syncSourceConnId === conn.id ? schemaSnapshot : null))?.tables ?? [],
+    [conn.id, schemaSnapshot, schemasByConnId, syncSourceConnId],
+  );
+  const syncTargetTables = useMemo(
+    () => (schemasByConnId?.[syncTargetConnId] ?? (syncTargetConnId === conn.id ? schemaSnapshot : null))?.tables ?? [],
+    [conn.id, schemaSnapshot, schemasByConnId, syncTargetConnId],
+  );
+  const [syncSourceTable, setSyncSourceTable] = useState<string>('');
+  const [syncTargetTable, setSyncTargetTable] = useState<string>('');
+  const [syncKeyColsInput, setSyncKeyColsInput] = useState<string>('');
+  const [syncMode, setSyncMode] = useState<DataSyncModeDto>('upsertSync');
+  const [syncTruncateFirst, setSyncTruncateFirst] = useState(false);
+  const [syncMaskMode, setSyncMaskMode] = useState<'masked' | 'unmaskedAuthorized'>('masked');
+  const [syncConfirmInput, setSyncConfirmInput] = useState('');
+  const [syncPreviewing, setSyncPreviewing] = useState(false);
+  const [syncPreview, setSyncPreview] = useState<DataDiffPreviewResponseDto | null>(null);
+  const [syncRunning, setSyncRunning] = useState(false);
+  const [syncResult, setSyncResult] = useState<DataSyncExecuteResponseDto | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (syncSourceTables.length > 0 && !syncSourceTables.some((t) => t.name === syncSourceTable)) {
+      setSyncSourceTable(syncSourceTables[0]!.name);
+    }
+  }, [syncSourceTable, syncSourceTables]);
+
+  useEffect(() => {
+    if (syncTargetTables.length > 0 && !syncTargetTables.some((t) => t.name === syncTargetTable)) {
+      setSyncTargetTable(syncTargetTables[0]!.name);
+    }
+  }, [syncTargetTable, syncTargetTables]);
+
+  const syncSourceCap = capabilityByConnId?.[syncSourceConnId] ?? (syncSourceConnId === conn.id ? capability : undefined);
+  const syncTargetCap = capabilityByConnId?.[syncTargetConnId] ?? (syncTargetConnId === conn.id ? capability : undefined);
+  const hasSyncSourceCap = Boolean(syncSourceCap && !syncSourceCap.revoked && syncSourceCap.expiresAtMs > Date.now());
+  const hasSyncTargetCap = Boolean(syncTargetCap && !syncTargetCap.revoked && syncTargetCap.expiresAtMs > Date.now());
+  const syncGate = evaluateDataSyncExecutionGate(
+    syncPreview,
+    syncMode,
+    syncTruncateFirst,
+    syncMaskMode,
+    hasSyncSourceCap,
+    hasSyncTargetCap,
+    syncConfirmInput,
+  );
+
+  const handlePreviewDataDiff = async () => {
+    if (!syncSourceTable || !syncTargetTable) {
+      toast.warn('请先选择源表和目标表');
+      return;
+    }
+    setSyncPreviewing(true);
+    setSyncError(null);
+    setSyncResult(null);
+    setSyncConfirmInput('');
+    try {
+      const srcMeta = syncSourceTables.find((t) => t.name === syncSourceTable);
+      const dstMeta = syncTargetTables.find((t) => t.name === syncTargetTable);
+      const keys = syncKeyColsInput
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await previewDataDiff({
+        sourceConnId: syncSourceConnId,
+        sourceGeneration: generationById?.[syncSourceConnId] ?? generation,
+        sourceTable: { schema: srcMeta?.schema ?? null, name: syncSourceTable },
+        targetConnId: syncTargetConnId,
+        targetGeneration: generationById?.[syncTargetConnId] ?? generation,
+        targetTable: { schema: dstMeta?.schema ?? null, name: syncTargetTable },
+        ownerId,
+        keyColumns: keys,
+      });
+      setSyncPreview(res);
+      toast.info(
+        `比对完成：新增 ${res.insertCount} · 更新 ${res.updateCount} · 删除 ${res.deleteCount} · 一致 ${res.unchangedCount}`,
+      );
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setSyncError(msg);
+      setSyncPreview(null);
+      toast.error(`数据比对失败: ${msg}`);
+    } finally {
+      setSyncPreviewing(false);
+    }
+  };
+
+  const handleExecuteDataSync = async () => {
+    if (!syncPreview || !syncGate.allowed) return;
+    setSyncRunning(true);
+    setSyncError(null);
+    setSyncResult(null);
+    try {
+      const srcMeta = syncSourceTables.find((t) => t.name === syncSourceTable);
+      const dstMeta = syncTargetTables.find((t) => t.name === syncTargetTable);
+      const res = await executeDataSync({
+        sourceConnId: syncSourceConnId,
+        sourceGeneration: generationById?.[syncSourceConnId] ?? generation,
+        sourceTable: { schema: srcMeta?.schema ?? null, name: syncSourceTable },
+        targetConnId: syncTargetConnId,
+        targetGeneration: generationById?.[syncTargetConnId] ?? generation,
+        targetTable: { schema: dstMeta?.schema ?? null, name: syncTargetTable },
+        ownerId,
+        mode: syncMode,
+        keyColumns: syncPreview.keyColumns,
+        columnMappings: syncPreview.mappedColumns,
+        truncateTargetFirst: syncTruncateFirst,
+        maskMode: syncMaskMode,
+        sourceWriteCapability: syncSourceCap?.token ?? null,
+        targetWriteCapability: syncTargetCap?.token ?? null,
+        confirmedTargetName: syncConfirmInput.trim() || null,
+      });
+      setSyncResult(res);
+      if (res.cancelled) {
+        toast.warn(res.message);
+      } else {
+        toast.success(`${res.message}（审计 ${res.auditId.slice(0, 8)}）`);
+        onSchemaChanged?.();
+      }
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setSyncError(msg);
+      toast.error(`数据同步失败并已回滚: ${msg}`);
+    } finally {
+      setSyncRunning(false);
+    }
+  };
 
   // Reset per-connection filename when switching connections
   useEffect(() => {
@@ -441,6 +602,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
           {(
             [
               ['backup', '备份与恢复'],
+              ['sync', '数据迁移与同步'],
               ['activity', '活动监控与任务'],
               ['audit', 'AEAD 审计日志'],
               ['pii', 'PII 脱敏规则'],
@@ -719,6 +881,326 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
               )}
             </div>
           </section>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* Sub-view 1.5: Cross-Table / Cross-Connection Data Diff & Sync        */}
+      {/* ==================================================================== */}
+      {subView === 'sync' && (
+        <div className="rv-ops-stack">
+          <section className="rv-ops-card">
+            <div className="rv-ops-card-head">
+              <h3>表到表 / 跨连接数据迁移与同步（无损 ValueEnvelopeV2 比对）</h3>
+              <span className="rv-muted mono">Atomic Tx · MaskingPolicy · AEAD Audit</span>
+            </div>
+
+            <div className="rv-ops-grid-2">
+              <div className="rv-ops-form">
+                <label className="rv-field">
+                  <span>源连接 (Source)</span>
+                  <select
+                    className="rv-input"
+                    value={syncSourceConnId}
+                    onChange={(e) => {
+                      setSyncSourceConnId(e.target.value);
+                      setSyncPreview(null);
+                    }}
+                  >
+                    {connChoices.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.engine.toUpperCase()} · {c.environment})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="rv-field">
+                  <span>源表</span>
+                  <select
+                    className="rv-input mono"
+                    value={syncSourceTable}
+                    onChange={(e) => {
+                      setSyncSourceTable(e.target.value);
+                      setSyncPreview(null);
+                    }}
+                  >
+                    {syncSourceTables.map((t) => (
+                      <option key={t.name} value={t.name}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="rv-ops-form">
+                <label className="rv-field">
+                  <span>目标连接 (Target)</span>
+                  <select
+                    className="rv-input"
+                    value={syncTargetConnId}
+                    onChange={(e) => {
+                      setSyncTargetConnId(e.target.value);
+                      setSyncPreview(null);
+                    }}
+                  >
+                    {connChoices.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.engine.toUpperCase()} · {c.environment})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="rv-field">
+                  <span>目标表</span>
+                  <select
+                    className="rv-input mono"
+                    value={syncTargetTable}
+                    onChange={(e) => {
+                      setSyncTargetTable(e.target.value);
+                      setSyncPreview(null);
+                    }}
+                  >
+                    {syncTargetTables.map((t) => (
+                      <option key={t.name} value={t.name}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div className="rv-ops-grid-2">
+              <label className="rv-field">
+                <span>比对键列（逗号分隔；留空自动使用目标表主键）</span>
+                <input
+                  type="text"
+                  className="rv-input mono"
+                  value={syncKeyColsInput}
+                  onChange={(e) => setSyncKeyColsInput(e.target.value)}
+                  placeholder="例如 id 或 tenant_id, order_id"
+                />
+              </label>
+
+              <label className="rv-field">
+                <span>同步策略</span>
+                <select
+                  className="rv-input"
+                  value={syncMode}
+                  onChange={(e) => setSyncMode(e.target.value as DataSyncModeDto)}
+                >
+                  <option value="migrateAppend">MigrateAppend（仅追加缺失行，不覆盖已有行）</option>
+                  <option value="upsertSync">UpsertSync（新增缺失行 + 更新变更行，不删除）</option>
+                  <option value="fullMirror">FullMirror（全量镜像：新增 + 更新 + 删除目标多余行）</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="rv-ops-check-row">
+              <label className="rv-check-inline">
+                <input
+                  type="checkbox"
+                  checked={syncTruncateFirst}
+                  onChange={(e) => setSyncTruncateFirst(e.target.checked)}
+                />
+                <span>先清空目标表再全量写入（破坏性操作，需确认目标表名）</span>
+              </label>
+              <label className="rv-check-inline">
+                <span>PII 策略：</span>
+                <select
+                  className="rv-input"
+                  style={{ width: 240 }}
+                  value={syncMaskMode}
+                  onChange={(e) =>
+                    setSyncMaskMode(e.target.value as 'masked' | 'unmaskedAuthorized')
+                  }
+                >
+                  <option value="masked">Masked（脱敏迁移 · 推荐用于 PROD→DEV）</option>
+                  <option value="unmaskedAuthorized">
+                    UnmaskedAuthorized（明文同步 · PROD 源需授权）
+                  </option>
+                </select>
+              </label>
+            </div>
+
+            <div className="rv-ops-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={syncPreviewing || syncRunning || !syncSourceTable || !syncTargetTable}
+                onClick={() => void handlePreviewDataDiff()}
+              >
+                {syncPreviewing ? '正在无损比对...' : '1. 运行数据比对 (Data Diff)'}
+              </button>
+              {syncRunning && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => void handleCancelBackupOrRestore()}
+                >
+                  取消并回滚
+                </button>
+              )}
+            </div>
+
+            {syncError && <div className="rv-ops-banner rv-ops-banner-err">{syncError}</div>}
+          </section>
+
+          {syncPreview && (
+            <section className="rv-ops-card">
+              <div className="rv-ops-card-head">
+                <h3>
+                  比对结果摘要（{syncPreview.sourceEngine.toUpperCase()} →{' '}
+                  {syncPreview.targetEngine.toUpperCase()}）
+                </h3>
+                <span className="rv-muted mono">
+                  键列: {syncPreview.keyColumns.join(', ')} · 映射列: {syncPreview.mappedColumns.length}
+                </span>
+              </div>
+
+              <div className="rv-ops-metrics-grid">
+                <div className="rv-ops-metric-tile">
+                  <span className="rv-muted">待新增 (INSERT)</span>
+                  <strong className="mono">{syncPreview.insertCount}</strong>
+                </div>
+                <div className="rv-ops-metric-tile">
+                  <span className="rv-muted">待更新 (UPDATE)</span>
+                  <strong className="mono">{syncPreview.updateCount}</strong>
+                </div>
+                <div className="rv-ops-metric-tile">
+                  <span className="rv-muted">目标多余 (DELETE)</span>
+                  <strong className="mono">{syncPreview.deleteCount}</strong>
+                </div>
+                <div className="rv-ops-metric-tile">
+                  <span className="rv-muted">完全一致</span>
+                  <strong className="mono">{syncPreview.unchangedCount}</strong>
+                </div>
+              </div>
+
+              {syncPreview.crossEnvMaskingRecommended && (
+                <div className="rv-ops-banner rv-ops-banner-info">
+                  检测到跨环境同步（PROD → 非 PROD）：默认保持 Masked 脱敏模式以保护生产隐私数据。
+                </div>
+              )}
+
+              {syncPreview.warnings.map((w, i) => (
+                <div key={i} className="rv-ops-banner rv-ops-banner-warn">
+                  <span>{w}</span>
+                </div>
+              ))}
+
+              {syncPreview.targetRequiresWriteCapability && !hasSyncTargetCap && (
+                <div className="rv-ops-banner rv-ops-banner-warn">
+                  <span>目标连接处于只读/PROD 锁定状态，执行同步前须先解锁目标连接。</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      const targetConn = connChoices.find((c) => c.id === syncTargetConnId);
+                      if (targetConn && onRequestUnlockConnection) {
+                        onRequestUnlockConnection(
+                          targetConn,
+                          generationById?.[targetConn.id] ?? generation,
+                        );
+                      } else {
+                        onRequestUnlockProd();
+                      }
+                    }}
+                  >
+                    解锁目标连接
+                  </button>
+                </div>
+              )}
+
+              {syncGate.requiresConfirmation && (
+                <label className="rv-field">
+                  <span>
+                    当前同步包含删除或清空目标表操作，请输入目标表名{' '}
+                    <code className="mono">{syncPreview.confirmationTarget}</code> 确认
+                  </span>
+                  <input
+                    type="text"
+                    className="rv-input mono"
+                    value={syncConfirmInput}
+                    onChange={(e) => setSyncConfirmInput(e.target.value)}
+                    placeholder={syncPreview.confirmationTarget}
+                  />
+                </label>
+              )}
+
+              <div className="rv-ops-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={syncRunning || !syncGate.allowed}
+                  title={syncGate.reason}
+                  onClick={() => void handleExecuteDataSync()}
+                >
+                  {syncRunning ? '正在原子同步...' : '2. 原子执行数据同步'}
+                </button>
+                {!syncGate.allowed && syncGate.reason && (
+                  <span className="rv-muted" style={{ fontSize: 12 }}>
+                    {syncGate.reason}
+                  </span>
+                )}
+              </div>
+
+              {syncResult && (
+                <div className="rv-ops-banner rv-ops-banner-ok mono">
+                  <div>{syncResult.message}</div>
+                  <div>AEAD 审计 ID：{syncResult.auditId}</div>
+                </div>
+              )}
+
+              {syncPreview.samples.length > 0 && (
+                <div style={{ overflow: 'auto', maxHeight: 280 }}>
+                  <table className="rv-ops-table mono">
+                    <thead>
+                      <tr>
+                        <th>差异</th>
+                        <th>主键</th>
+                        <th>差异列</th>
+                        <th>源行摘要（已脱敏）</th>
+                        <th>目标行摘要（已脱敏）</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {syncPreview.samples.map((s, idx) => (
+                        <tr key={`${s.kind}-${s.keyDisplay}-${idx}`}>
+                          <td>
+                            <span
+                              className={`rv-status-pill ${
+                                s.kind === 'insert'
+                                  ? 'rv-status-completed'
+                                  : s.kind === 'delete'
+                                    ? 'rv-status-failed'
+                                    : 'rv-status-blocked'
+                              }`}
+                            >
+                              {s.kind.toUpperCase()}
+                            </span>
+                          </td>
+                          <td>{s.keyDisplay}</td>
+                          <td>{s.changedColumns.join(', ') || '—'}</td>
+                          <td className="rv-truncate" style={{ maxWidth: 260 }}>
+                            {s.sourceValues
+                              ? s.sourceValues.map(shortEnvelopeText).join(' | ')
+                              : '—'}
+                          </td>
+                          <td className="rv-truncate" style={{ maxWidth: 260 }}>
+                            {s.targetValues
+                              ? s.targetValues.map(shortEnvelopeText).join(' | ')
+                              : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          )}
         </div>
       )}
 

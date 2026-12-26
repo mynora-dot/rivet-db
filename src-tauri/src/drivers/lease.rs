@@ -306,6 +306,16 @@ impl ConnectionRegistry {
         })
     }
 
+    pub fn get_environment(&self, conn_id: &str) -> Result<Environment, ApiError> {
+        let map = self.entries.lock().unwrap();
+        map.get(conn_id).map(|e| e.environment).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::ConnectionClosed,
+                format!("connection '{conn_id}' is not registered"),
+            )
+        })
+    }
+
     pub fn current_generation(&self, conn_id: &str) -> Result<ConnectionGeneration, ApiError> {
         let map = self.entries.lock().unwrap();
         let entry = map.get(conn_id).ok_or_else(|| {

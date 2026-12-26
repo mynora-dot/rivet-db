@@ -29,6 +29,7 @@ use crate::storage::meta::{MetaStore, PiiRuleRecord};
 use crate::storage::paths::{AtomicTempFile, ScopedFilePurpose, ScopedFileRegistry};
 use crate::tasks::{ActiveTaskSummary, TaskManager};
 use chrono::Utc;
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::{Column, Executor, Row, TypeInfo};
 use std::collections::BTreeSet;
@@ -1107,10 +1108,6 @@ async fn run_pg_logical_backup(
                 .acquire()
                 .await
                 .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            let pg_rows = sqlx::query(&select_sql)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
 
             let mask_ctx = MaskingContext {
                 conn_id: request.conn_id.clone(),
@@ -1122,55 +1119,62 @@ async fn run_pg_logical_backup(
                 export_unmasked_authorized: unmasked_authorized,
             };
 
-            if let Some(first) = pg_rows.first() {
-                let columns: Vec<ColumnMeta> = first
-                    .columns()
-                    .iter()
-                    .map(|c| ColumnMeta {
-                        name: c.name().to_string(),
-                        data_type: c.type_info().name().to_string(),
-                        nullable: true,
-                        is_primary_key: false,
-                    })
-                    .collect();
-                let col_list = columns
-                    .iter()
-                    .map(|c| quote_ident_for_engine(EngineKind::Postgres, &c.name))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join(", ");
-
-                for row in &pg_rows {
-                    if cancel_flag.load(Ordering::SeqCst) {
-                        drop(tmp);
-                        return Ok((target_tables.len(), rows_written, bytes_written, true, None));
-                    }
-                    let mut cells = Vec::with_capacity(columns.len());
-                    for idx in 0..columns.len() {
-                        let env = crate::drivers::postgres::pg_row_value_to_envelope_v2(row, idx)
-                            .map_err(ApiError::from)?;
-                        ensure_lossless_backup_cell(&env)?;
-                        cells.push(env);
-                    }
-                    let safe_row = masking
-                        .apply(
-                            &mask_ctx,
-                            OwnedRow {
-                                columns: columns.clone(),
-                                cells,
-                            },
-                        )
-                        .map_err(ApiError::from)?;
-                    let vals = safe_row
-                        .cells
-                        .iter()
-                        .map(|c| envelope_to_sql_literal(EngineKind::Postgres, c))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let line = format!("INSERT INTO {q_tbl} ({col_list}) VALUES ({vals});\n");
-                    tmp.write_all_bytes(line.as_bytes())?;
-                    bytes_written += line.len() as u64;
-                    rows_written += 1;
+            let mut columns: Vec<ColumnMeta> = Vec::new();
+            let mut col_list = String::new();
+            let mut stream = sqlx::query(&select_sql).fetch(&mut *conn);
+            while let Some(row) = stream
+                .try_next()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?
+            {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    drop(stream);
+                    drop(tmp);
+                    return Ok((target_tables.len(), rows_written, bytes_written, true, None));
                 }
+                if columns.is_empty() {
+                    columns = row
+                        .columns()
+                        .iter()
+                        .map(|c| ColumnMeta {
+                            name: c.name().to_string(),
+                            data_type: c.type_info().name().to_string(),
+                            nullable: true,
+                            is_primary_key: false,
+                        })
+                        .collect();
+                    col_list = columns
+                        .iter()
+                        .map(|c| quote_ident_for_engine(EngineKind::Postgres, &c.name))
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join(", ");
+                }
+                let mut cells = Vec::with_capacity(columns.len());
+                for idx in 0..columns.len() {
+                    let env = crate::drivers::postgres::pg_row_value_to_envelope_v2(&row, idx)
+                        .map_err(ApiError::from)?;
+                    ensure_lossless_backup_cell(&env)?;
+                    cells.push(env);
+                }
+                let safe_row = masking
+                    .apply(
+                        &mask_ctx,
+                        OwnedRow {
+                            columns: columns.clone(),
+                            cells,
+                        },
+                    )
+                    .map_err(ApiError::from)?;
+                let vals = safe_row
+                    .cells
+                    .iter()
+                    .map(|c| envelope_to_sql_literal(EngineKind::Postgres, c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let line = format!("INSERT INTO {q_tbl} ({col_list}) VALUES ({vals});\n");
+                tmp.write_all_bytes(line.as_bytes())?;
+                bytes_written += line.len() as u64;
+                rows_written += 1;
             }
         }
         tmp.write_all_bytes(b"\n")?;
@@ -1279,10 +1283,6 @@ async fn run_mysql_logical_backup(
                 .acquire()
                 .await
                 .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            let my_rows = sqlx::query(&select_sql)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
 
             let mask_ctx = MaskingContext {
                 conn_id: request.conn_id.clone(),
@@ -1294,55 +1294,62 @@ async fn run_mysql_logical_backup(
                 export_unmasked_authorized: unmasked_authorized,
             };
 
-            if let Some(first) = my_rows.first() {
-                let columns: Vec<ColumnMeta> = first
-                    .columns()
-                    .iter()
-                    .map(|c| ColumnMeta {
-                        name: c.name().to_string(),
-                        data_type: c.type_info().name().to_string(),
-                        nullable: true,
-                        is_primary_key: false,
-                    })
-                    .collect();
-                let col_list = columns
-                    .iter()
-                    .map(|c| quote_ident_for_engine(EngineKind::Mysql, &c.name))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join(", ");
-
-                for row in &my_rows {
-                    if cancel_flag.load(Ordering::SeqCst) {
-                        drop(tmp);
-                        return Ok((target_tables.len(), rows_written, bytes_written, true, None));
-                    }
-                    let mut cells = Vec::with_capacity(columns.len());
-                    for idx in 0..columns.len() {
-                        let env = crate::drivers::mysql::mysql_row_value_to_envelope_v2(row, idx)
-                            .map_err(ApiError::from)?;
-                        ensure_lossless_backup_cell(&env)?;
-                        cells.push(env);
-                    }
-                    let safe_row = masking
-                        .apply(
-                            &mask_ctx,
-                            OwnedRow {
-                                columns: columns.clone(),
-                                cells,
-                            },
-                        )
-                        .map_err(ApiError::from)?;
-                    let vals = safe_row
-                        .cells
-                        .iter()
-                        .map(|c| envelope_to_sql_literal(EngineKind::Mysql, c))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let line = format!("INSERT INTO {q_tbl} ({col_list}) VALUES ({vals});\n");
-                    tmp.write_all_bytes(line.as_bytes())?;
-                    bytes_written += line.len() as u64;
-                    rows_written += 1;
+            let mut columns: Vec<ColumnMeta> = Vec::new();
+            let mut col_list = String::new();
+            let mut stream = sqlx::query(&select_sql).fetch(&mut *conn);
+            while let Some(row) = stream
+                .try_next()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?
+            {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    drop(stream);
+                    drop(tmp);
+                    return Ok((target_tables.len(), rows_written, bytes_written, true, None));
                 }
+                if columns.is_empty() {
+                    columns = row
+                        .columns()
+                        .iter()
+                        .map(|c| ColumnMeta {
+                            name: c.name().to_string(),
+                            data_type: c.type_info().name().to_string(),
+                            nullable: true,
+                            is_primary_key: false,
+                        })
+                        .collect();
+                    col_list = columns
+                        .iter()
+                        .map(|c| quote_ident_for_engine(EngineKind::Mysql, &c.name))
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join(", ");
+                }
+                let mut cells = Vec::with_capacity(columns.len());
+                for idx in 0..columns.len() {
+                    let env = crate::drivers::mysql::mysql_row_value_to_envelope_v2(&row, idx)
+                        .map_err(ApiError::from)?;
+                    ensure_lossless_backup_cell(&env)?;
+                    cells.push(env);
+                }
+                let safe_row = masking
+                    .apply(
+                        &mask_ctx,
+                        OwnedRow {
+                            columns: columns.clone(),
+                            cells,
+                        },
+                    )
+                    .map_err(ApiError::from)?;
+                let vals = safe_row
+                    .cells
+                    .iter()
+                    .map(|c| envelope_to_sql_literal(EngineKind::Mysql, c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let line = format!("INSERT INTO {q_tbl} ({col_list}) VALUES ({vals});\n");
+                tmp.write_all_bytes(line.as_bytes())?;
+                bytes_written += line.len() as u64;
+                rows_written += 1;
             }
         }
         tmp.write_all_bytes(b"\n")?;
