@@ -4,8 +4,20 @@ import {
   closeBrackets,
   closeBracketsKeymap,
   completionKeymap,
+  startCompletion,
 } from '@codemirror/autocomplete';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  redo as cmRedo,
+  redoDepth,
+  selectAll as cmSelectAll,
+  toggleLineComment,
+  undo as cmUndo,
+  undoDepth,
+} from '@codemirror/commands';
 import { MySQL, PostgreSQL, sql as sqlLang, SQLite } from '@codemirror/lang-sql';
 import {
   bracketMatching,
@@ -33,11 +45,32 @@ import {
 import { tags } from '@lezer/highlight';
 import type { SchemaSnapshotDto, SqlDiagnosticDto } from '../ipc/query_v1';
 import { createSchemaCompletionSource, type SqlEngineKind } from './completion';
+import {
+  findCurrentStatementRange,
+  toggleSqlLineComments,
+  transformSqlTextCase,
+  type SqlStatementRange,
+} from './editor';
 
 export interface SqlEditorHandle {
   openFindReplace: () => void;
   focus: () => void;
   getSelectedSql: () => string;
+  getCurrentStatement: () => SqlStatementRange | null;
+  selectCurrentStatement: () => boolean;
+  triggerCompletion: () => void;
+  hasSelection: () => boolean;
+  canUndo: () => boolean;
+  canRedo: () => boolean;
+  undo: () => void;
+  redo: () => void;
+  cutSelection: () => Promise<boolean>;
+  copySelection: () => Promise<boolean>;
+  pasteFromClipboard: () => Promise<boolean>;
+  selectAll: () => void;
+  toggleComment: () => void;
+  transformSelectionCase: (mode: 'upper' | 'lower') => void;
+  formatSelectionOrAll: (formatter: (sql: string) => string) => 'selection' | 'all';
 }
 
 export interface SqlEditorProps {
@@ -49,6 +82,7 @@ export interface SqlEditorProps {
   onChange: (nextValue: string) => void;
   onSelectionChange?: (selectedText: string) => void;
   onRunShortcut?: () => void;
+  onContextMenu?: (e: React.MouseEvent<HTMLDivElement>) => void;
 }
 
 const rivetHighlightStyle = HighlightStyle.define([
@@ -68,32 +102,54 @@ const rivetEditorTheme = EditorView.theme({
     backgroundColor: 'var(--bg-canvas)',
     color: 'var(--text-primary)',
     fontFamily: "var(--font-mono, 'JetBrains Mono', 'Fira Code', Consolas, monospace)",
-    fontSize: '12.5px',
+    fontSize: '13px',
   },
   '.cm-scroller': {
     overflow: 'auto',
-    lineHeight: '1.6',
+    lineHeight: '1.65',
     fontFamily: 'inherit',
   },
   '.cm-content': {
-    padding: '8px 0',
+    padding: '10px 0',
     caretColor: 'var(--accent)',
   },
   '.cm-line': {
-    padding: '0 12px',
+    padding: '0 14px 0 10px',
   },
   '.cm-gutters': {
-    backgroundColor: 'var(--bg-panel)',
+    backgroundColor: 'var(--bg-canvas)',
     color: 'var(--text-muted)',
     borderRight: '1px solid var(--border-subtle)',
-    minWidth: '42px',
     fontSize: '11.5px',
+    paddingLeft: '2px',
+  },
+  '.cm-lineNumbers .cm-gutterElement': {
+    minWidth: '24px',
+    padding: '0 6px 0 4px',
+    textAlign: 'right',
+    opacity: '0.75',
+  },
+  '.cm-foldGutter .cm-gutterElement': {
+    width: '11px',
+    padding: '0 1px',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    color: 'var(--text-muted)',
+    opacity: '0.45',
+  },
+  '.cm-foldGutter .cm-gutterElement:hover': {
+    opacity: '1',
+    color: 'var(--text-primary)',
+  },
+  '.cm-gutter-lint': {
+    width: '10px',
   },
   '.cm-activeLine': {
-    backgroundColor: 'rgba(59, 130, 246, 0.06)',
+    backgroundColor: 'rgba(38, 128, 235, 0.045)',
   },
   '.cm-activeLineGutter': {
-    backgroundColor: 'rgba(59, 130, 246, 0.09)',
+    backgroundColor: 'rgba(38, 128, 235, 0.075)',
     color: 'var(--text-primary)',
   },
   '.cm-cursor, .cm-dropCursor': {
@@ -168,6 +224,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
       onChange,
       onSelectionChange,
       onRunShortcut,
+      onContextMenu,
     },
     ref,
   ) => {
@@ -208,10 +265,167 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
         if (sel.empty) return '';
         return view.state.sliceDoc(sel.from, sel.to).trim();
       },
+      getCurrentStatement: () => {
+        const view = viewRef.current;
+        if (!view) return null;
+        return findCurrentStatementRange(view.state.doc.toString(), view.state.selection.main.head);
+      },
+      selectCurrentStatement: () => {
+        const view = viewRef.current;
+        if (!view) return false;
+        const range = findCurrentStatementRange(
+          view.state.doc.toString(),
+          view.state.selection.main.head,
+        );
+        if (!range) return false;
+        view.dispatch({
+          selection: { anchor: range.from, head: range.to },
+          scrollIntoView: true,
+        });
+        view.focus();
+        return true;
+      },
+      triggerCompletion: () => {
+        const view = viewRef.current;
+        if (!view) return;
+        view.focus();
+        startCompletion(view);
+      },
+      hasSelection: () => {
+        const view = viewRef.current;
+        return Boolean(view && !view.state.selection.main.empty);
+      },
+      canUndo: () => {
+        const view = viewRef.current;
+        return Boolean(view && undoDepth(view.state) > 0);
+      },
+      canRedo: () => {
+        const view = viewRef.current;
+        return Boolean(view && redoDepth(view.state) > 0);
+      },
+      undo: () => {
+        const view = viewRef.current;
+        if (!view) return;
+        cmUndo(view);
+        view.focus();
+      },
+      redo: () => {
+        const view = viewRef.current;
+        if (!view) return;
+        cmRedo(view);
+        view.focus();
+      },
+      cutSelection: async () => {
+        const view = viewRef.current;
+        if (!view) return false;
+        const sel = view.state.selection.main;
+        if (sel.empty) return false;
+        const text = view.state.sliceDoc(sel.from, sel.to);
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          return false;
+        }
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: '' },
+          selection: { anchor: sel.from },
+        });
+        view.focus();
+        return true;
+      },
+      copySelection: async () => {
+        const view = viewRef.current;
+        if (!view) return false;
+        const sel = view.state.selection.main;
+        if (sel.empty) return false;
+        const text = view.state.sliceDoc(sel.from, sel.to);
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          return false;
+        }
+        view.focus();
+        return true;
+      },
+      pasteFromClipboard: async () => {
+        const view = viewRef.current;
+        if (!view) return false;
+        let text = '';
+        try {
+          text = await navigator.clipboard.readText();
+        } catch {
+          return false;
+        }
+        const sel = view.state.selection.main;
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: text },
+          selection: { anchor: sel.from + text.length },
+        });
+        view.focus();
+        return true;
+      },
+      selectAll: () => {
+        const view = viewRef.current;
+        if (!view) return;
+        cmSelectAll(view);
+        view.focus();
+      },
+      toggleComment: () => {
+        const view = viewRef.current;
+        if (!view) return;
+        const handled = toggleLineComment(view);
+        if (!handled) {
+          const sel = view.state.selection.main;
+          const startLine = view.state.doc.lineAt(sel.from);
+          const endLine = view.state.doc.lineAt(sel.to);
+          const slice = view.state.sliceDoc(startLine.from, endLine.to);
+          const next = toggleSqlLineComments(slice);
+          view.dispatch({
+            changes: { from: startLine.from, to: endLine.to, insert: next },
+            selection: { anchor: startLine.from, head: startLine.from + next.length },
+          });
+        }
+        view.focus();
+      },
+      transformSelectionCase: (mode) => {
+        const view = viewRef.current;
+        if (!view) return;
+        const sel = view.state.selection.main;
+        if (sel.empty) return;
+        const raw = view.state.sliceDoc(sel.from, sel.to);
+        const next = transformSqlTextCase(raw, mode);
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: next },
+          selection: { anchor: sel.from, head: sel.from + next.length },
+        });
+        view.focus();
+      },
+      formatSelectionOrAll: (formatter) => {
+        const view = viewRef.current;
+        if (!view) return 'all';
+        const sel = view.state.selection.main;
+        if (!sel.empty) {
+          const raw = view.state.sliceDoc(sel.from, sel.to);
+          const next = formatter(raw);
+          view.dispatch({
+            changes: { from: sel.from, to: sel.to, insert: next },
+            selection: { anchor: sel.from, head: sel.from + next.length },
+          });
+          view.focus();
+          return 'selection';
+        }
+        const docText = view.state.doc.toString();
+        const next = formatter(docText);
+        view.dispatch({
+          changes: { from: 0, to: docText.length, insert: next },
+        });
+        view.focus();
+        return 'all';
+      },
     }));
 
-    const buildLintExtension = () =>
-      linter(
+    const buildLintExtension = () => {
+      const lintPlugin = linter(
         (view) => {
           const docLen = view.state.doc.length;
           return diagnosticsRef.current.map((d): Diagnostic => {
@@ -228,6 +442,8 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
         },
         { delay: 50 },
       );
+      return diagnosticsRef.current.length > 0 ? [lintGutter(), lintPlugin] : [lintPlugin];
+    };
 
     useEffect(() => {
       const host = hostRef.current;
@@ -255,7 +471,6 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
           closeBrackets(),
           highlightSelectionMatches(),
           search({ top: true }),
-          lintGutter(),
           lintCompartmentRef.current.of(buildLintExtension()),
           langCompartmentRef.current.of(sqlLang({ dialect: dialectForEngine(engine) })),
           autocompletion({
@@ -278,6 +493,10 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
                 onRunRef.current?.();
                 return true;
               },
+            },
+            {
+              key: 'Mod-/',
+              run: toggleLineComment,
             },
             ...closeBracketsKeymap,
             ...defaultKeymap,
@@ -345,7 +564,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
       });
     }, [diagnostics]);
 
-    return <div ref={hostRef} className="rv-cm-host" />;
+    return <div ref={hostRef} className="rv-cm-host" onContextMenu={onContextMenu} />;
   },
 );
 SqlEditor.displayName = 'SqlEditor';

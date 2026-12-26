@@ -1,7 +1,9 @@
 import type {
+  ColumnMappingDto,
   DataDiffPreviewResponseDto,
   DataSyncModeDto,
   RestorePreviewResponseDto,
+  SchemaColumnDto,
 } from '../ipc/query_v1';
 import type { TabKind, TabObjectMeta, TabView } from '../store/workspace';
 
@@ -95,6 +97,86 @@ export function evaluateDataSyncExecutionGate(
     };
   }
   return { allowed: true, requiresConfirmation };
+}
+
+export interface DataSyncColumnMappingRow {
+  id: string;
+  sourceColumn: string;
+  targetColumn: string;
+  enabled: boolean;
+}
+
+/**
+ * Generates initial column mapping rows by case-insensitively matching source and target columns.
+ */
+export function buildInitialColumnMappings(
+  sourceColumns: SchemaColumnDto[],
+  targetColumns: SchemaColumnDto[],
+): DataSyncColumnMappingRow[] {
+  const targetByLower = new Map<string, SchemaColumnDto>();
+  for (const tc of targetColumns) {
+    targetByLower.set(tc.name.toLowerCase(), tc);
+  }
+  const rows: DataSyncColumnMappingRow[] = [];
+  for (const sc of sourceColumns) {
+    const matched = targetByLower.get(sc.name.toLowerCase());
+    if (matched) {
+      rows.push({
+        id: `map-${sc.name}-${matched.name}`,
+        sourceColumn: sc.name,
+        targetColumn: matched.name,
+        enabled: true,
+      });
+    }
+  }
+  return rows;
+}
+
+export interface ValidatedColumnMappings {
+  mappings: ColumnMappingDto[];
+  duplicateTargets: string[];
+  error?: string;
+}
+
+/**
+ * Validates enabled mapping rows before calling `data_diff_preview` / `data_sync_execute`.
+ */
+export function toActiveColumnMappings(
+  rows: DataSyncColumnMappingRow[],
+): ValidatedColumnMappings {
+  const active = rows.filter((r) => r.enabled && r.sourceColumn.trim() && r.targetColumn.trim());
+  if (active.length === 0) {
+    return {
+      mappings: [],
+      duplicateTargets: [],
+      error: '请至少启用一组有效的源列 → 目标列映射',
+    };
+  }
+  const seenTargets = new Set<string>();
+  const duplicateTargets: string[] = [];
+  const mappings: ColumnMappingDto[] = [];
+  for (const row of active) {
+    const targetLower = row.targetColumn.trim().toLowerCase();
+    if (seenTargets.has(targetLower)) {
+      if (!duplicateTargets.includes(row.targetColumn.trim())) {
+        duplicateTargets.push(row.targetColumn.trim());
+      }
+    } else {
+      seenTargets.add(targetLower);
+    }
+    mappings.push({
+      sourceColumn: row.sourceColumn.trim(),
+      targetColumn: row.targetColumn.trim(),
+    });
+  }
+  if (duplicateTargets.length > 0) {
+    return {
+      mappings,
+      duplicateTargets,
+      error: `目标列存在重复映射：${duplicateTargets.join(', ')}`,
+    };
+  }
+  return { mappings, duplicateTargets: [] };
 }
 
 export function formatAuditActionLabel(action: string): string {

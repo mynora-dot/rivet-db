@@ -70,6 +70,7 @@
     "allow-restore-execute",
     "allow-audit-list",
     "allow-audit-detail",
+    "allow-audit-export",
     "allow-pii-rule-list",
     "allow-pii-rule-save",
     "allow-pii-rule-delete",

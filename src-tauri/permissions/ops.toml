@@ -59,3 +59,8 @@ commands.allow = ["data_diff_preview"]
 identifier = "allow-data-sync-execute"
 description = "Allow executing atomic transactional Data Sync or cross-connection table migration under WriteCapability and AEAD audit"
 commands.allow = ["data_sync_execute"]
+
+[[permission]]
+identifier = "allow-audit-export"
+description = "Allow exporting filtered AEAD audit records as a verified redacted compliance report (CSV/JSON) to a single-use scoped destination"
+commands.allow = ["audit_export"]

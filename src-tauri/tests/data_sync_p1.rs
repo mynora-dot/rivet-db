@@ -1,8 +1,8 @@
 use rivet_db_lib::api::protocol_v1::ErrorCode;
 use rivet_db_lib::api::transfer::ExportMaskMode;
 use rivet_db_lib::commands::data_sync::{
-    execute_data_sync_with_stores, preview_data_diff_with_stores, DataDiffPreviewRequest,
-    DataDiffRowKind, DataSyncExecuteRequest, DataSyncMode,
+    execute_data_sync_with_stores, preview_data_diff_with_stores, ColumnMapping,
+    DataDiffPreviewRequest, DataDiffRowKind, DataSyncExecuteRequest, DataSyncMode,
 };
 use rivet_db_lib::commands::transfer::TransferTaskRegistry;
 use rivet_db_lib::drivers::lease::ConnectionRegistry;
@@ -376,4 +376,141 @@ async fn p1_cross_connection_data_diff_and_sync_enforce_precision_masking_prod_a
     .expect("authorized MigrateAppend into PROD should succeed");
     assert_eq!(prod_sync_ok.inserted, 0);
     assert_eq!(prod_sync_ok.deleted, 0);
+}
+
+#[tokio::test]
+async fn p1_data_sync_supports_explicit_cross_column_name_mappings() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("remap.db");
+    let meta_db = dir.path().join("meta.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE legacy_customers (
+                cust_id INTEGER PRIMARY KEY,
+                mail_addr TEXT NOT NULL,
+                total_amt TEXT NOT NULL
+            );
+            INSERT INTO legacy_customers VALUES (10, 'old@example.com', '120.50');
+            INSERT INTO legacy_customers VALUES (20, 'new@example.com', '888.88');
+
+            CREATE TABLE modern_accounts (
+                account_id INTEGER PRIMARY KEY,
+                contact_email TEXT NOT NULL,
+                balance TEXT NOT NULL
+            );
+            INSERT INTO modern_accounts VALUES (10, 'old@example.com', '100.00');",
+        )
+        .unwrap();
+    }
+
+    let registry = ConnectionRegistry::new();
+    register_sqlite(&registry, "remap-dev", &db_path, Environment::Dev);
+
+    let capabilities = InMemoryCapabilityStore::new();
+    let masking = DefaultMaskingPolicy::new();
+    let audit = SqliteAuditStore::open(&meta_db, 30).unwrap();
+    let transfers = TransferTaskRegistry::new();
+
+    let mappings = vec![
+        ColumnMapping {
+            source_column: "cust_id".into(),
+            target_column: "account_id".into(),
+        },
+        ColumnMapping {
+            source_column: "mail_addr".into(),
+            target_column: "contact_email".into(),
+        },
+        ColumnMapping {
+            source_column: "total_amt".into(),
+            target_column: "balance".into(),
+        },
+    ];
+
+    let diff = preview_data_diff_with_stores(
+        &registry,
+        &masking,
+        DataDiffPreviewRequest {
+            source_conn_id: "remap-dev".into(),
+            source_generation: 1,
+            source_table: QualifiedName {
+                schema: Some("main".into()),
+                name: "legacy_customers".into(),
+            },
+            target_conn_id: "remap-dev".into(),
+            target_generation: 1,
+            target_table: QualifiedName {
+                schema: Some("main".into()),
+                name: "modern_accounts".into(),
+            },
+            owner_id: "ops-tab".into(),
+            key_columns: vec!["account_id".into()],
+            column_mappings: mappings.clone(),
+            max_rows: None,
+            sample_limit: None,
+        },
+    )
+    .await
+    .expect("custom column mapping diff should succeed");
+
+    assert_eq!(diff.insert_count, 1);
+    assert_eq!(diff.update_count, 1);
+    assert_eq!(diff.delete_count, 0);
+
+    let sync = execute_data_sync_with_stores(
+        "main",
+        &registry,
+        &capabilities,
+        &masking,
+        &audit,
+        &transfers,
+        DataSyncExecuteRequest {
+            source_conn_id: "remap-dev".into(),
+            source_generation: 1,
+            source_table: QualifiedName {
+                schema: Some("main".into()),
+                name: "legacy_customers".into(),
+            },
+            target_conn_id: "remap-dev".into(),
+            target_generation: 1,
+            target_table: QualifiedName {
+                schema: Some("main".into()),
+                name: "modern_accounts".into(),
+            },
+            owner_id: "ops-tab".into(),
+            mode: DataSyncMode::UpsertSync,
+            key_columns: vec!["account_id".into()],
+            column_mappings: mappings,
+            truncate_target_first: false,
+            mask_mode: ExportMaskMode::UnmaskedAuthorized,
+            source_write_capability: None,
+            target_write_capability: None,
+            confirmed_target_name: None,
+            max_rows: None,
+        },
+    )
+    .await
+    .expect("custom column mapping sync should succeed");
+
+    assert_eq!(sync.inserted, 1);
+    assert_eq!(sync.updated, 1);
+
+    let verify = rusqlite::Connection::open(&db_path).unwrap();
+    let bal10: String = verify
+        .query_row(
+            "SELECT balance FROM modern_accounts WHERE account_id = 10",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mail20: String = verify
+        .query_row(
+            "SELECT contact_email FROM modern_accounts WHERE account_id = 20",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(bal10, "120.50");
+    assert_eq!(mail20, "new@example.com");
 }

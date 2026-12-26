@@ -366,6 +366,7 @@ pub fn run() {
             commands::ops::restore_execute,
             commands::ops::audit_list,
             commands::ops::audit_detail,
+            commands::ops::audit_export,
             commands::ops::pii_rule_list,
             commands::ops::pii_rule_save,
             commands::ops::pii_rule_delete,

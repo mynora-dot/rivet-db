@@ -269,4 +269,25 @@ describe('WorkspaceStore & TaskRegistry (T1-04)', () => {
     expect(store.getState().tabs.tabs).toEqual([]);
     expect(store.getState().tabs.activeTabId).toBeNull();
   });
+
+  it('restoreTabs replaces initial placeholder tabs and deduplicates repeated entries', () => {
+    const store = createWorkspaceStore(vi.fn(async () => {}));
+    // Initial store has 2 default placeholder tabs
+    expect(store.getState().tabs.tabs.length).toBe(2);
+
+    store.getState().restoreTabs(
+      [
+        { kind: 'grid', title: 'orders', connId: 'sqlite-default', tableName: 'orders' },
+        { kind: 'sql', title: 'SQL 控制台', connId: 'sqlite-default', sqlText: 'SELECT 1;' },
+        { kind: 'grid', title: 'orders', connId: 'sqlite-default', tableName: 'orders' },
+        { kind: 'sql', title: 'SQL 控制台', connId: 'sqlite-default', sqlText: 'SELECT 1;' },
+        { kind: 'sql', title: '新查询', connId: 'sqlite-default', sqlText: 'SELECT * FROM new_table;' },
+      ],
+      4,
+    );
+
+    const { tabs, activeTabId } = store.getState().tabs;
+    expect(tabs.map((t) => t.title)).toEqual(['orders', 'SQL 控制台', '新查询']);
+    expect(tabs.find((t) => t.id === activeTabId)?.title).toBe('新查询');
+  });
 });

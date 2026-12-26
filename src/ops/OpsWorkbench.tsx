@@ -5,6 +5,7 @@ import {
   deletePiiRule,
   executeDataSync,
   executeLogicalRestore,
+  exportAuditReport,
   fetchActivitySnapshot,
   formatIpcError,
   inspectAuditRecord,
@@ -18,6 +19,7 @@ import {
   startLogicalBackup,
   type ActivityCancelTargetKindDto,
   type ActivitySnapshotResponseDto,
+  type AuditExportResultDto,
   type AuditListPageDto,
   type AuditRecordDetailDto,
   type BackupResultDto,
@@ -35,10 +37,13 @@ import { toast } from '../components/Toast';
 import type { ConnectionView } from '../store/connection';
 import type { CapabilityView } from '../store/security';
 import {
+  buildInitialColumnMappings,
   evaluateDataSyncExecutionGate,
   evaluateRestoreExecutionGate,
   formatAuditActionLabel,
   formatAuditStatusLabel,
+  toActiveColumnMappings,
+  type DataSyncColumnMappingRow,
   type OpsSubView,
 } from './types';
 
@@ -144,6 +149,11 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   const [auditSearch, setAuditSearch] = useState('');
   const [selectedAuditDetail, setSelectedAuditDetail] = useState<AuditRecordDetailDto | null>(null);
   const [auditDetailLoading, setAuditDetailLoading] = useState(false);
+  const [auditExportFormat, setAuditExportFormat] = useState<'json' | 'csv'>('json');
+  const [auditExportVerifyAead, setAuditExportVerifyAead] = useState(true);
+  const [auditExportIncludePreviews, setAuditExportIncludePreviews] = useState(true);
+  const [auditExporting, setAuditExporting] = useState(false);
+  const [auditExportResult, setAuditExportResult] = useState<AuditExportResultDto | null>(null);
 
   // ==========================================================================
   // 4. PII Rules state
@@ -176,6 +186,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   );
   const [syncSourceTable, setSyncSourceTable] = useState<string>('');
   const [syncTargetTable, setSyncTargetTable] = useState<string>('');
+  const [syncMappingRows, setSyncMappingRows] = useState<DataSyncColumnMappingRow[]>([]);
   const [syncKeyColsInput, setSyncKeyColsInput] = useState<string>('');
   const [syncMode, setSyncMode] = useState<DataSyncModeDto>('upsertSync');
   const [syncTruncateFirst, setSyncTruncateFirst] = useState(false);
@@ -186,6 +197,15 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   const [syncRunning, setSyncRunning] = useState(false);
   const [syncResult, setSyncResult] = useState<DataSyncExecuteResponseDto | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+
+  const syncSourceTableMeta = useMemo(
+    () => syncSourceTables.find((t) => t.name === syncSourceTable) ?? null,
+    [syncSourceTable, syncSourceTables],
+  );
+  const syncTargetTableMeta = useMemo(
+    () => syncTargetTables.find((t) => t.name === syncTargetTable) ?? null,
+    [syncTargetTable, syncTargetTables],
+  );
 
   useEffect(() => {
     if (syncSourceTables.length > 0 && !syncSourceTables.some((t) => t.name === syncSourceTable)) {
@@ -198,6 +218,52 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
       setSyncTargetTable(syncTargetTables[0]!.name);
     }
   }, [syncTargetTable, syncTargetTables]);
+
+  // Auto-populate visual column mappings whenever source/target table metadata changes
+  useEffect(() => {
+    if (syncSourceTableMeta && syncTargetTableMeta) {
+      setSyncMappingRows(
+        buildInitialColumnMappings(syncSourceTableMeta.columns, syncTargetTableMeta.columns),
+      );
+    } else {
+      setSyncMappingRows([]);
+    }
+  }, [syncSourceTableMeta, syncTargetTableMeta]);
+
+  const validatedSyncMappings = useMemo(
+    () => toActiveColumnMappings(syncMappingRows),
+    [syncMappingRows],
+  );
+
+  const handleAutoMatchMappings = () => {
+    if (!syncSourceTableMeta || !syncTargetTableMeta) return;
+    setSyncMappingRows(
+      buildInitialColumnMappings(syncSourceTableMeta.columns, syncTargetTableMeta.columns),
+    );
+    setSyncPreview(null);
+  };
+
+  const handleAddMappingRow = () => {
+    const srcCols = syncSourceTableMeta?.columns ?? [];
+    const dstCols = syncTargetTableMeta?.columns ?? [];
+    if (srcCols.length === 0 || dstCols.length === 0) return;
+    const usedTargets = new Set(syncMappingRows.map((r) => r.targetColumn.toLowerCase()));
+    const nextTarget =
+      dstCols.find((c) => !usedTargets.has(c.name.toLowerCase()))?.name ?? dstCols[0]!.name;
+    const usedSources = new Set(syncMappingRows.map((r) => r.sourceColumn.toLowerCase()));
+    const nextSource =
+      srcCols.find((c) => !usedSources.has(c.name.toLowerCase()))?.name ?? srcCols[0]!.name;
+    setSyncMappingRows((prev) => [
+      ...prev,
+      {
+        id: `map-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        sourceColumn: nextSource,
+        targetColumn: nextTarget,
+        enabled: true,
+      },
+    ]);
+    setSyncPreview(null);
+  };
 
   const syncSourceCap = capabilityByConnId?.[syncSourceConnId] ?? (syncSourceConnId === conn.id ? capability : undefined);
   const syncTargetCap = capabilityByConnId?.[syncTargetConnId] ?? (syncTargetConnId === conn.id ? capability : undefined);
@@ -218,13 +284,16 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
       toast.warn('请先选择源表和目标表');
       return;
     }
+    if (syncMappingRows.length > 0 && validatedSyncMappings.error) {
+      setSyncError(validatedSyncMappings.error);
+      toast.warn(validatedSyncMappings.error);
+      return;
+    }
     setSyncPreviewing(true);
     setSyncError(null);
     setSyncResult(null);
     setSyncConfirmInput('');
     try {
-      const srcMeta = syncSourceTables.find((t) => t.name === syncSourceTable);
-      const dstMeta = syncTargetTables.find((t) => t.name === syncTargetTable);
       const keys = syncKeyColsInput
         .split(',')
         .map((s) => s.trim())
@@ -232,12 +301,13 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
       const res = await previewDataDiff({
         sourceConnId: syncSourceConnId,
         sourceGeneration: generationById?.[syncSourceConnId] ?? generation,
-        sourceTable: { schema: srcMeta?.schema ?? null, name: syncSourceTable },
+        sourceTable: { schema: syncSourceTableMeta?.schema ?? null, name: syncSourceTable },
         targetConnId: syncTargetConnId,
         targetGeneration: generationById?.[syncTargetConnId] ?? generation,
-        targetTable: { schema: dstMeta?.schema ?? null, name: syncTargetTable },
+        targetTable: { schema: syncTargetTableMeta?.schema ?? null, name: syncTargetTable },
         ownerId,
         keyColumns: keys,
+        columnMappings: validatedSyncMappings.mappings,
       });
       setSyncPreview(res);
       toast.info(
@@ -511,7 +581,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   };
 
   // ==========================================================================
-  // Audit Inspect handler
+  // Audit Inspect & Compliance Export handlers
   // ==========================================================================
   const handleInspectAudit = async (auditId: string) => {
     setAuditDetailLoading(true);
@@ -522,6 +592,46 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
       toast.error(`读取审计详情失败: ${formatIpcError(err)}`);
     } finally {
       setAuditDetailLoading(false);
+    }
+  };
+
+  const handleExportAuditReport = async () => {
+    setAuditExporting(true);
+    setAuditError(null);
+    setAuditExportResult(null);
+    try {
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      const scopeTag = auditConnScope === 'current' ? conn.id.replace(/[^a-zA-Z0-9_-]/g, '_') : 'all';
+      const relPath = `audit-reports/audit-${scopeTag}-${stamp}.${auditExportFormat}`;
+      const handle = await registerScopedTransferFile(relPath);
+      const res = await exportAuditReport({
+        filter: {
+          connId: auditConnScope === 'current' ? conn.id : null,
+          action: auditActionFilter || null,
+          status: auditStatusFilter || null,
+          search: auditSearch.trim() || null,
+        },
+        format: auditExportFormat,
+        destinationHandle: handle,
+        verifyAead: auditExportVerifyAead,
+        includeRedactedPreviews: auditExportIncludePreviews,
+      });
+      setAuditExportResult(res);
+      if (res.tamperedCount > 0) {
+        toast.warn(
+          `审计报告已导出（${res.recordsExported} 条），但检测到 ${res.tamperedCount} 条 AEAD 验签失败记录！`,
+        );
+      } else {
+        toast.success(
+          `合规审计报告已导出：${res.recordsExported} 条（AEAD 验签通过 ${res.verifiedCount} 条）`,
+        );
+      }
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setAuditError(msg);
+      toast.error(`审计报告导出失败: ${msg}`);
+    } finally {
+      setAuditExporting(false);
     }
   };
 
@@ -996,6 +1106,146 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                 </select>
               </label>
             </div>
+
+            {/* Visual Column Mapping Editor */}
+            {syncSourceTableMeta && syncTargetTableMeta && (
+              <div className="rv-ops-preview-box">
+                <div className="rv-ops-card-head">
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>
+                    可视化列映射（已启用 {validatedSyncMappings.mappings.length} / {syncMappingRows.length} 列）
+                  </span>
+                  <div style={{ display: 'inline-flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={handleAutoMatchMappings}
+                    >
+                      自动同名匹配
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={handleAddMappingRow}
+                    >
+                      + 添加映射列
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setSyncMappingRows([]);
+                        setSyncPreview(null);
+                      }}
+                    >
+                      清空
+                    </button>
+                  </div>
+                </div>
+                {syncMappingRows.length === 0 ? (
+                  <div className="rv-muted" style={{ fontSize: 12 }}>
+                    源表与目标表无同名列或已清空，请点击「+ 添加映射列」手动指定字段映射。
+                  </div>
+                ) : (
+                  <div style={{ maxHeight: 200, overflow: 'auto' }}>
+                    <table className="rv-ops-table mono">
+                      <thead>
+                        <tr>
+                          <th style={{ width: 42 }}>启用</th>
+                          <th>源列（{syncSourceTable}）</th>
+                          <th style={{ width: 28, textAlign: 'center' }}>→</th>
+                          <th>目标列（{syncTargetTable}）</th>
+                          <th style={{ width: 64 }}>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {syncMappingRows.map((row) => (
+                          <tr key={row.id}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                checked={row.enabled}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setSyncMappingRows((prev) =>
+                                    prev.map((r) =>
+                                      r.id === row.id ? { ...r, enabled: checked } : r,
+                                    ),
+                                  );
+                                  setSyncPreview(null);
+                                }}
+                              />
+                            </td>
+                            <td>
+                              <select
+                                className="rv-input mono"
+                                value={row.sourceColumn}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setSyncMappingRows((prev) =>
+                                    prev.map((r) =>
+                                      r.id === row.id ? { ...r, sourceColumn: val } : r,
+                                    ),
+                                  );
+                                  setSyncPreview(null);
+                                }}
+                              >
+                                {syncSourceTableMeta.columns.map((c) => (
+                                  <option key={c.name} value={c.name}>
+                                    {c.name} ({c.dataType})
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td style={{ textAlign: 'center' }}>→</td>
+                            <td>
+                              <select
+                                className="rv-input mono"
+                                value={row.targetColumn}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setSyncMappingRows((prev) =>
+                                    prev.map((r) =>
+                                      r.id === row.id ? { ...r, targetColumn: val } : r,
+                                    ),
+                                  );
+                                  setSyncPreview(null);
+                                }}
+                              >
+                                {syncTargetTableMeta.columns.map((c) => (
+                                  <option key={c.name} value={c.name}>
+                                    {c.name} ({c.dataType}
+                                    {c.isPrimaryKey ? ' · PK' : ''})
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                onClick={() => {
+                                  setSyncMappingRows((prev) =>
+                                    prev.filter((r) => r.id !== row.id),
+                                  );
+                                  setSyncPreview(null);
+                                }}
+                              >
+                                移除
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {validatedSyncMappings.error && (
+                  <div className="rv-ops-banner rv-ops-banner-warn">
+                    <span>{validatedSyncMappings.error}</span>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="rv-ops-check-row">
               <label className="rv-check-inline">
@@ -1480,6 +1730,62 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
               {auditLoading ? '查询中...' : '刷新'}
             </button>
           </div>
+
+          <div className="rv-ops-toolbar" style={{ paddingTop: 2 }}>
+            <span className="rv-muted" style={{ fontSize: 12 }}>
+              合规报告导出：
+            </span>
+            <select
+              className="rv-input mono"
+              style={{ width: 96 }}
+              value={auditExportFormat}
+              onChange={(e) => setAuditExportFormat(e.target.value as 'json' | 'csv')}
+            >
+              <option value="json">JSON</option>
+              <option value="csv">CSV</option>
+            </select>
+            <label className="rv-check-inline">
+              <input
+                type="checkbox"
+                checked={auditExportVerifyAead}
+                onChange={(e) => setAuditExportVerifyAead(e.target.checked)}
+              />
+              <span>逐条 AEAD 防篡改验签</span>
+            </label>
+            <label className="rv-check-inline">
+              <input
+                type="checkbox"
+                checked={auditExportIncludePreviews}
+                onChange={(e) => setAuditExportIncludePreviews(e.target.checked)}
+              />
+              <span>附带脱敏前后快照</span>
+            </label>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={auditExporting}
+              onClick={() => void handleExportAuditReport()}
+            >
+              {auditExporting ? '正在验签并导出...' : '导出合规报告'}
+            </button>
+          </div>
+
+          {auditExportResult && (
+            <div
+              className={`rv-ops-banner mono ${auditExportResult.tamperedCount > 0 ? 'rv-ops-banner-warn' : 'rv-ops-banner-ok'}`}
+            >
+              <div>
+                <strong>审计合规报告已原子导出</strong> · 格式{' '}
+                {auditExportResult.format.toUpperCase()} · {auditExportResult.recordsExported} 条 ·
+                AEAD 通过 {auditExportResult.verifiedCount} / 异常{' '}
+                {auditExportResult.tamperedCount} ·{' '}
+                {(auditExportResult.bytesWritten / 1024).toFixed(1)} KiB
+              </div>
+              <div className="rv-truncate" title={auditExportResult.destinationPath}>
+                文件：{auditExportResult.destinationPath}
+              </div>
+            </div>
+          )}
 
           {auditError && <div className="rv-ops-banner rv-ops-banner-err">{auditError}</div>}
 

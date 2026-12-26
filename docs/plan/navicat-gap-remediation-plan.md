@@ -219,13 +219,13 @@ PRD 计划支持连接分组、环境管理、SSH / TLS 等配置。当前桌面
 ### P1：生产效率（核心运维与迁移能力均已完成 — 待在线 PG/MySQL 实库复测）
 
 - ✅ 备份 / 恢复（`backup_start` / `restore_preview` / `restore_execute`：三引擎真流式原子 SQL 逻辑备份 + 脱敏保护 + SQL Guard 预检 + 单事务原子恢复与回滚）；
-- ✅ 表到表和连接到连接迁移 + 数据同步和数据 Diff（`data_diff_preview` / `data_sync_execute`：无损 `ValueEnvelopeV2` 差异比对、`MigrateAppend` / `UpsertSync` / `FullMirror` 原子事务同步、PROD 源/目标 `WriteCapability` 与破坏性表名确认）；
+- ✅ 表到表和连接到连接迁移 + 数据同步和数据 Diff（`data_diff_preview` / `data_sync_execute`：无损 `ValueEnvelopeV2` 差异比对、可视化源列→目标列映射编辑器、`MigrateAppend` / `UpsertSync` / `FullMirror` 原子事务同步、PROD 源/目标 `WriteCapability` 与破坏性表名确认）；
 - ✅ Activity Monitor & Lock / Long Transaction 诊断（`activity_snapshot` / `activity_cancel_session`：本地查询流/传输任务/未提交事务 + SQLite PRAGMA 遥测 + PG `pg_stat_activity` & `pg_blocking_pids` / MySQL `processlist` + 安全取消）；
-- ✅ Audit Viewer（`audit_list` / `audit_detail`：筛选检索 + ChaCha20-Poly1305 AEAD 防篡改验签 + 脱敏前后载荷预览）；
+- ✅ Audit Viewer & 合规报告导出（`audit_list` / `audit_detail` / `audit_export`：筛选检索 + ChaCha20-Poly1305 AEAD 防篡改验签 + 脱敏前后载荷预览 + 原子 CSV/JSON 合规报告导出）；
 - ✅ PII 规则管理（`pii_rule_list` / `pii_rule_save` / `pii_rule_delete`：持久化至 `rivet_meta.db::pii_rules` 并实时同步到 `DefaultMaskingPolicy`）；
 - ✅ 查询文件夹、Pin、搜索（侧边栏折叠文件夹树 + 置顶 + 实时搜索，持久化至 `saved_queries`）；
 - ✅ 工作区标签恢复（无敏感数据的轻量级标签页持久化与启动恢复）；
-- ⏳ 待续做：已保存查询多版本历史与团队共享、审计日志 CSV/JSON 报告导出、在线 PG/MySQL 容器全量回归。
+- ⏳ 待续做：已保存查询多版本历史与团队共享、在线 PG/MySQL 容器全量回归。
 
 ### P2：生态扩展
 

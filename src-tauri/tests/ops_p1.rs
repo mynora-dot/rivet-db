@@ -3,9 +3,9 @@ use rivet_db_lib::api::transfer::ExportMaskMode;
 use rivet_db_lib::commands::ops::{
     cancel_activity_target_with_stores, capture_activity_snapshot_with_stores,
     delete_pii_rule_with_stores, execute_logical_backup_with_stores, execute_restore_with_stores,
-    preview_restore_with_stores, save_pii_rule_with_stores, ActivityCancelRequest,
-    ActivityCancelTargetKind, BackupRequest, PiiRuleSaveRequest, RestoreExecuteRequest,
-    RestorePreviewRequest,
+    export_audit_report_with_stores, preview_restore_with_stores, save_pii_rule_with_stores,
+    ActivityCancelRequest, ActivityCancelTargetKind, AuditExportFormat, AuditExportRequest,
+    BackupRequest, PiiRuleSaveRequest, RestoreExecuteRequest, RestorePreviewRequest,
 };
 use rivet_db_lib::commands::transaction::{SqlTransactionManager, SqlTxBaseRequest};
 use rivet_db_lib::commands::transfer::TransferTaskRegistry;
@@ -655,4 +655,143 @@ async fn p1_activity_monitor_captures_sqlite_telemetry_open_transactions_and_can
     .unwrap();
     assert!(cancel_tx.cancelled);
     assert!(!tx_mgr.status("act-dev", 1, "sql-tab-1").active);
+}
+
+#[test]
+fn p1_audit_compliance_report_export_verifies_aead_and_redacts_secrets() {
+    let dir = tempdir().unwrap();
+    let meta_db = dir.path().join("meta.db");
+    let export_root = dir.path().join("exports");
+    std::fs::create_dir_all(export_root.join("audit-reports")).unwrap();
+
+    let audit = SqliteAuditStore::open(&meta_db, 30).unwrap();
+    let scoped = ScopedFileRegistry::new();
+
+    // Insert 2 encrypted audit records: one intact, one later tampered
+    for (id, payload) in [
+        (
+            "audit-exp-1",
+            br#"{"sql":"UPDATE users SET email='secret@corp.com'","token":"sk-leak-001"}"#.as_slice(),
+        ),
+        (
+            "audit-exp-2",
+            br#"{"sql":"DELETE FROM orders WHERE id = 9","apiKey":"sk-leak-002"}"#.as_slice(),
+        ),
+    ] {
+        let before = audit.seal_payload(payload).unwrap();
+        audit
+            .append(AuditRecordInput {
+                audit_id: id.into(),
+                conn_id: "conn-1".into(),
+                generation: 1,
+                owner_id_hash: "fnv1a64:1111".into(),
+                action: AuditAction::Ddl,
+                request_hash: "fnv1a64:2222".into(),
+                target: None,
+                before: Some(before),
+                after: None,
+                metadata: serde_json::json!({"email": "meta@corp.com", "op": "compliance_test"}),
+                status: AuditStatus::Committed,
+            })
+            .unwrap();
+    }
+
+    // Tamper 1 byte of audit-exp-2 ciphertext
+    {
+        let raw_conn = rusqlite::Connection::open(&meta_db).unwrap();
+        let mut ct: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT before_ciphertext FROM audit_records WHERE id = 'audit-exp-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let last = ct.len() - 1;
+        ct[last] ^= 0x55;
+        raw_conn
+            .execute(
+                "UPDATE audit_records SET before_ciphertext = ?1 WHERE id = 'audit-exp-2'",
+                rusqlite::params![ct],
+            )
+            .unwrap();
+    }
+
+    // 1. Export JSON compliance report
+    let json_handle = scoped
+        .register_for_purpose_under(
+            &export_root,
+            Path::new("audit-reports/report.json"),
+            ScopedFilePurpose::ExportDestination,
+        )
+        .unwrap();
+    let json_res = export_audit_report_with_stores(
+        &audit,
+        &scoped,
+        AuditExportRequest {
+            filter: AuditListFilter::default(),
+            format: AuditExportFormat::Json,
+            destination_handle: json_handle.clone(),
+            verify_aead: true,
+            include_redacted_previews: true,
+            max_records: None,
+        },
+    )
+    .expect("JSON audit report export should succeed");
+
+    assert_eq!(json_res.records_exported, 2);
+    assert_eq!(json_res.verified_count, 1);
+    assert_eq!(json_res.tampered_count, 1);
+
+    let json_text = std::fs::read_to_string(&json_res.destination_path).unwrap();
+    assert!(!json_text.contains("secret@corp.com"));
+    assert!(!json_text.contains("sk-leak-001"));
+    assert!(!json_text.contains("meta@corp.com"));
+    assert!(json_text.contains("rivet_aead_audit_compliance_report"));
+
+    // Single-use handle must reject reuse
+    let reuse_err = export_audit_report_with_stores(
+        &audit,
+        &scoped,
+        AuditExportRequest {
+            filter: AuditListFilter::default(),
+            format: AuditExportFormat::Json,
+            destination_handle: json_handle,
+            verify_aead: true,
+            include_redacted_previews: true,
+            max_records: None,
+        },
+    )
+    .expect_err("reusing consumed audit export handle must fail");
+    assert_eq!(reuse_err.code, ErrorCode::ExportPathDenied);
+
+    // 2. Export CSV compliance report
+    let csv_handle = scoped
+        .register_for_purpose_under(
+            &export_root,
+            Path::new("audit-reports/report.csv"),
+            ScopedFilePurpose::ExportDestination,
+        )
+        .unwrap();
+    let csv_res = export_audit_report_with_stores(
+        &audit,
+        &scoped,
+        AuditExportRequest {
+            filter: AuditListFilter::default(),
+            format: AuditExportFormat::Csv,
+            destination_handle: csv_handle,
+            verify_aead: true,
+            include_redacted_previews: true,
+            max_records: None,
+        },
+    )
+    .expect("CSV audit report export should succeed");
+
+    assert_eq!(csv_res.records_exported, 2);
+    assert_eq!(csv_res.verified_count, 1);
+    assert_eq!(csv_res.tampered_count, 1);
+    let csv_text = std::fs::read_to_string(&csv_res.destination_path).unwrap();
+    assert!(csv_text.contains("VERIFIED"));
+    assert!(csv_text.contains("TAMPERED"));
+    assert!(!csv_text.contains("secret@corp.com"));
+    assert!(!csv_text.contains("sk-leak-001"));
 }

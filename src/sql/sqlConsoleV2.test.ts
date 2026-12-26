@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import type { SchemaSnapshotDto } from '../ipc/query_v1';
 import { buildSchemaCompletions, extractTableAliases } from './completion';
+import {
+  findCurrentStatementRange,
+  quoteSqlForCopy,
+  toggleSqlLineComments,
+  transformSqlTextCase,
+} from './editor';
 import { buildReadOnlyExplainSql, parseNativeExplainResult } from './explain';
 import { formatSqlScript } from './formatter';
 import { bindSqlParameters, extractSqlParameters } from './parameters';
+import { resolveEditableResultTarget } from './resultEdit';
 
 const SAMPLE_SNAP: SchemaSnapshotDto = {
   connId: 'sqlite-default',
@@ -70,15 +77,27 @@ describe('P0-C SQL Console v2 helpers', () => {
     expect(generalRes!.options.some((o) => o.label === 'calc_total')).toBe(true);
   });
 
-  it('formats multi-statement SQL while preserving string literals and comments', () => {
+  it('formats multi-statement SQL while preserving numbers, operators, params, literals, and comments', () => {
     const raw =
-      "-- keep comment\nselect id, 'from where select' as msg from orders where status = 'PAID' and id > 10; select count(*) from users;";
+      "-- keep comment\nselect o.id, o.snowflake_id, o.order_no, u.username, 'from where select' as msg from orders o join users u on u.id = o.user_id where o.status = 'PAID' and o.id >= 100 and o.amount != 12.34 and o.snowflake_id = :sf_id and o.id::bigint > 1871549203847192576 order by o.id asc limit 100; select count(*) from users;";
     const formatted = formatSqlScript(raw);
     expect(formatted).toContain('-- keep comment');
     expect(formatted).toContain("'from where select'");
-    expect(formatted).toContain('\nFROM orders');
-    expect(formatted).toContain('\nWHERE status');
-    expect(formatted).toContain(';\n\nSELECT');
+    expect(formatted).toContain('LIMIT 100;');
+    expect(formatted).not.toContain('1 0 0');
+    expect(formatted).toContain('o.id >= 100');
+    expect(formatted).toContain('o.amount != 12.34');
+    expect(formatted).toContain(':sf_id');
+    expect(formatted).toContain('o.id::bigint > 1871549203847192576');
+    expect(formatted).toContain('SELECT\n  o.id,\n  o.snowflake_id,');
+    expect(formatted).toContain('\nFROM orders o');
+    expect(formatted).toContain('\n  ON u.id = o.user_id');
+    expect(formatted).toContain('\nWHERE o.status');
+    expect(formatted).toContain(';\n\nSELECT COUNT(*)');
+
+    const compact = formatSqlScript(formatted, { mode: 'compact' });
+    expect(compact).toContain('LIMIT 100;');
+    expect(compact).not.toContain('\nFROM');
   });
 
   it('extracts and losslessly binds named parameters without JS Number precision loss', () => {
@@ -161,5 +180,82 @@ describe('P0-C SQL Console v2 helpers', () => {
     const myPlan = parseNativeExplainResult('mysql', ['EXPLAIN'], [[{ kind: 'json', text: myJson, binary: false }]]);
     expect(myPlan.nodes[0]?.badge).toBe('index');
     expect(myPlan.nodes[0]?.indexName).toBe('idx_orders_user_status');
+  });
+
+  it('resolves Navicat-style editable SQL results safely for single-table and JOIN base columns', () => {
+    const single = resolveEditableResultTarget(
+      'SELECT id, snowflake_id, user_id FROM orders ORDER BY id ASC LIMIT 50;',
+      ['id', 'snowflake_id', 'user_id'],
+      SAMPLE_SNAP,
+    );
+    expect(single.editable).toBe(true);
+    expect(single.isJoinBaseOnly).toBe(false);
+    expect(single.pkColumns).toEqual(['id']);
+    expect(single.editableColumns.has('snowflake_id')).toBe(true);
+    expect(single.readOnlyColumns.size).toBe(0);
+
+    // JOIN query: base table orders columns are editable, joined users.email is strictly read-only
+    const joined = resolveEditableResultTarget(
+      'SELECT o.id, o.snowflake_id, u.email FROM orders o JOIN users u ON u.id = o.user_id LIMIT 100;',
+      ['id', 'snowflake_id', 'email'],
+      SAMPLE_SNAP,
+    );
+    expect(joined.editable).toBe(true);
+    expect(joined.isJoinBaseOnly).toBe(true);
+    expect(joined.tableMeta?.name).toBe('orders');
+    expect(joined.editableColumns.has('snowflake_id')).toBe(true);
+    expect(joined.readOnlyColumns.has('email')).toBe(true);
+
+    // Missing primary key or GROUP BY must be read-only
+    const noPk = resolveEditableResultTarget(
+      'SELECT snowflake_id FROM orders;',
+      ['snowflake_id'],
+      SAMPLE_SNAP,
+    );
+    expect(noPk.editable).toBe(false);
+
+    const agg = resolveEditableResultTarget(
+      'SELECT user_id, COUNT(*) AS cnt FROM orders GROUP BY user_id;',
+      ['user_id', 'cnt'],
+      SAMPLE_SNAP,
+    );
+    expect(agg.editable).toBe(false);
+  });
+
+  it('toggles SQL line comments and transforms selection case cleanly', () => {
+    const raw = '  SELECT id\n  FROM orders\n\n  WHERE id = 1;';
+    const commented = toggleSqlLineComments(raw);
+    expect(commented).toBe('  -- SELECT id\n  -- FROM orders\n\n  -- WHERE id = 1;');
+    expect(toggleSqlLineComments(commented)).toBe(raw);
+
+    // Mixed commented + uncommented lines should comment all non-empty lines first
+    const mixed = '-- SELECT id\nFROM orders';
+    expect(toggleSqlLineComments(mixed)).toBe('-- -- SELECT id\n-- FROM orders');
+
+    expect(transformSqlTextCase('select id from Orders', 'upper')).toBe('SELECT ID FROM ORDERS');
+    expect(transformSqlTextCase('SELECT ID FROM ORDERS', 'lower')).toBe('select id from orders');
+  });
+
+  it('finds current SQL statement range around cursor and quotes SQL cleanly for copy', () => {
+    const script =
+      "SELECT 'a;b' AS s FROM orders;\n-- semicolon ; in comment\nSELECT * FROM users WHERE id = 1;";
+    const firstEnd = script.indexOf(';');
+    // Cursor inside first statement (even near string literal semicolon)
+    const stmt1 = findCurrentStatementRange(script, 10);
+    expect(stmt1?.text).toBe("SELECT 'a;b' AS s FROM orders;");
+
+    // Cursor inside second statement
+    const secondStart = script.indexOf('SELECT * FROM users');
+    const stmt2 = findCurrentStatementRange(script, secondStart + 5);
+    expect(stmt2?.text).toBe('-- semicolon ; in comment\nSELECT * FROM users WHERE id = 1;');
+    expect(stmt2?.from).toBeGreaterThan(firstEnd);
+
+    // Quote copy styles
+    expect(quoteSqlForCopy("O'Reilly", 'single')).toBe("'O''Reilly'");
+    expect(quoteSqlForCopy('a"b', 'double')).toBe('"a""b"');
+    expect(quoteSqlForCopy('my_table', 'backtick')).toBe('`my_table`');
+    expect(quoteSqlForCopy('SELECT 1\nFROM t', 'code-string')).toBe(
+      '"SELECT 1 \\n" +\n"FROM t"',
+    );
   });
 });

@@ -1535,8 +1535,28 @@ export async function listAuditRecords(filter?: AuditListFilterDto): Promise<Aud
   return invoke<AuditListPageDto>('audit_list', { filter: filter ?? null });
 }
 
+export interface AuditExportResultDto {
+  recordsExported: number;
+  verifiedCount: number;
+  tamperedCount: number;
+  bytesWritten: number;
+  format: 'csv' | 'json';
+  destinationPath: string;
+}
+
 export async function inspectAuditRecord(auditId: string): Promise<AuditRecordDetailDto> {
   return invoke<AuditRecordDetailDto>('audit_detail', { auditId });
+}
+
+export async function exportAuditReport(request: {
+  filter?: AuditListFilterDto;
+  format: 'csv' | 'json';
+  destinationHandle: string;
+  verifyAead?: boolean;
+  includeRedactedPreviews?: boolean;
+  maxRecords?: number;
+}): Promise<AuditExportResultDto> {
+  return invoke<AuditExportResultDto>('audit_export', { request });
 }
 
 export async function listPiiRules(connId?: string | null): Promise<PiiRuleRecordDto[]> {

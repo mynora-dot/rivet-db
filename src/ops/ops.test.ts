@@ -7,12 +7,14 @@ import type {
 import { groupSavedQueries } from '../sql/savedQueries';
 import type { TabView } from '../store/workspace';
 import {
+  buildInitialColumnMappings,
   buildPersistedWorkspaceSnapshot,
   evaluateDataSyncExecutionGate,
   evaluateRestoreExecutionGate,
   formatAuditActionLabel,
   formatAuditStatusLabel,
   parsePersistedWorkspaceSnapshot,
+  toActiveColumnMappings,
 } from './types';
 
 function makePreview(overrides?: Partial<RestorePreviewResponseDto>): RestorePreviewResponseDto {
@@ -218,5 +220,42 @@ describe('P1 Ops Workbench safety gates & workspace persistence', () => {
     const filtered = groupSavedQueries(queries, '巡检');
     expect(filtered.totalMatched).toBe(1);
     expect(filtered.folders[0]?.items[0]?.id).toBe('q2');
+  });
+
+  it('auto-matches columns and rejects duplicate target column mappings in visual mapper', () => {
+    const srcCols = [
+      { name: 'id', dataType: 'INTEGER', nullable: false, isPrimaryKey: true },
+      { name: 'User_Email', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+      { name: 'legacy_amt', dataType: 'TEXT', nullable: true, isPrimaryKey: false },
+    ];
+    const dstCols = [
+      { name: 'id', dataType: 'INTEGER', nullable: false, isPrimaryKey: true },
+      { name: 'user_email', dataType: 'TEXT', nullable: false, isPrimaryKey: false },
+      { name: 'balance', dataType: 'TEXT', nullable: true, isPrimaryKey: false },
+    ];
+
+    const initial = buildInitialColumnMappings(srcCols, dstCols);
+    expect(initial.map((r) => `${r.sourceColumn}->${r.targetColumn}`)).toEqual([
+      'id->id',
+      'User_Email->user_email',
+    ]);
+
+    // Add valid renamed column mapping
+    const renamed = [
+      ...initial,
+      { id: 'custom-1', sourceColumn: 'legacy_amt', targetColumn: 'balance', enabled: true },
+    ];
+    const valid = toActiveColumnMappings(renamed);
+    expect(valid.error).toBeUndefined();
+    expect(valid.mappings).toHaveLength(3);
+
+    // Duplicate target column must be flagged
+    const dup = [
+      ...initial,
+      { id: 'dup-1', sourceColumn: 'legacy_amt', targetColumn: 'USER_EMAIL', enabled: true },
+    ];
+    const invalid = toActiveColumnMappings(dup);
+    expect(invalid.error).toContain('重复映射');
+    expect(invalid.duplicateTargets).toEqual(['USER_EMAIL']);
   });
 });

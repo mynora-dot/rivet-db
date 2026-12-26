@@ -2387,6 +2387,250 @@ pub fn audit_detail(
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditExportFormat {
+    Csv,
+    Json,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditExportRequest {
+    #[serde(default)]
+    pub filter: AuditListFilter,
+    pub format: AuditExportFormat,
+    pub destination_handle: String,
+    #[serde(default = "default_true")]
+    pub verify_aead: bool,
+    #[serde(default = "default_true")]
+    pub include_redacted_previews: bool,
+    #[serde(default)]
+    pub max_records: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditExportResult {
+    pub records_exported: usize,
+    pub verified_count: usize,
+    pub tampered_count: usize,
+    pub bytes_written: u64,
+    pub format: AuditExportFormat,
+    pub destination_path: String,
+}
+
+fn escape_audit_csv_cell(raw: &str) -> String {
+    if raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r') {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Exports filtered AEAD audit records into an atomic compliance report (CSV or JSON)
+/// inside a single-use `ExportDestination` scoped handle.
+/// Every exported preview is cryptographically AEAD-verified and strictly redacted
+/// (NEVER exports raw key material or unredacted secrets/PII).
+pub fn export_audit_report_with_stores(
+    audit_store: &SqliteAuditStore,
+    scoped_files: &ScopedFileRegistry,
+    request: AuditExportRequest,
+) -> Result<AuditExportResult, ApiError> {
+    let scoped_dest = scoped_files.take_handle_for(
+        &request.destination_handle,
+        ScopedFilePurpose::ExportDestination,
+    )?;
+
+    let max_records = request.max_records.unwrap_or(5_000).clamp(1, 10_000);
+    let mut all_rows = Vec::new();
+    let mut offset = request.filter.offset.unwrap_or(0);
+    let mut key_ref = audit_store.key_ref().to_string();
+
+    while all_rows.len() < max_records {
+        let batch_limit = (max_records - all_rows.len()).min(500);
+        let page = audit_store
+            .list_records(&AuditListFilter {
+                conn_id: request.filter.conn_id.clone(),
+                action: request.filter.action.clone(),
+                status: request.filter.status.clone(),
+                search: request.filter.search.clone(),
+                limit: Some(batch_limit),
+                offset: Some(offset),
+            })
+            .map_err(ApiError::from)?;
+        key_ref = page.key_ref;
+        let fetched = page.records.len();
+        if fetched == 0 {
+            break;
+        }
+        all_rows.extend(page.records);
+        offset += fetched;
+        if all_rows.len() >= page.total_count || fetched < batch_limit {
+            break;
+        }
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExportedAuditRow {
+        id: String,
+        created_at: String,
+        conn_id: Option<String>,
+        generation: u64,
+        action: String,
+        status: String,
+        target_object: Option<String>,
+        owner_id_hash: String,
+        request_hash: String,
+        encryption_key_ref: Option<String>,
+        integrity_verified: Option<bool>,
+        verification_error: Option<String>,
+        metadata_redacted: String,
+        before_preview: Option<String>,
+        after_preview: Option<String>,
+        expires_at: Option<String>,
+    }
+
+    let mut verified_count = 0usize;
+    let mut tampered_count = 0usize;
+    let mut exported_rows = Vec::with_capacity(all_rows.len());
+
+    for row in all_rows {
+        let meta_safe = redact_log_message(&crate::security::masking::mask_json_string(
+            &row.metadata_json,
+        ));
+        let (integrity_verified, verification_error, before_preview, after_preview) =
+            if request.verify_aead || request.include_redacted_previews {
+                if let Some(detail) = audit_store.inspect_record(&row.id).map_err(ApiError::from)? {
+                    if detail.integrity_verified {
+                        verified_count += 1;
+                    } else {
+                        tampered_count += 1;
+                    }
+                    (
+                        Some(detail.integrity_verified),
+                        detail.verification_error,
+                        if request.include_redacted_previews {
+                            detail.before_preview
+                        } else {
+                            None
+                        },
+                        if request.include_redacted_previews {
+                            detail.after_preview
+                        } else {
+                            None
+                        },
+                    )
+                } else {
+                    (None, None, None, None)
+                }
+            } else {
+                (None, None, None, None)
+            };
+
+        exported_rows.push(ExportedAuditRow {
+            id: row.id,
+            created_at: row.created_at,
+            conn_id: row.conn_id,
+            generation: row.generation,
+            action: row.action,
+            status: row.status,
+            target_object: row.target_object,
+            owner_id_hash: row.owner_id_hash,
+            request_hash: row.request_hash,
+            encryption_key_ref: row.encryption_key_ref,
+            integrity_verified,
+            verification_error,
+            metadata_redacted: meta_safe,
+            before_preview,
+            after_preview,
+            expires_at: row.expires_at,
+        });
+    }
+
+    let mut tmp = AtomicTempFile::create(&scoped_dest)?;
+    let mut bytes_written: u64 = 0;
+
+    match request.format {
+        AuditExportFormat::Csv => {
+            // UTF-8 BOM for seamless Excel opening
+            tmp.write_all_bytes(&[0xEF, 0xBB, 0xBF])?;
+            bytes_written += 3;
+            let header = "id,createdAt,connId,generation,action,status,targetObject,ownerIdHash,requestHash,encryptionKeyRef,integrityVerified,verificationError,metadataRedacted,beforePreview,afterPreview,expiresAt\r\n";
+            tmp.write_all_bytes(header.as_bytes())?;
+            bytes_written += header.len() as u64;
+
+            for r in &exported_rows {
+                let fields = [
+                    escape_audit_csv_cell(&r.id),
+                    escape_audit_csv_cell(&r.created_at),
+                    escape_audit_csv_cell(r.conn_id.as_deref().unwrap_or("")),
+                    r.generation.to_string(),
+                    escape_audit_csv_cell(&r.action),
+                    escape_audit_csv_cell(&r.status),
+                    escape_audit_csv_cell(r.target_object.as_deref().unwrap_or("")),
+                    escape_audit_csv_cell(&r.owner_id_hash),
+                    escape_audit_csv_cell(&r.request_hash),
+                    escape_audit_csv_cell(r.encryption_key_ref.as_deref().unwrap_or("")),
+                    escape_audit_csv_cell(match r.integrity_verified {
+                        Some(true) => "VERIFIED",
+                        Some(false) => "TAMPERED",
+                        None => "SKIPPED",
+                    }),
+                    escape_audit_csv_cell(r.verification_error.as_deref().unwrap_or("")),
+                    escape_audit_csv_cell(&r.metadata_redacted),
+                    escape_audit_csv_cell(r.before_preview.as_deref().unwrap_or("")),
+                    escape_audit_csv_cell(r.after_preview.as_deref().unwrap_or("")),
+                    escape_audit_csv_cell(r.expires_at.as_deref().unwrap_or("")),
+                ];
+                let line = format!("{}\r\n", fields.join(","));
+                tmp.write_all_bytes(line.as_bytes())?;
+                bytes_written += line.len() as u64;
+            }
+        }
+        AuditExportFormat::Json => {
+            let report = serde_json::json!({
+                "reportType": "rivet_aead_audit_compliance_report",
+                "generatedAt": Utc::now().to_rfc3339(),
+                "keyRef": key_ref,
+                "verifyAead": request.verify_aead,
+                "includeRedactedPreviews": request.include_redacted_previews,
+                "summary": {
+                    "recordsExported": exported_rows.len(),
+                    "verifiedCount": verified_count,
+                    "tamperedCount": tampered_count,
+                },
+                "records": exported_rows,
+            });
+            let json_bytes = serde_json::to_vec_pretty(&report)
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            tmp.write_all_bytes(&json_bytes)?;
+            tmp.write_all_bytes(b"\n")?;
+            bytes_written += (json_bytes.len() + 1) as u64;
+        }
+    }
+
+    let final_path = tmp.commit()?;
+    Ok(AuditExportResult {
+        records_exported: exported_rows.len(),
+        verified_count,
+        tampered_count,
+        bytes_written,
+        format: request.format,
+        destination_path: final_path.to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command]
+pub fn audit_export(
+    audit_store: State<'_, Arc<SqliteAuditStore>>,
+    scoped_files: State<'_, Arc<ScopedFileRegistry>>,
+    request: AuditExportRequest,
+) -> Result<AuditExportResult, ApiError> {
+    export_audit_report_with_stores(audit_store.as_ref(), scoped_files.as_ref(), request)
+}
+
 #[tauri::command]
 pub fn pii_rule_list(
     meta: State<'_, Arc<MetaStore>>,

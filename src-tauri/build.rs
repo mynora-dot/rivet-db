@@ -65,6 +65,7 @@ fn main() {
         "restore_execute",
         "audit_list",
         "audit_detail",
+        "audit_export",
         "pii_rule_list",
         "pii_rule_save",
         "pii_rule_delete",

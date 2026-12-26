@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from '../components/ContextMenu';
 import {
   IconAlertTriangle,
   IconCheck,
+  IconChevronDown,
+  IconCode,
   IconCpu,
+  IconDatabase,
   IconFileCode,
   IconHistory,
-  IconLock,
+  IconPanelRight,
   IconPlay,
   IconSave,
   IconSearch,
@@ -25,7 +29,9 @@ import {
   beginSqlTx,
   cancelQueryV1,
   cancelTransferTask,
+  commitGridTx,
   commitSqlTx,
+  discoverConnectionCatalog,
   execInSqlTx,
   executeSqlWrite,
   formatIpcError,
@@ -39,6 +45,7 @@ import {
   startExport,
   startQueryV1,
   type ApiErrorShape,
+  type CatalogDiscoveryResponseDto,
   type QueryHistoryDto,
   type QueryStreamEventV1,
   type SchemaSnapshotDto,
@@ -54,17 +61,27 @@ import {
   createInitialKeysetState,
   type PageSize,
 } from '../grid/keyset';
-import type { ConnectionState } from '../store/connection';
+import {
+  buildInsertChangesFromDrafts,
+  buildRowChangesFromSnapshots,
+  countStagedChanges,
+  stageCellEditOnSnapshots,
+  toggleStageDeleteOnSnapshots,
+  type StagedInsertRow,
+  type StagedRowSnapshot,
+} from '../grid/staging';
+import type { ConnectionState, ConnectionView } from '../store/connection';
 import { useWorkspaceStore, type TabView } from '../store/workspace';
-import { redactSqlForHistory } from './editor';
+import { quoteSqlForCopy, redactSqlForHistory, type SqlQuoteCopyStyle } from './editor';
 import { buildReadOnlyExplainSql, parseNativeExplainResult } from './explain';
-import { formatSqlScript } from './formatter';
+import { formatSqlScript, type SqlFormatMode } from './formatter';
 import {
   bindSqlParameters,
   extractSqlParameters,
   type SqlParamBinding,
   type SqlParamValueType,
 } from './parameters';
+import { resolveEditableResultTarget } from './resultEdit';
 import { SqlEditor, type SqlEditorHandle } from './SqlEditor';
 
 const isTauriRuntime =
@@ -74,12 +91,20 @@ const isTauriRuntime =
 export interface SqlConsoleProps {
   tab: TabView;
   engine?: 'sqlite' | 'mysql' | 'postgres';
+  connName?: string;
+  databaseName?: string;
+  connections?: ConnectionView[];
   generation: number;
   readOnly: boolean;
   connectionState?: ConnectionState;
   schemaSnapshot?: SchemaSnapshotDto | null;
   capabilityToken?: string | null;
   executeSignal?: number;
+  commitSignal?: number;
+  snippetsOpen?: boolean;
+  onToggleSnippets?: () => void;
+  onSelectConnection?: (nextConnId: string) => void;
+  onSwitchDatabaseOrSchema?: (nextValue: string) => Promise<void>;
   onSaveQuery?: (title: string, sqlText: string, saveAsNew?: boolean) => Promise<void>;
   onOpenAiAssistant?: () => void;
   onSchemaChanged?: () => void;
@@ -147,12 +172,20 @@ function isLikelyWriteOrDdlSql(sql: string): boolean {
 export const SqlConsole: React.FC<SqlConsoleProps> = ({
   tab,
   engine = 'sqlite',
+  connName,
+  databaseName,
+  connections = [],
   generation,
   readOnly,
   connectionState = 'ready',
   schemaSnapshot = null,
   capabilityToken = null,
   executeSignal = 0,
+  commitSignal = 0,
+  snippetsOpen = false,
+  onToggleSnippets,
+  onSelectConnection,
+  onSwitchDatabaseOrSchema,
   onSaveQuery,
   onOpenAiAssistant,
   onSchemaChanged,
@@ -160,10 +193,19 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 }) => {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
   const [subTab, setSubTab] = useState<'results' | 'explain' | 'history'>('results');
-  const [editorHeight, setEditorHeight] = useState(215);
+  const [editorHeight, setEditorHeight] = useState(268);
+  const [resultPaneCollapsed, setResultPaneCollapsed] = useState(false);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [showSaveBar, setShowSaveBar] = useState(false);
+  const [showFormatMenu, setShowFormatMenu] = useState(false);
+  const [showTemplateMenu, setShowTemplateMenu] = useState(false);
+  const [editorMenu, setEditorMenu] = useState<ContextMenuState | null>(null);
   const [saveTitle, setSaveTitle] = useState('');
+  const [catalog, setCatalog] = useState<CatalogDiscoveryResponseDto | null>(null);
+  const [switchingCatalog, setSwitchingCatalog] = useState(false);
+  const [resultStagedRows, setResultStagedRows] = useState<Record<string, StagedRowSnapshot>>({});
+  const [resultInsertedRows, setResultInsertedRows] = useState<StagedInsertRow[]>([]);
+  const [committingResultEdits, setCommittingResultEdits] = useState(false);
   const [savingQuery, setSavingQuery] = useState(false);
   const [selectedSql, setSelectedSql] = useState('');
   const [writingExec, setWritingExec] = useState(false);
@@ -655,6 +697,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         sqlOverride === undefined ? editorRef.current?.getSelectedSql() ?? selectedSql : '';
       const rawSql = (sqlOverride ?? (editorSelection || tab.sqlText)).trim();
       if (!rawSql) return;
+      setResultPaneCollapsed(false);
 
       // Apply named parameter bindings if present in the target SQL
       let sql = rawSql;
@@ -1252,75 +1295,544 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const displayedColumns = activeResultSet ? activeResultSet.columns : tab.result.columns;
   const displayedRows = activeResultSet ? activeResultSet.rows : tab.result.rows;
   const displayedTotalRows = activeResultSet ? activeResultSet.totalRows : tab.result.totalRows;
+  const activeResultSql = activeResultSet?.sql || tab.sqlText;
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
   const warningCount = diagnostics.filter((d) => d.severity === 'warning').length;
 
+  // Load real database / schema catalog for the active SQL tab connection
+  useEffect(() => {
+    let cancelled = false;
+    if (!isTauriRuntime || connectionState !== 'ready') {
+      setCatalog(null);
+      return;
+    }
+    void discoverConnectionCatalog({ connId: tab.connId, generation })
+      .then((res) => {
+        if (!cancelled) setCatalog(res);
+      })
+      .catch(() => {
+        if (!cancelled) setCatalog(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connectionState, generation, tab.connId]);
+
+  const dbSelectorChoices = useMemo(() => {
+    if (engine === 'postgres' && catalog && catalog.schemas.length > 0) {
+      return catalog.schemas;
+    }
+    if (catalog && catalog.databases.length > 0) {
+      return catalog.databases;
+    }
+    const fallback = databaseName ? databaseName.split(/[\\/]/).pop() || databaseName : engine;
+    return [fallback];
+  }, [catalog, databaseName, engine]);
+
+  const currentDbSelectorValue = useMemo(() => {
+    if (engine === 'postgres') {
+      return catalog?.currentSchema ?? databaseName ?? dbSelectorChoices[0] ?? 'public';
+    }
+    if (engine === 'mysql') {
+      return catalog?.currentDatabase ?? databaseName ?? dbSelectorChoices[0] ?? '';
+    }
+    return catalog?.currentDatabase ?? (databaseName ? databaseName.split(/[\\/]/).pop() || 'main' : 'main');
+  }, [catalog?.currentDatabase, catalog?.currentSchema, databaseName, dbSelectorChoices, engine]);
+
+  // Resolve whether current SQL result set supports Navicat-style quick inline editing
+  const editTarget = useMemo(
+    () => resolveEditableResultTarget(activeResultSql, displayedColumns, schemaSnapshot),
+    [activeResultSql, displayedColumns, schemaSnapshot],
+  );
+
+  // Reset staged edits whenever result set identity, rows, or connection changes
+  useEffect(() => {
+    setResultStagedRows({});
+    setResultInsertedRows([]);
+  }, [activeResultSet?.id, displayedRows, generation, tab.connId]);
+
+  const resultStagedCounts = useMemo(
+    () => countStagedChanges(resultStagedRows, resultInsertedRows),
+    [resultInsertedRows, resultStagedRows],
+  );
+
+  const buildResultTypedEnvelope = useCallback(
+    (raw: string, isNull: boolean, orig?: ValueEnvelopeV2, declaredType?: string): ValueEnvelopeV2 => {
+      if (isNull) return { kind: 'null', nullable: true };
+      const dt = (declaredType ?? '').toUpperCase();
+      if (orig?.kind === 'int64' || dt.includes('INT')) {
+        return { kind: 'int64', text: raw.trim(), signed: true };
+      }
+      if (orig?.kind === 'uInt64') {
+        return { kind: 'uInt64', text: raw.trim() };
+      }
+      if (orig?.kind === 'decimal' || dt.includes('DECIMAL') || dt.includes('NUMERIC')) {
+        const trimmed = raw.trim();
+        const dotIdx = trimmed.indexOf('.');
+        const scale = dotIdx >= 0 ? trimmed.length - dotIdx - 1 : 0;
+        const precision = Math.max(1, trimmed.replace(/[-+.]/g, '').length);
+        return { kind: 'decimal', text: trimmed, precision, scale };
+      }
+      if (orig?.kind === 'json' || dt.includes('JSON')) {
+        return { kind: 'json', text: raw, binary: false };
+      }
+      return { kind: 'text', text: raw };
+    },
+    [],
+  );
+
+  const handleResultStageEdit = useCallback(
+    (rowIndex: number, colIndex: number, nextRaw: string, isNull: boolean) => {
+      if (!editTarget.editable || !editTarget.tableMeta) return;
+      const origRow = displayedRows[rowIndex];
+      const colName = displayedColumns[colIndex];
+      if (!origRow || !colName) return;
+      if (editTarget.readOnlyColumns.has(colName)) {
+        toast.info(`列「${colName}」来自关联表，仅主表 ${editTarget.tableMeta.name} 的列可快速编辑`);
+        return;
+      }
+      const meta = editTarget.tableMeta.columns.find((c) => c.name === colName);
+      const nextVal = buildResultTypedEnvelope(nextRaw, isNull, origRow[colIndex], meta?.dataType);
+      setResultStagedRows((prev) => {
+        const res = stageCellEditOnSnapshots(prev, {
+          connId: tab.connId,
+          generation,
+          tableName: editTarget.tableMeta!.name,
+          columns: displayedColumns,
+          pkCols: editTarget.pkColumns,
+          row: origRow,
+          colName,
+          nextVal,
+        });
+        if (res.error) {
+          toast.error(res.error);
+          return prev;
+        }
+        return res.next;
+      });
+    },
+    [buildResultTypedEnvelope, displayedColumns, displayedRows, editTarget, generation, tab.connId],
+  );
+
+  const handleResultToggleDelete = useCallback(
+    (rowIndex: number) => {
+      if (!editTarget.editable || !editTarget.tableMeta) return;
+      const origRow = displayedRows[rowIndex];
+      if (!origRow) return;
+      setResultStagedRows((prev) => {
+        const res = toggleStageDeleteOnSnapshots(prev, {
+          connId: tab.connId,
+          generation,
+          tableName: editTarget.tableMeta!.name,
+          columns: displayedColumns,
+          pkCols: editTarget.pkColumns,
+          row: origRow,
+        });
+        if (res.error) {
+          toast.error(res.error);
+          return prev;
+        }
+        return res.next;
+      });
+    },
+    [displayedColumns, displayedRows, editTarget, generation, tab.connId],
+  );
+
+  const handleResultAddInsert = useCallback(() => {
+    if (!editTarget.editable || !editTarget.tableMeta || editTarget.isJoinBaseOnly) return;
+    const tempId = `sql-ins-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setResultInsertedRows((prev) => [
+      {
+        tempId,
+        connId: tab.connId,
+        generation,
+        tableName: editTarget.tableMeta!.name,
+        cells: {},
+      },
+      ...prev,
+    ]);
+  }, [editTarget, generation, tab.connId]);
+
+  const handleResultUpdateInsertCell = useCallback(
+    (tempId: string, colName: string, nextRaw: string, isNull: boolean) => {
+      const meta = editTarget.tableMeta?.columns.find((c) => c.name === colName);
+      const nextVal = buildResultTypedEnvelope(nextRaw, isNull, undefined, meta?.dataType);
+      setResultInsertedRows((prev) =>
+        prev.map((row) =>
+          row.tempId === tempId ? { ...row, cells: { ...row.cells, [colName]: nextVal } } : row,
+        ),
+      );
+    },
+    [buildResultTypedEnvelope, editTarget.tableMeta],
+  );
+
+  const handleResultRemoveInsert = useCallback((tempId: string) => {
+    setResultInsertedRows((prev) => prev.filter((r) => r.tempId !== tempId));
+  }, []);
+
+  const handleCommitResultEdits = useCallback(async () => {
+    if (committingResultEdits || !editTarget.editable || !editTarget.tableMeta) return;
+    const tableName = editTarget.tableMeta.name;
+    const ins = buildInsertChangesFromDrafts(
+      resultInsertedRows,
+      tab.connId,
+      generation,
+      tableName,
+      editTarget.pkColumns,
+    );
+    if (ins.error) {
+      toast.error(ins.error);
+      return;
+    }
+    const upd = buildRowChangesFromSnapshots(resultStagedRows, tab.connId, generation, tableName);
+    if (upd.error) {
+      toast.error(upd.error);
+      return;
+    }
+    // Strip any non-base-table columns from expectedValues snapshots for JOIN result commits
+    const allowedColsLower = new Set(editTarget.tableMeta.columns.map((c) => c.name.toLowerCase()));
+    const sanitizedUpd = upd.changes.map((ch) => ({
+      ...ch,
+      edits: ch.edits.filter((e) => allowedColsLower.has(e.column.toLowerCase())),
+      expectedValues: ch.expectedValues.filter((ev) =>
+        allowedColsLower.has(ev.column.toLowerCase()),
+      ),
+    }));
+    const changes = [...ins.changes, ...sanitizedUpd];
+    if (changes.length === 0) return;
+
+    setCommittingResultEdits(true);
+    try {
+      const res = await commitGridTx({
+        connId: tab.connId,
+        generation,
+        ownerId: tab.id,
+        table: { schema: editTarget.tableMeta.schema ?? null, name: tableName },
+        primaryKeyColumns: editTarget.pkColumns,
+        changes,
+        atomic: true,
+        writeCapability: capabilityToken ?? '',
+      });
+      const committed = Number(res.committed ?? 0);
+      const conflicts = Array.isArray(res.conflicts) ? res.conflicts.length : 0;
+      if (conflicts > 0) {
+        toast.warn(`快速编辑触发乐观锁冲突（conflicts=${conflicts}），已自动回滚，请刷新后重试`);
+        return;
+      }
+      toast.success(
+        `已原子提交 ${committed} 行更改到 ${tableName}（审计 ${String(res.auditId ?? '').slice(0, 8)}）`,
+      );
+      setResultStagedRows({});
+      setResultInsertedRows([]);
+      void executeQuery(activeResultSql);
+    } catch (err) {
+      toast.error(`提交更改失败: ${formatIpcError(err)}`);
+    } finally {
+      setCommittingResultEdits(false);
+    }
+  }, [
+    activeResultSql,
+    capabilityToken,
+    committingResultEdits,
+    editTarget,
+    executeQuery,
+    generation,
+    resultInsertedRows,
+    resultStagedRows,
+    tab.connId,
+    tab.id,
+  ]);
+
+  const lastCommitSignalRef = useRef(commitSignal);
+  useEffect(() => {
+    if (commitSignal > lastCommitSignalRef.current) {
+      lastCommitSignalRef.current = commitSignal;
+      if (resultStagedCounts.total > 0) {
+        void handleCommitResultEdits();
+      }
+    } else {
+      lastCommitSignalRef.current = commitSignal;
+    }
+  }, [commitSignal, handleCommitResultEdits, resultStagedCounts.total]);
+
+  const handleEditorContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      const ed = editorRef.current;
+      const hasSelection = ed?.hasSelection() ?? Boolean(selectedSql);
+      const selectedText = ed?.getSelectedSql() || selectedSql;
+      const currentStmt = ed?.getCurrentStatement() ?? null;
+      const canUndo = ed?.canUndo() ?? false;
+      const canRedo = ed?.canRedo() ?? false;
+      const hasDocText = tab.sqlText.length > 0;
+      const hasSql = tab.sqlText.trim().length > 0;
+      const canRun = !isRunning && connectionState !== 'degraded' && connectionState !== 'closed' && hasSql;
+      const canExplain = !isRunning && connectionState === 'ready' && hasSql;
+      const copyTargetText = hasSelection ? selectedText : (currentStmt?.text ?? tab.sqlText.trim());
+
+      const copyWithQuotes = (style: SqlQuoteCopyStyle, label: string) => {
+        if (!copyTargetText) return;
+        const quoted = quoteSqlForCopy(copyTargetText, style);
+        void navigator.clipboard
+          ?.writeText(quoted)
+          .then(() => toast.success(`已复制为${label}`))
+          .catch(() => toast.warn('复制受剪贴板权限限制'));
+      };
+
+      const applyFormatMode = (mode: SqlFormatMode, label: string) => {
+        const scope = editorRef.current?.formatSelectionOrAll((s) =>
+          formatSqlScript(s, { mode }),
+        );
+        toast.info(scope === 'selection' ? `已对选中内容应用：${label}` : `已应用：${label}`);
+      };
+
+      const items: ContextMenuItem[] = [
+        {
+          id: 'sql-run',
+          label: hasSelection ? '运行已选择的' : '运行当前语句',
+          shortcut: 'Ctrl+Enter',
+          disabled: !canRun,
+          onSelect: () => {
+            if (hasSelection) {
+              void executeQuery();
+            } else if (currentStmt?.text) {
+              void executeQuery(currentStmt.text);
+            } else {
+              void executeQuery();
+            }
+          },
+        },
+      ];
+
+      if (onSaveQuery) {
+        items.push({
+          id: 'sql-save-query',
+          label: '保存查询',
+          shortcut: 'Ctrl+S',
+          disabled: !hasSql,
+          onSelect: () => {
+            setShowSaveBar(true);
+            if (!saveTitle) setSaveTitle(tab.title || '常用查询');
+          },
+        });
+      }
+
+      items.push(
+        { id: 'sep-sql-1', label: '', separator: true },
+        {
+          id: 'sql-undo',
+          label: '撤销',
+          shortcut: 'Ctrl+Z',
+          disabled: !canUndo,
+          onSelect: () => editorRef.current?.undo(),
+        },
+        {
+          id: 'sql-redo',
+          label: '重做',
+          shortcut: 'Ctrl+Y',
+          disabled: !canRedo,
+          onSelect: () => editorRef.current?.redo(),
+        },
+        { id: 'sep-sql-2', label: '', separator: true },
+        {
+          id: 'sql-cut',
+          label: '剪切',
+          shortcut: 'Ctrl+X',
+          disabled: !hasSelection,
+          onSelect: () => {
+            void editorRef.current?.cutSelection().then((ok) => {
+              if (!ok) toast.warn('剪切受浏览器剪贴板限制，请使用 Ctrl+X');
+            });
+          },
+        },
+        {
+          id: 'sql-copy',
+          label: '复制',
+          shortcut: 'Ctrl+C',
+          disabled: !hasSelection,
+          onSelect: () => {
+            void editorRef.current?.copySelection().then((ok) => {
+              if (!ok) toast.warn('复制受浏览器剪贴板限制，请使用 Ctrl+C');
+            });
+          },
+        },
+        {
+          id: 'sql-copy-quoted',
+          label: '含引号复制',
+          disabled: !copyTargetText,
+          children: [
+            {
+              id: 'sql-quote-single',
+              label: "单引号 ('...')",
+              onSelect: () => copyWithQuotes('single', '单引号字符串'),
+            },
+            {
+              id: 'sql-quote-double',
+              label: '双引号 ("...")',
+              onSelect: () => copyWithQuotes('double', '双引号字符串'),
+            },
+            {
+              id: 'sql-quote-backtick',
+              label: '反引号 (`...`)',
+              onSelect: () => copyWithQuotes('backtick', '反引号标识符'),
+            },
+            {
+              id: 'sql-quote-code',
+              label: '代码字符串 ("..." +)',
+              onSelect: () => copyWithQuotes('code-string', '代码字符串'),
+            },
+          ],
+        },
+        {
+          id: 'sql-paste',
+          label: '粘贴',
+          shortcut: 'Ctrl+V',
+          onSelect: () => {
+            void editorRef.current?.pasteFromClipboard().then((ok) => {
+              if (!ok) toast.warn('粘贴受浏览器剪贴板限制，请使用 Ctrl+V');
+            });
+          },
+        },
+        { id: 'sep-sql-3', label: '', separator: true },
+        {
+          id: 'sql-format-beautify',
+          label: '美化 SQL',
+          disabled: !hasSql,
+          onSelect: () => applyFormatMode('standard', '标准美化'),
+        },
+        {
+          id: 'sql-format-options',
+          label: '美化 SQL 选项',
+          disabled: !hasSql,
+          children: [
+            {
+              id: 'sql-fmt-standard',
+              label: '标准美化（多列自动换行）',
+              onSelect: () => applyFormatMode('standard', '标准美化'),
+            },
+            {
+              id: 'sql-fmt-expanded',
+              label: '展开全部列（每列独立缩进）',
+              onSelect: () => applyFormatMode('expanded', '展开全部列'),
+            },
+            {
+              id: 'sql-fmt-compact',
+              label: '压缩为单行 SQL',
+              onSelect: () => applyFormatMode('compact', '压缩单行'),
+            },
+          ],
+        },
+        {
+          id: 'sql-format-compact',
+          label: '简化 SQL',
+          disabled: !hasSql,
+          onSelect: () => applyFormatMode('compact', '简化 SQL'),
+        },
+        {
+          id: 'sql-refactor',
+          label: '重构',
+          disabled: !hasDocText,
+          children: [
+            {
+              id: 'sql-toggle-comment',
+              label: '注释 / 取消注释',
+              shortcut: 'Ctrl+/',
+              onSelect: () => editorRef.current?.toggleComment(),
+            },
+            { id: 'sep-refactor-1', label: '', separator: true },
+            {
+              id: 'sql-to-upper',
+              label: '转为大写',
+              disabled: !hasSelection,
+              onSelect: () => editorRef.current?.transformSelectionCase('upper'),
+            },
+            {
+              id: 'sql-to-lower',
+              label: '转为小写',
+              disabled: !hasSelection,
+              onSelect: () => editorRef.current?.transformSelectionCase('lower'),
+            },
+          ],
+        },
+        { id: 'sep-sql-4', label: '', separator: true },
+      );
+
+      if (onOpenAiAssistant) {
+        items.push({
+          id: 'sql-ask-ai',
+          label: '询问 AI...',
+          shortcut: 'Ctrl+I',
+          onSelect: () => onOpenAiAssistant(),
+        });
+      }
+
+      items.push(
+        {
+          id: 'sql-explain',
+          label: '解释 (EXPLAIN)',
+          disabled: !canExplain,
+          onSelect: () => handleRunExplain(),
+        },
+        {
+          id: 'sql-find-replace',
+          label: '查找 / 替换...',
+          shortcut: 'Ctrl+F',
+          onSelect: () => editorRef.current?.openFindReplace(),
+        },
+        { id: 'sep-sql-5', label: '', separator: true },
+        {
+          id: 'sql-completion',
+          label: '代码补全',
+          shortcut: 'Ctrl+Space',
+          onSelect: () => editorRef.current?.triggerCompletion(),
+        },
+        { id: 'sep-sql-6', label: '', separator: true },
+        {
+          id: 'sql-select-stmt',
+          label: '选择当前语句',
+          disabled: !currentStmt,
+          onSelect: () => editorRef.current?.selectCurrentStatement(),
+        },
+        {
+          id: 'sql-select-all',
+          label: '全选',
+          shortcut: 'Ctrl+A',
+          disabled: !hasDocText,
+          onSelect: () => editorRef.current?.selectAll(),
+        },
+      );
+
+      setEditorMenu({
+        x: e.clientX,
+        y: e.clientY,
+        items,
+      });
+    },
+    [
+      connectionState,
+      executeQuery,
+      handleRunExplain,
+      isRunning,
+      onOpenAiAssistant,
+      onSaveQuery,
+      saveTitle,
+      selectedSql,
+      tab.sqlText,
+      tab.title,
+    ],
+  );
+
   return (
     <div className="rv-sql-workspace">
-      {/* Primary SQL Action Toolbar */}
-      <div className="rv-sql-toolbar">
+      {/* Navicat Row 1: Action & Authoring Strip (保存 | 美化 SQL | 代码段 | 询问 AI | 查找 | 模板) */}
+      <div className="rv-sql-toolbar rv-sql-toolbar-top">
         <div className="rv-grid-toolbar-group">
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={isRunning || connectionState === 'degraded' || connectionState === 'closed'}
-            title={selectedSql ? '运行当前选中的 SQL (Ctrl+Enter)' : '运行 SQL / 多语句只读脚本 (Ctrl+Enter)'}
-            onClick={() => void executeQuery()}
-          >
-            <IconPlay size={12} />
-            <span>
-              {selectedSql
-                ? '运行选中'
-                : analysis && analysis.statements.length > 1 && analysis.allReadOnly
-                  ? `运行 ${analysis.statements.length} 条只读`
-                  : '运行'}
-            </span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={isRunning || connectionState !== 'ready'}
-            title={`执行 ${engine.toUpperCase()} 原生只读 EXPLAIN 计划`}
-            onClick={handleRunExplain}
-          >
-            <IconCpu size={13} />
-            <span>EXPLAIN</span>
-          </button>
-          {isRunning && (
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => void cancelRunning()}
-            >
-              <IconSquare size={11} />
-              <span>取消</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn"
-            onClick={() => editorRef.current?.openFindReplace()}
-            title="查找与替换 (Ctrl+F / Ctrl+H)"
-          >
-            <IconSearch size={13} />
-            <span>查找</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              updateTabSql(tab.id, formatSqlScript(tab.sqlText));
-              toast.info('已按方言安全格式化 SQL');
-            }}
-            title="格式化 SQL（保留字面量与注释）"
-          >
-            <IconFileCode size={13} />
-            <span>格式化</span>
-          </button>
           {onSaveQuery && (
             <button
               type="button"
-              className={`btn ${showSaveBar ? 'btn-active' : ''}`}
+              className={`rv-sql-flat-btn ${showSaveBar ? 'is-active' : ''}`}
               onClick={() => {
                 setShowSaveBar((s) => !s);
                 if (!saveTitle) setSaveTitle(tab.title || '常用查询');
@@ -1331,52 +1843,267 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               <span>保存</span>
             </button>
           )}
+          <div className="rv-sql-split-wrap">
+            <button
+              type="button"
+              className="rv-sql-flat-btn"
+              onClick={() => {
+                updateTabSql(tab.id, formatSqlScript(tab.sqlText, { mode: 'standard' }));
+                setShowFormatMenu(false);
+                toast.info('已美化 SQL（保留数值、参数与字面量）');
+              }}
+              title="美化 SQL（标准缩进，自动整理多列与子句）"
+            >
+              <IconFileCode size={13} />
+              <span>美化 SQL</span>
+            </button>
+            <button
+              type="button"
+              className={`rv-sql-split-caret ${showFormatMenu ? 'is-active' : ''}`}
+              onClick={() => setShowFormatMenu((v) => !v)}
+              title="选择美化模式（标准 / 逐列展开 / 压缩单行）"
+              aria-label="选择 SQL 美化模式"
+            >
+              <IconChevronDown size={11} />
+            </button>
+            {showFormatMenu && (
+              <div className="rv-sql-format-menu" onMouseLeave={() => setShowFormatMenu(false)}>
+                {(
+                  [
+                    ['standard', '标准美化（多列自动换行）'],
+                    ['expanded', '展开全部列（每列独立缩进）'],
+                    ['compact', '压缩为单行 SQL'],
+                  ] as Array<[SqlFormatMode, string]>
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className="rv-sql-format-menu-item"
+                    onClick={() => {
+                      updateTabSql(tab.id, formatSqlScript(tab.sqlText, { mode }));
+                      setShowFormatMenu(false);
+                      toast.info(`已应用：${label}`);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          {onToggleSnippets && (
+            <button
+              type="button"
+              className={`rv-sql-flat-btn ${snippetsOpen ? 'is-active' : ''}`}
+              onClick={onToggleSnippets}
+              title="打开/收起右侧 SQL 代码段面板"
+            >
+              <IconCode size={13} />
+              <span>代码段</span>
+            </button>
+          )}
           {onOpenAiAssistant && (
             <button
               type="button"
-              className="btn"
+              className="rv-sql-flat-btn"
               onClick={onOpenAiAssistant}
               title="打开 Schema-Only AI SQL 助手"
             >
               <IconSparkles size={13} />
-              <span>AI 助手</span>
+              <span>询问 AI</span>
             </button>
           )}
-          <CustomSelect
-            style={{ width: 152 }}
-            ariaLabel="快捷 SQL 模板"
-            value=""
-            placeholder="SQL 模板"
-            options={templateOptions}
-            onChange={(tpl) => {
-              if (!tpl) return;
-              updateTabSql(tab.id, tpl);
-            }}
-          />
+          <button
+            type="button"
+            className="rv-sql-flat-btn"
+            onClick={() => editorRef.current?.openFindReplace()}
+            title="查找与替换 (Ctrl+F / Ctrl+H)"
+          >
+            <IconSearch size={13} />
+            <span>查找</span>
+          </button>
+          <div className="rv-sql-split-wrap">
+            <button
+              type="button"
+              className={`rv-sql-flat-btn ${showTemplateMenu ? 'is-active' : ''}`}
+              onClick={() => {
+                setShowFormatMenu(false);
+                setShowTemplateMenu((v) => !v);
+              }}
+              title="插入常用 SQL 查询模板"
+            >
+              <span>SQL 模板</span>
+              <IconChevronDown size={11} />
+            </button>
+            {showTemplateMenu && (
+              <div className="rv-sql-format-menu" onMouseLeave={() => setShowTemplateMenu(false)}>
+                {templateOptions.map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    className="rv-sql-format-menu-item"
+                    onClick={() => {
+                      updateTabSql(tab.id, opt.value);
+                      setShowTemplateMenu(false);
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
-        <span className="rv-muted mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
-          <span
-            className={`rv-tx-conn-dot ${
-              connectionState === 'ready'
-                ? 'is-ready'
-                : connectionState === 'connecting'
-                  ? 'is-connecting'
-                  : 'is-degraded'
-            }`}
-            title={`连接状态：${connectionState}`}
-          />
-          {readOnly ? <IconLock size={12} /> : <IconUnlock size={12} />}
-          <span>{readOnly ? 'Rust SQL Guard 只读' : '读写会话'}</span>
-          {errorCount > 0 && <span className="rv-diag-pill is-err">{errorCount} 错误</span>}
-          {warningCount > 0 && <span className="rv-diag-pill is-warn">{warningCount} 警告</span>}
-          {elapsedMs !== null && <span>· {elapsedMs} ms</span>}
-        </span>
+        <div className="rv-sql-toolbar-right">
+          <span className="rv-muted mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
+            {errorCount > 0 && <span className="rv-diag-pill is-err">{errorCount} 错误</span>}
+            {warningCount > 0 && <span className="rv-diag-pill is-warn">{warningCount} 警告</span>}
+            {elapsedMs !== null && <span>{elapsedMs} ms</span>}
+          </span>
+          <button
+            type="button"
+            className={`rv-icon-btn-xs ${!resultPaneCollapsed ? 'is-active-blue' : ''}`}
+            onClick={() => setResultPaneCollapsed((v) => !v)}
+            title={resultPaneCollapsed ? '展开底部结果面板' : '收起底部结果面板（专注编写 SQL）'}
+            aria-label={resultPaneCollapsed ? '展开结果面板' : '收起结果面板'}
+          >
+            <span style={{ display: 'inline-flex', transform: 'rotate(90deg)' }}>
+              <IconPanelRight size={13} />
+            </span>
+          </button>
+        </div>
       </div>
 
-      {/* Explicit Transaction Control Bar */}
+      {/* Navicat Row 2: Live Connection & Database/Schema Selectors + Run / Stop / Explain + Tx */}
       <div className={`rv-sql-tx-bar ${txStatus.active ? 'is-in-tx' : ''}`}>
         <div className="rv-sql-tx-group">
+          <CustomSelect
+            size="sm"
+            className="rv-sql-picker mono"
+            style={{ width: 176 }}
+            menuMinWidth={232}
+            searchable
+            ariaLabel="选择数据库连接"
+            title={`当前连接：${connName ?? tab.connId} (${engine.toUpperCase()})`}
+            leadingIcon={<span className="rv-db-green-icon"><IconDatabase size={12} /></span>}
+            value={tab.connId}
+            disabled={isRunning || txStatus.active || connections.length === 0}
+            options={
+              connections.length > 0
+                ? connections.map((c) => ({
+                    value: c.id,
+                    label: c.name,
+                    badge: c.engine.toUpperCase(),
+                    icon: <span className="rv-db-green-icon"><IconDatabase size={12} /></span>,
+                  }))
+                : [
+                    {
+                      value: tab.connId,
+                      label: connName ?? tab.connId,
+                      badge: engine.toUpperCase(),
+                      icon: <span className="rv-db-green-icon"><IconDatabase size={12} /></span>,
+                    },
+                  ]
+            }
+            onChange={(nextId) => {
+              if (nextId && nextId !== tab.connId) {
+                onSelectConnection?.(nextId);
+              }
+            }}
+          />
+
+          <CustomSelect
+            size="sm"
+            className="rv-sql-picker mono"
+            style={{ width: 146 }}
+            menuMinWidth={204}
+            searchable
+            ariaLabel="选择数据库或 Schema"
+            title={
+              engine === 'postgres'
+                ? '切换当前连接的 Schema (search_path)'
+                : engine === 'mysql'
+                  ? '切换当前连接的数据库'
+                  : 'SQLite 当前数据库'
+            }
+            leadingIcon={<span className="rv-db-green-icon"><IconDatabase size={12} /></span>}
+            value={currentDbSelectorValue}
+            disabled={
+              isRunning ||
+              txStatus.active ||
+              switchingCatalog ||
+              engine === 'sqlite' ||
+              dbSelectorChoices.length <= 1
+            }
+            options={dbSelectorChoices.map((db) => {
+              const isSystemDb = [
+                'information_schema',
+                'performance_schema',
+                'mysql',
+                'sys',
+                'pg_catalog',
+              ].includes(db.toLowerCase());
+              return {
+                value: db,
+                label: db,
+                badge: isSystemDb ? 'SYS' : undefined,
+                muted: isSystemDb,
+                icon: (
+                  <span className={isSystemDb ? 'rv-db-sys-icon' : 'rv-db-green-icon'}>
+                    <IconDatabase size={12} />
+                  </span>
+                ),
+              };
+            })}
+            onChange={(nextVal) => {
+              if (!nextVal || nextVal === currentDbSelectorValue || !onSwitchDatabaseOrSchema) return;
+              setSwitchingCatalog(true);
+              void onSwitchDatabaseOrSchema(nextVal).finally(() => setSwitchingCatalog(false));
+            }}
+          />
+
+          <span className="rv-sql-vsep" />
+
+          <button
+            type="button"
+            className="rv-sql-run-btn"
+            disabled={isRunning || connectionState === 'degraded' || connectionState === 'closed'}
+            title={selectedSql ? '运行当前选中的 SQL (Ctrl+Enter)' : '运行 SQL / 多语句只读脚本 (Ctrl+Enter)'}
+            onClick={() => void executeQuery()}
+          >
+            <IconPlay size={12} />
+            <span>
+              {selectedSql
+                ? '运行选中'
+                : analysis && analysis.statements.length > 1 && analysis.allReadOnly
+                  ? `运行 ${analysis.statements.length} 条`
+                  : '运行'}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="rv-sql-flat-btn"
+            disabled={!isRunning}
+            onClick={() => void cancelRunning()}
+            title="停止当前执行中的查询"
+          >
+            <IconSquare size={11} />
+            <span>停止</span>
+          </button>
+          <button
+            type="button"
+            className="rv-sql-flat-btn"
+            disabled={isRunning || connectionState !== 'ready'}
+            title={`执行 ${engine.toUpperCase()} 原生只读 EXPLAIN 计划`}
+            onClick={handleRunExplain}
+          >
+            <IconCpu size={13} />
+            <span>解释</span>
+          </button>
+
+          <span className="rv-sql-vsep" />
+
           <label className="rv-tx-toggle mono" title="关闭 Auto-commit 将立即在后端开启独立数据库事务">
             <input
               type="checkbox"
@@ -1389,7 +2116,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           {!txStatus.active ? (
             <button
               type="button"
-              className="btn rv-btn-xs"
+              className="rv-sql-flat-btn"
               disabled={txBusy || connectionState !== 'ready'}
               onClick={() => void handleToggleAutoCommit()}
               title="开启显式事务 (BEGIN)"
@@ -1474,10 +2201,6 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             </>
           )}
         </div>
-        <span className="rv-muted mono" style={{ fontSize: 11 }}>
-          {engine.toUpperCase()} · Gen #{generation} ·{' '}
-          {schemaSnapshot ? `${schemaSnapshot.tables.length} 表补全就绪` : '等待元数据'}
-        </span>
       </div>
 
       {/* Named Parameter Binding Bar */}
@@ -1594,7 +2317,10 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       )}
 
       {/* CodeMirror 6 Professional SQL Editor */}
-      <div className="rv-sql-editor-shell" style={{ height: editorHeight }}>
+      <div
+        className="rv-sql-editor-shell"
+        style={resultPaneCollapsed ? { flex: 1, minHeight: 140 } : { height: editorHeight }}
+      >
         <SqlEditor
           ref={editorRef}
           value={tab.sqlText}
@@ -1604,69 +2330,152 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           onChange={(next) => updateTabSql(tab.id, next)}
           onSelectionChange={setSelectedSql}
           onRunShortcut={() => void executeQuery()}
+          onContextMenu={handleEditorContextMenu}
         />
       </div>
 
-      <div
-        className="rv-split-handle"
-        onMouseDown={handleResizeMouseDown}
-        title="拖拽调整 SQL 编辑器高度"
-      />
+      {!resultPaneCollapsed && (
+        <div
+          className="rv-split-handle"
+          onMouseDown={handleResizeMouseDown}
+          title="拖拽调整 SQL 编辑器高度"
+        />
+      )}
 
-      {/* Result Sub-tabs + Direct Export */}
-      <div className="rv-sql-result-bar">
-        <div className="rv-segmented">
+      {/* Sleek Navicat-style Result Sub-Tab Bar + Integrated Quick-Edit & Export */}
+      <div className={`rv-sql-result-bar ${resultPaneCollapsed ? 'is-collapsed' : ''}`}>
+        <div className="rv-result-tabs">
           <button
             type="button"
-            className={`rv-seg-btn ${subTab === 'results' ? 'is-active' : ''}`}
-            onClick={() => setSubTab('results')}
+            className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'results' ? 'is-active' : ''}`}
+            onClick={() => {
+              setSubTab('results');
+              setResultPaneCollapsed(false);
+            }}
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <IconTable size={12} />
-              结果集 ({resultSets.length > 1 ? `${resultSets.length} 组` : displayedTotalRows.toLocaleString()})
-            </span>
+            <IconTable size={12} />
+            <span>结果集</span>
+            {(resultSets.length > 1 || displayedTotalRows > 0) && (
+              <span className="rv-result-tab-count mono">
+                {resultSets.length > 1 ? `${resultSets.length} 组` : displayedTotalRows.toLocaleString()}
+              </span>
+            )}
           </button>
           <button
             type="button"
-            className={`rv-seg-btn ${subTab === 'explain' ? 'is-active' : ''}`}
-            onClick={() => setSubTab('explain')}
+            className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'explain' ? 'is-active' : ''}`}
+            onClick={() => {
+              setSubTab('explain');
+              setResultPaneCollapsed(false);
+            }}
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <IconCpu size={12} />
-              EXPLAIN ({explainPlan.nodes.length})
-            </span>
+            <IconCpu size={12} />
+            <span>EXPLAIN</span>
+            {explainPlan.nodes.length > 0 && (
+              <span className="rv-result-tab-count mono">{explainPlan.nodes.length}</span>
+            )}
           </button>
           <button
             type="button"
-            className={`rv-seg-btn ${subTab === 'history' ? 'is-active' : ''}`}
+            className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'history' ? 'is-active' : ''}`}
             onClick={() => {
               setSubTab('history');
+              setResultPaneCollapsed(false);
               void refreshPersistedHistory();
             }}
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <IconHistory size={12} />
-              历史 ({mergedHistory.length})
-            </span>
+            <IconHistory size={12} />
+            <span>历史</span>
+            {mergedHistory.length > 0 && (
+              <span className="rv-result-tab-count mono">{mergedHistory.length}</span>
+            )}
           </button>
         </div>
 
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-          {subTab === 'results' && (displayedColumns.length > 0 || activeResultSet) && (
-            <button
-              type="button"
-              className="btn rv-btn-xs"
-              disabled={isRunning || !isTauriRuntime}
-              title="将当前结果集对应只读 SQL 通过 Rust 脱敏流式导出为 CSV / JSON / SQL"
-              onClick={handleOpenExportResult}
-            >
-              <IconTransfer size={12} />
-              <span>导出结果</span>
-            </button>
+        <div className="rv-sql-result-actions">
+          {!resultPaneCollapsed && subTab === 'results' && displayedColumns.length > 0 && (
+            <>
+              {editTarget.editable && editTarget.tableMeta ? (
+                readOnly ? (
+                  <>
+                    <span className="rv-qe-pill is-ro" title={`只读连接 · 无法直接编辑 ${editTarget.tableMeta.name}`}>
+                      只读
+                    </span>
+                    {onRequestUnlockProd && (
+                      <button
+                        type="button"
+                        className="rv-sql-flat-btn rv-sql-mini-btn"
+                        onClick={onRequestUnlockProd}
+                      >
+                        <IconUnlock size={11} />
+                        <span>解锁</span>
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <span
+                    className="rv-qe-pill is-editable"
+                    title={
+                      editTarget.isJoinBaseOnly && editTarget.readOnlyColumns.size > 0
+                        ? `双击主表列可快速编辑（关联列 ${Array.from(editTarget.readOnlyColumns).join(', ')} 只读）`
+                        : `双击单元格快速编辑 · 主键 ${editTarget.pkColumns.join(', ')}`
+                    }
+                  >
+                    可编辑 · {editTarget.tableMeta.name}
+                  </span>
+                )
+              ) : (
+                <span
+                  className="rv-muted"
+                  style={{ fontSize: 11 }}
+                  title={editTarget.reason ?? '当前查询结果不支持直接编辑'}
+                >
+                  只读结果
+                </span>
+              )}
+
+              {resultStagedCounts.total > 0 && (
+                <div className="rv-sql-quickedit-actions">
+                  <span className="rv-qe-dirty-count mono">
+                    待提交 {resultStagedCounts.total} 项
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary rv-btn-xs"
+                    disabled={committingResultEdits}
+                    onClick={() => void handleCommitResultEdits()}
+                    title="原子提交暂存修改到数据库 (Ctrl+S)"
+                  >
+                    <IconCheck size={11} />
+                    <span>{committingResultEdits ? '提交中...' : '应用更改'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn rv-btn-xs"
+                    disabled={committingResultEdits}
+                    onClick={() => {
+                      setResultStagedRows({});
+                      setResultInsertedRows([]);
+                    }}
+                  >
+                    <IconX size={11} />
+                    <span>放弃</span>
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="rv-sql-flat-btn rv-sql-mini-btn"
+                disabled={isRunning || !isTauriRuntime}
+                title="将当前结果集通过 Rust 脱敏流式导出为 CSV / JSON / SQL"
+                onClick={handleOpenExportResult}
+              >
+                <IconTransfer size={12} />
+                <span>导出</span>
+              </button>
+            </>
           )}
-          <span className="rv-muted mono" style={{ fontSize: 11 }}>
-            Ctrl+Enter 运行 · Ctrl+F 查找替换 · Ctrl+Space 补全
-          </span>
         </div>
       </div>
 
@@ -1921,22 +2730,48 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       )}
 
       {/* Main Output Area */}
+      {!resultPaneCollapsed && (
       <div className="rv-sql-output">
         {subTab === 'results' ? (
-          <DataGrid
-            connId={tab.connId}
-            generation={generation}
-            ownerId={tab.id}
-            engine={engine}
-            tableName="query_result"
-            columns={displayedColumns}
-            rows={displayedRows}
-            totalRows={displayedTotalRows}
-            pageState={pageState}
-            isLoading={isRunning}
-            onChangePageSize={handlePageSizeChange}
-            onRefresh={() => void executeQuery(activeResultSet?.sql)}
-          />
+          <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+            <DataGrid
+              chromeMode="result"
+              emptyStateHint={
+                elapsedMs !== null
+                  ? '查询已执行，返回 0 行'
+                  : '按 Ctrl+Enter 或点击上方「运行」执行当前 SQL'
+              }
+              connId={tab.connId}
+              generation={generation}
+              ownerId={tab.id}
+              engine={engine}
+              tableSchema={editTarget.tableMeta?.schema ?? null}
+              tableName={editTarget.tableMeta?.name ?? 'query_result'}
+              columns={displayedColumns}
+              columnMeta={editTarget.tableMeta?.columns}
+              foreignKeys={editTarget.tableMeta?.foreignKeys}
+              pkCols={editTarget.pkColumns}
+              rows={displayedRows}
+              totalRows={displayedTotalRows}
+              pageState={pageState}
+              isLoading={isRunning}
+              editable={editTarget.editable && !readOnly}
+              readOnlyColumns={editTarget.readOnlyColumns}
+              stagedRowsByKey={resultStagedRows}
+              insertedRows={resultInsertedRows}
+              onStageCellEdit={handleResultStageEdit}
+              onToggleStageDelete={handleResultToggleDelete}
+              onAddInsertRow={
+                editTarget.editable && !readOnly && !editTarget.isJoinBaseOnly
+                  ? handleResultAddInsert
+                  : undefined
+              }
+              onUpdateInsertCell={handleResultUpdateInsertCell}
+              onRemoveInsertRow={handleResultRemoveInsert}
+              onChangePageSize={handlePageSizeChange}
+              onRefresh={() => void executeQuery(activeResultSet?.sql)}
+            />
+          </div>
         ) : subTab === 'explain' ? (
           <div className="rv-explain-list">
             {explainPlan.nodes.length === 0 ? (
@@ -2068,6 +2903,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           </div>
         )}
       </div>
+      )}
+      <ContextMenu menu={editorMenu} onClose={() => setEditorMenu(null)} />
     </div>
   );
 };

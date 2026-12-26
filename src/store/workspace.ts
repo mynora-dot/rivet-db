@@ -174,8 +174,22 @@ export interface WorkspaceStore {
     sqlText?: string;
     savedQueryId?: string;
   }): string;
+  restoreTabs(
+    specs: ReadonlyArray<{
+      kind: TabKind;
+      title: string;
+      connId: string;
+      tableName?: string;
+      schemaMode?: 'create' | 'alter';
+      objectMeta?: TabObjectMeta;
+      sqlText?: string;
+      savedQueryId?: string;
+    }>,
+    activeIndex?: number,
+  ): void;
   selectConnection(connId: string): string | null;
   setActiveTab(tabId: string): void;
+  setTabConnection(tabId: string, connId: string): void;
   updateTabSql(tabId: string, sqlText: string): void;
   setTabSavedQuery(tabId: string, savedQueryId: string | undefined, title?: string): void;
   updateTabGridState(tabId: string, updater: (prev: GridTabState) => GridTabState): void;
@@ -385,6 +399,59 @@ export function createWorkspaceStore(
       return id;
     },
 
+    restoreTabs(specs, activeIndex = 0) {
+      if (specs.length === 0) return;
+      const seenKeys = new Set<string>();
+      const restoredTabs: TabView[] = [];
+      let mappedActiveId: string | null = null;
+
+      specs.forEach((spec, idx) => {
+        const dedupeKey = [
+          spec.kind,
+          spec.connId,
+          spec.title,
+          spec.tableName ?? '',
+          spec.schemaMode ?? '',
+          spec.objectMeta?.kind ?? '',
+          spec.objectMeta?.name ?? '',
+          spec.savedQueryId ?? '',
+          (spec.sqlText ?? '').trim(),
+        ].join('\u0001');
+        if (seenKeys.has(dedupeKey)) {
+          return;
+        }
+        seenKeys.add(dedupeKey);
+        const id = nextTabId(`tab-${spec.kind}`);
+        const tab: TabView = {
+          id,
+          kind: spec.kind,
+          title: spec.title,
+          connId: spec.connId,
+          tableName: spec.tableName,
+          schemaMode: spec.schemaMode,
+          objectMeta: spec.objectMeta,
+          sqlText: spec.sqlText ?? 'SELECT 1;',
+          savedQueryId: spec.savedQueryId,
+          gridState: spec.kind === 'grid' ? createInitialGridTabState() : undefined,
+          activeTaskId: null,
+          result: emptyResult(),
+        };
+        restoredTabs.push(tab);
+        if (idx === activeIndex) {
+          mappedActiveId = id;
+        }
+      });
+
+      if (restoredTabs.length === 0) return;
+      const fallbackIdx = Math.max(0, Math.min(activeIndex, restoredTabs.length - 1));
+      set({
+        tabs: {
+          tabs: restoredTabs,
+          activeTabId: mappedActiveId ?? restoredTabs[fallbackIdx]!.id,
+        },
+      });
+    },
+
     selectConnection(connId) {
       const state = get();
       const conn = state.connections.byId[connId];
@@ -406,6 +473,20 @@ export function createWorkspaceStore(
       set((state) => {
         if (!state.tabs.tabs.some((t) => t.id === tabId)) return state;
         return { tabs: { ...state.tabs, activeTabId: tabId } };
+      });
+    },
+
+    setTabConnection(tabId, connId) {
+      set((state) => {
+        if (!state.connections.byId[connId]) return state;
+        return {
+          tabs: {
+            ...state.tabs,
+            tabs: state.tabs.tabs.map((t) =>
+              t.id === tabId ? { ...t, connId, activeTaskId: null } : t,
+            ),
+          },
+        };
       });
     },
 

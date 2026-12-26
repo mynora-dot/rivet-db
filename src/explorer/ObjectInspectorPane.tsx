@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   IconCopy,
   IconEye,
@@ -57,6 +57,11 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
   const [detail, setDetail] = useState<SchemaObjectDetailDto | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const onDetailLoadedRef = useRef(onDetailLoaded);
+
+  useEffect(() => {
+    onDetailLoadedRef.current = onDetailLoaded;
+  }, [onDetailLoaded]);
 
   const load = useCallback(
     async (notify = false) => {
@@ -72,7 +77,7 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
           tableName: tableName ?? null,
         });
         setDetail(res);
-        onDetailLoaded?.(res);
+        onDetailLoadedRef.current?.(res);
         if (notify) toast.success(`已刷新对象「${name}」`);
       } catch (err) {
         const msg = formatIpcError(err);
@@ -82,7 +87,7 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
         setLoading(false);
       }
     },
-    [connId, generation, kind, name, onDetailLoaded, schema, tableName],
+    [connId, generation, kind, name, schema, tableName],
   );
 
   useEffect(() => {

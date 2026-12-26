@@ -79,9 +79,9 @@
 ## 4. P1 运维闭环整改记录（首轮已实现 — 待在线 PG/MySQL 实库复测）
 
 - **P1-A 逻辑备份与安全事务恢复**：新增 `backup_start`、`restore_preview`、`restore_execute`，打通受控 `ScopedFileRegistry` + `AtomicTempFile` 逻辑 SQL 备份（SQLite / PostgreSQL / MySQL 三引擎均已升级为逐行流式写盘，默认 `Masked` 脱敏、`UnmaskedAuthorized` 需 `WriteCapability`、无损保留 `BIGINT`/`DECIMAL`、支持取消与 AEAD 审计）与单事务原子恢复（Rust `DefaultSqlGuard` 预检、破坏性语句目标名确认、PROD `WriteCapability`、任一语句报错自动全量 `ROLLBACK`）。
-- **P1-B AEAD 审计日志浏览器与自定义 PII 脱敏规则**：新增 `audit_list` / `audit_detail`（支持多维筛选、Rust 端 ChaCha20-Poly1305 标签与 `key_ref` AAD 实时防篡改验签与紧凑 JSON 脱敏预览）以及 `pii_rule_list` / `pii_rule_save` / `pii_rule_delete`（持久化至 `rivet_meta.db::pii_rules` 并实时同步到 `DefaultMaskingPolicy`，且不可降级内置 `Secret`/`Token` 检测）。
+- **P1-B AEAD 审计日志浏览器、合规报告导出与自定义 PII 脱敏规则**：新增 `audit_list` / `audit_detail` / `audit_export`（支持多维筛选、Rust 端 ChaCha20-Poly1305 标签与 `key_ref` AAD 实时防篡改验签、紧凑 JSON 脱敏预览以及经单次 `ScopedExportPath` 原子导出的 CSV/JSON 合规报告）以及 `pii_rule_list` / `pii_rule_save` / `pii_rule_delete`（持久化至 `rivet_meta.db::pii_rules` 并实时同步到 `DefaultMaskingPolicy`，且不可降级内置 `Secret`/`Token` 检测）。
 - **P1-C 活动监控、会话取消与工作区持久化**：新增 `activity_snapshot` / `activity_cancel_session`（实时观测本地流式任务、传输/备份任务、未提交显式事务、SQLite 存储 PRAGMA 遥测与 PG `pg_stat_activity` / MySQL `processlist` 阻塞会话，支持安全取消与 `control_pool` `Kill Query`）；新增 [OpsWorkbench.tsx](file:///d:/project/github-project/rivet-db/src/ops/OpsWorkbench.tsx) 统一运维入口及无敏感信息的标签页工作区持久化恢复。
-- **P1-D 跨表/跨连接数据迁移与同步 + 已保存查询文件夹树**：新增 `data_diff_preview` / `data_sync_execute`，支持同库或跨库（SQLite / PG / MySQL）基于 `ValueEnvelopeV2` 的无损数据差异预览（样本经 `DefaultMaskingPolicy` 脱敏）与 `MigrateAppend` / `UpsertSync` / `FullMirror` 单事务原子同步（强制 PROD 源/目标 `WriteCapability`、跨环境脱敏保护与破坏性表名二次确认）；升级侧边栏已保存查询面板支持搜索、Pin 置顶与可折叠文件夹树。
+- **P1-D 跨表/跨连接数据迁移与同步 + 可视化列映射 + 已保存查询文件夹树**：新增 `data_diff_preview` / `data_sync_execute`，支持同库或跨库（SQLite / PG / MySQL）基于 `ValueEnvelopeV2` 的无损数据差异预览（样本经 `DefaultMaskingPolicy` 脱敏）、可视化源列→目标列映射编辑器（自动同名匹配 + 跨列名重映射 + 重复目标列拦阻）与 `MigrateAppend` / `UpsertSync` / `FullMirror` 单事务原子同步（强制 PROD 源/目标 `WriteCapability`、跨环境脱敏保护与破坏性表名二次确认）；升级侧边栏已保存查询面板支持搜索、Pin 置顶与可折叠文件夹树。
 
 ## 5. 后续扩展（M4 路线图）
 
