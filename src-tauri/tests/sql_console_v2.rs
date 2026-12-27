@@ -1,6 +1,9 @@
 use rivet_db_lib::api::protocol_v1::{ErrorCode, ValueEnvelopeV2};
 use rivet_db_lib::api::transfer::{ExportFormat, ExportMaskMode, ExportRequest};
-use rivet_db_lib::commands::query::{analyze_sql_with_registry, SqlAnalyzeRequest};
+use rivet_db_lib::commands::query::{
+    analyze_sql_with_registry, execute_sql_write_with_mode, SqlAnalyzeRequest,
+    SqlExecuteWriteRequest, SqlWriteMode,
+};
 use rivet_db_lib::commands::transaction::{
     SavepointAction, SqlTransactionManager, SqlTxBaseRequest, SqlTxExecRequest,
     SqlTxRollbackRequest, SqlTxSavepointRequest,
@@ -10,6 +13,7 @@ use rivet_db_lib::commands::workspace::{record_query_history_with_meta, QueryHis
 use rivet_db_lib::drivers::lease::ConnectionRegistry;
 use rivet_db_lib::drivers::sqlite::SqliteDriver;
 use rivet_db_lib::drivers::{DriverConnectionConfig, EngineDriver, EngineKind};
+use rivet_db_lib::security::audit::{AuditStatus, InMemoryAuditSink};
 use rivet_db_lib::security::capability::{
     CapabilityScope, CapabilityStore, InMemoryCapabilityStore, ReauthToken, UnlockRequest,
 };
@@ -102,6 +106,99 @@ async fn p0c_sql_analyze_splits_readonly_multi_statement_and_flags_write_and_syn
     assert_eq!(bad.diagnostics.len(), 1);
     assert_eq!(bad.diagnostics[0].code, "SQL_PARSE_FAILED");
     assert_eq!(bad.diagnostics[0].line, 1);
+}
+
+#[tokio::test]
+async fn console_dml_script_checks_the_entire_selection_and_audits_one_transaction() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("writes.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT)", [])
+        .unwrap();
+    let registry = ConnectionRegistry::new();
+    for (id, read_only) in [("dev", false), ("prod", true)] {
+        let driver = SqliteDriver::new();
+        driver.register_local_path(id, db.clone());
+        registry
+            .register(
+                DriverConnectionConfig {
+                    conn_id: id.into(),
+                    engine: EngineKind::Sqlite,
+                    database: db.to_string_lossy().into_owned(),
+                    read_only,
+                    ..Default::default()
+                },
+                Arc::new(EngineDriver::Sqlite(driver)),
+            )
+            .unwrap();
+    }
+    let caps = InMemoryCapabilityStore::new();
+    let audit = InMemoryAuditSink::new();
+    let run = |id: &str, sql: &str, mode| {
+        execute_sql_write_with_mode(
+            "main",
+            &registry,
+            &caps,
+            &audit,
+            SqlExecuteWriteRequest {
+                conn_id: id.into(),
+                generation: 1,
+                owner_id: "tab".into(),
+                sql: sql.into(),
+                write_capability: None,
+                confirmed_target_name: None,
+            },
+            mode,
+        )
+    };
+
+    let good = "INSERT INTO items VALUES (1, 'a;b'), (2, 'c'); -- ignore ;\n\
+                UPDATE items SET label = label || '!' WHERE id = 1;\n\
+                DELETE FROM items WHERE id = 2;";
+    let single = run("dev", good, SqlWriteMode::Single).await.unwrap_err();
+    assert_eq!(single.code, ErrorCode::MultiStatementBlocked);
+    let locked = run("prod", good, SqlWriteMode::Script).await.unwrap_err();
+    assert_eq!(locked.code, ErrorCode::Forbidden);
+    for tail in [
+        "DROP TABLE items",
+        "DELETE FROM items",
+        "UPDATE items SET label='x'",
+        "REPLACE INTO items VALUES (1, 'x')",
+        "SELECT 1",
+        "COMMIT",
+        "CALL p()",
+        "UNKNOWN; INSERT INTO items VALUES (4, 'more')",
+        "INSERT INTO items VALUES (4, 'unterminated)",
+    ] {
+        let sql = format!("INSERT INTO items VALUES (1, 'first'); {tail}");
+        let err = run("dev", &sql, SqlWriteMode::Script).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::MultiStatementBlocked, "{tail}");
+    }
+    assert!(audit.records().is_empty());
+    let committed = run("dev", good, SqlWriteMode::Script).await.unwrap();
+    assert_eq!(committed.statement_kind, StatementKind::Script);
+    assert_eq!(committed.rows_affected, 4);
+    assert_eq!(committed.statements.len(), 3);
+    assert_eq!(committed.statements[0].status, "ok");
+    let bad = "INSERT INTO items VALUES (2, 'must roll back');\n\
+               -- duplicate key\nINSERT INTO items VALUES (1, 'duplicate');\n\
+               DELETE FROM items WHERE id = 1;";
+    let err = run("dev", bad, SqlWriteMode::Script).await.unwrap_err();
+    assert!(err.message.contains("第 2 条语句（脚本第 3 行）"));
+    let details = err.details.expect("structured error details for Navicat summary");
+    assert_eq!(details["rolledBack"], true);
+    assert_eq!(details["failedStatementIndex"], 2);
+    assert_eq!(details["failedLine"], 3);
+    assert!(details["navicatMessage"].as_str().unwrap_or("").contains("UNIQUE"));
+    assert_eq!(details["statements"].as_array().map(|a| a.len()), Some(2));
+    let labels: String = conn
+        .query_row("SELECT group_concat(label) FROM items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(labels, "a;b!");
+    let records = audit.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].status, AuditStatus::Committed);
+    assert_eq!(records[1].status, AuditStatus::Failed);
 }
 
 #[tokio::test]

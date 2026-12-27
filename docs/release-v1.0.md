@@ -58,7 +58,8 @@
 ### P0-C SQL 控制台 v2（已完成首轮实现，待真实 PG/MySQL 在线环境复测）
 
 - **CodeMirror 6 专业 SQL 编辑器**：替换原生 textarea 为 CodeMirror 6（支持行号、代码折叠、括号匹配、多光标、查找替换 `Ctrl+F`/`Ctrl+H`、暗/亮主题联动），按引擎切换 SQLite / PostgreSQL / MySQL 方言高亮，并接入基于实时 `SchemaSnapshot` 的表/视图/列/别名（如 `FROM orders o` → `o.`）/例程自动补全。
-- **Rust 权威诊断与只读多语句分 Tab 执行**：新增 `sql_analyze` IPC，由 Rust `DefaultSqlGuard` 返回精确 UTF-16 与行列诊断（驱动 CodeMirror `@codemirror/lint` 波浪线）；全只读多语句脚本顺序走 `query_v1_start` 流式背压执行并生成独立结果 Tab（支持中途一键取消整批）；含写/DDL 的语句仍严格单条执行并走 `DefaultSqlGuard`、目标名二次确认、`PROD WriteCapability` 与 AEAD 审计。
+- **SQL 脚本执行**：`sql_analyze` 按方言切分 SQL 并提供 CodeMirror 行列诊断。纯查询脚本依次执行，每条有独立结果页签。Auto-commit 下可选中多条 `INSERT`、带 `WHERE` 的 `UPDATE` / `DELETE`，按 `Ctrl+Enter` 在同一事务内执行，全部成功后提交，失败时停止并回滚。DDL、需确认的操作和手动事务仍逐条执行。详见[权限和审计边界](security/capabilities.md#12-p0-c-sql-控制台-v2-新增命令安全边界)。
+- **MySQL 示例数据**：已有 `users`、`products`、`orders`、`order_items` 表时，可将[电商示例脚本](../scripts/mysql-ecommerce-seed.sql)整段粘贴到测试库控制台执行。脚本用 [`JSON_OBJECT` 构造含引号的值](https://docs.oracle.com/cd/E17952_01/mysql-8.4-en/json.html)，根据用户名、SKU 和订单号查找外键，只补缺失记录。[InnoDB 回滚后已分配的自增值可能留空](https://docs.oracle.com/cd/E17952_01/mysql-8.4-en/innodb-auto-increment-handling.html)，直接写死主键可能导致[外键校验失败](https://docs.oracle.com/cd/E17952_01/mysql-8.4-en/create-table-foreign-keys.html)。
 - **显式事务会话与 Savepoint**：新增 `SqlTransactionManager` 与 `sql_tx_*` IPC（`Auto-commit` 开关、`BEGIN`、`COMMIT`、`ROLLBACK`、`SAVEPOINT` 创建/回滚至/释放、事务内执行），绑定 `(conn_id, generation, owner_id)` 并在连接撤销/重连、关闭 Tab 或销毁窗口时自动回滚释放底层连接。
 - **命名参数绑定、原生只读 EXPLAIN 与结果直出导出**：支持 `:param` / `{{param}}` 无损参数绑定（BIGINT/DECIMAL 零 JS `Number` 转换）；支持 SQLite `EXPLAIN QUERY PLAN`、PostgreSQL `EXPLAIN (FORMAT JSON, COSTS TRUE)`、MySQL `EXPLAIN FORMAT=JSON` 结构化节点树与原始输出切换（只读模式绝不执行 `EXPLAIN ANALYZE`）；扩展 `export_start` 支持将只读查询结果直接经 Rust `MaskingPolicy` + `ScopedExportPath` 原子流式导出为 CSV/JSON/SQL；新增持久化脱敏查询历史（`query_history_list` / `query_history_record`）检索与一键回填。
 

@@ -1026,11 +1026,7 @@ pub async fn update_connection_with_stores(
         ));
     }
 
-    let current_lease = ConnectionLease {
-        conn_id: request.conn_id.clone(),
-        generation: ConnectionGeneration(request.generation),
-    };
-    registry.validate_lease(&current_lease)?;
+    registry.validate_registered_generation(&request.conn_id, request.generation)?;
 
     let existing_meta = meta.get_connection(&request.conn_id).ok();
     let existing_secrets = existing_meta
@@ -1351,6 +1347,7 @@ pub async fn reconnect_connection_with_stores(
         resolved_secrets: secrets,
     };
 
+    registry.set_connection_state(&rec.id, ConnectionState::Connecting, None);
     let new_driver = match connect_driver(cfg.clone()).await {
         Ok(d) => d,
         Err(err) => {
@@ -1615,9 +1612,12 @@ pub async fn connection_close(
         conn_id: request.conn_id.clone(),
         generation: ConnectionGeneration(request.generation),
     };
-    let driver = registry.driver_for_lease(&lease)?;
+    registry.validate_lease(&lease)?;
+    let driver = registry.driver_for_lease(&lease).ok();
     let prev = registry.close(&request.conn_id)?;
-    let _ = driver.as_driver().disconnect(lease).await;
+    if let Some(drv) = driver {
+        let _ = drv.as_driver().disconnect(lease).await;
+    }
     Ok(prev.0)
 }
 

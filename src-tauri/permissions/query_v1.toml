@@ -17,7 +17,7 @@ commands.allow = ["query_v1_cancel"]
 
 [[permission]]
 identifier = "allow-sql-analyze"
-description = "Allow running Rust SqlGuard diagnostics and read-only statement splitting for SQL console"
+description = "Allow running Rust SqlGuard diagnostics and statement splitting for the SQL console"
 commands.allow = ["sql_analyze"]
 
 [[permission]]

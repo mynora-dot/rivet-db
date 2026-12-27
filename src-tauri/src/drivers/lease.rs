@@ -357,6 +357,33 @@ impl ConnectionRegistry {
         Ok(())
     }
 
+    /// Validates that `conn_id` is registered and matches `expected_generation`,
+    /// regardless of whether the connection is currently `Closed`, `Degraded`, or `Ready`.
+    /// Used by configuration updates so users can edit disconnected connections.
+    pub fn validate_registered_generation(
+        &self,
+        conn_id: &str,
+        expected_generation: u64,
+    ) -> Result<(), ApiError> {
+        let map = self.entries.lock().unwrap();
+        let entry = map.get(conn_id).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::ConnectionClosed,
+                format!("connection '{conn_id}' is not registered"),
+            )
+        })?;
+        let cur = entry.generation.load(Ordering::SeqCst);
+        if cur != expected_generation {
+            return Err(ApiError::new(
+                ErrorCode::StaleGeneration,
+                format!(
+                    "stale connection generation {expected_generation} (current {cur}) for '{conn_id}'"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn driver_for_lease(&self, lease: &ConnectionLease) -> Result<Arc<EngineDriver>, ApiError> {
         let map = self.entries.lock().unwrap();
         let entry = map.get(&lease.conn_id).ok_or_else(|| {
@@ -466,6 +493,7 @@ impl ConnectionRegistry {
             })?;
             let prev = entry.generation.fetch_add(1, Ordering::SeqCst);
             entry.state = ConnectionState::Closed;
+            entry.last_error = None;
             entry.driver = None;
             ConnectionGeneration(prev)
         };

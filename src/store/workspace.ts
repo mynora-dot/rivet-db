@@ -2,7 +2,9 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import {
   createInitialKeysetState,
   type KeysetPageState,
+  type PageSize,
 } from '../grid/keyset';
+import { useSettingsStore } from './settings';
 import type { FilterCombinator, GridFilterCondition } from '../grid/filters';
 import type { StagedInsertRow, StagedRowSnapshot } from '../grid/staging';
 import {
@@ -81,9 +83,9 @@ export interface GridTabState {
   insertedRows: StagedInsertRow[];
 }
 
-export function createInitialGridTabState(): GridTabState {
+export function createInitialGridTabState(defaultLimit: PageSize = 500): GridTabState {
   return {
-    pageState: createInitialKeysetState(500),
+    pageState: createInitialKeysetState(defaultLimit),
     pageIndex: 0,
     appliedWhereSql: null,
     filterCol: '',
@@ -195,6 +197,7 @@ export interface WorkspaceStore {
   updateTabGridState(tabId: string, updater: (prev: GridTabState) => GridTabState): void;
   closeTab(tabId: string): Promise<void>;
   closeTabs(tabIds: string[], preferredActiveTabId?: string): Promise<void>;
+  reorderTab(fromIndex: number, toIndex: number): void;
 
   beginTaskStart(ownerId: string): boolean;
   endTaskStart(ownerId: string): void;
@@ -386,7 +389,10 @@ export function createWorkspaceStore(
         objectMeta: input.objectMeta,
         sqlText: input.sqlText ?? 'SELECT 1;',
         savedQueryId: input.savedQueryId,
-        gridState: input.kind === 'grid' ? createInitialGridTabState() : undefined,
+        gridState:
+          input.kind === 'grid'
+            ? createInitialGridTabState(useSettingsStore.getState().settings.gridDefaultPageSize)
+            : undefined,
         activeTaskId: null,
         result: emptyResult(),
       };
@@ -473,6 +479,31 @@ export function createWorkspaceStore(
       set((state) => {
         if (!state.tabs.tabs.some((t) => t.id === tabId)) return state;
         return { tabs: { ...state.tabs, activeTabId: tabId } };
+      });
+    },
+
+    reorderTab(fromIndex, toIndex) {
+      set((state) => {
+        const list = state.tabs.tabs;
+        if (
+          fromIndex === toIndex ||
+          fromIndex < 0 ||
+          toIndex < 0 ||
+          fromIndex >= list.length ||
+          toIndex >= list.length
+        ) {
+          return state;
+        }
+        const next = [...list];
+        const [moved] = next.splice(fromIndex, 1);
+        if (!moved) return state;
+        next.splice(toIndex, 0, moved);
+        return {
+          tabs: {
+            ...state.tabs,
+            tabs: next,
+          },
+        };
       });
     },
 

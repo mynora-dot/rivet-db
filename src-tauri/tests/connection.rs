@@ -581,3 +581,163 @@ async fn p0a_real_http_connect_and_socks5_proxy_tunnels_forward_tcp_and_reject_b
     }
     socks_tunnel.shutdown();
 }
+
+#[tokio::test]
+async fn closed_startup_connection_can_be_edited_manually_connected_and_closed_cleanly() {
+    use rivet_db_lib::commands::connection::{
+        reconnect_connection_with_stores, update_connection_with_stores, UpdateConnectionRequest,
+    };
+    use rivet_db_lib::drivers::lease::{ConnectionOrgMetadata, ConnectionState};
+    use rivet_db_lib::security::keyring::InMemoryCredentialStore;
+    use rivet_db_lib::storage::meta::{Environment, MetaStore, NewConnectionRecord};
+
+    let tmp = std::env::temp_dir().join(format!("rivet-manual-conn-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let meta = MetaStore::open(tmp.join("meta.db")).unwrap();
+    let creds = InMemoryCredentialStore::new();
+    let registry = ConnectionRegistry::new();
+
+    let db_path = tmp.join("manual.db");
+    {
+        let c = rusqlite::Connection::open(&db_path).unwrap();
+        c.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY);").unwrap();
+    }
+
+    let rec = meta
+        .ensure_connection_with_id(
+            "manual-sqlite",
+            NewConnectionRecord {
+                name: "Manual SQLite".into(),
+                engine: EngineKind::Sqlite,
+                environment: Environment::Dev,
+                group_name: None,
+                default_schema: Some("main".into()),
+                favorite: false,
+                sort_order: 0,
+                host: None,
+                port: None,
+                database_name: db_path.to_string_lossy().into_owned(),
+                username: None,
+                credential_ref: None,
+                tls_config_json: "{}".into(),
+                ssh_config_json: "{}".into(),
+                proxy_config_json: "{}".into(),
+                readonly_default: false,
+            },
+        )
+        .unwrap();
+
+    // 1. Register as Closed on startup (no live driver)
+    let lease1 = registry
+        .register_with_metadata(
+            DriverConnectionConfig {
+                conn_id: rec.id.clone(),
+                engine: EngineKind::Sqlite,
+                database: rec.database_name.clone(),
+                default_schema: Some("main".into()),
+                read_only: false,
+                ..Default::default()
+            },
+            Environment::Dev,
+            Some(rec.name.clone()),
+            ConnectionOrgMetadata::default(),
+            ConnectionState::Closed,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(registry.get_summary(&rec.id).unwrap().state, ConnectionState::Closed);
+    assert_eq!(
+        registry.validate_lease(&lease1).unwrap_err().code,
+        ErrorCode::ConnectionClosed
+    );
+
+    // 2. Manual connect transitions Closed -> Ready and bumps generation
+    let connected = reconnect_connection_with_stores(&registry, &meta, &creds, &rec.id)
+        .await
+        .expect("manual connect should succeed");
+    assert_eq!(connected.state, ConnectionState::Ready);
+    assert_eq!(connected.generation, 2);
+
+    // 3. Explicit close returns to Closed and clears last_error
+    registry.close(&rec.id).unwrap();
+    let closed = registry.get_summary(&rec.id).unwrap();
+    assert_eq!(closed.state, ConnectionState::Closed);
+    assert!(closed.last_error.is_none());
+
+    // 4. Editing a Closed connection succeeds when generation matches (and rejects stale generation)
+    let stale_err = update_connection_with_stores(
+        &registry,
+        &meta,
+        &creds,
+        UpdateConnectionRequest {
+            conn_id: rec.id.clone(),
+            generation: closed.generation - 1,
+            name: "Renamed".into(),
+            engine: EngineKind::Sqlite,
+            environment: Environment::Dev,
+            group_name: None,
+            favorite: Some(false),
+            sort_order: Some(0),
+            host: None,
+            port: None,
+            database: db_path.to_string_lossy().into_owned(),
+            default_schema: Some("main".into()),
+            username: None,
+            password: None,
+            read_only: false,
+            use_tls: false,
+            tls: None,
+            ssh: None,
+            proxy: None,
+            tls_client_key_pem: None,
+            import_tls_key_from_path: false,
+            ssh_password: None,
+            ssh_private_key_pem: None,
+            ssh_passphrase: None,
+            import_ssh_key_from_path: false,
+            proxy_password: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::StaleGeneration);
+
+    let edited = update_connection_with_stores(
+        &registry,
+        &meta,
+        &creds,
+        UpdateConnectionRequest {
+            conn_id: rec.id.clone(),
+            generation: closed.generation,
+            name: "Manual SQLite Renamed".into(),
+            engine: EngineKind::Sqlite,
+            environment: Environment::Dev,
+            group_name: None,
+            favorite: Some(true),
+            sort_order: Some(0),
+            host: None,
+            port: None,
+            database: db_path.to_string_lossy().into_owned(),
+            default_schema: Some("main".into()),
+            username: None,
+            password: None,
+            read_only: false,
+            use_tls: false,
+            tls: None,
+            ssh: None,
+            proxy: None,
+            tls_client_key_pem: None,
+            import_tls_key_from_path: false,
+            ssh_password: None,
+            ssh_private_key_pem: None,
+            ssh_passphrase: None,
+            import_ssh_key_from_path: false,
+            proxy_password: None,
+        },
+    )
+    .await
+    .expect("editing a closed connection should succeed");
+    assert_eq!(edited.name.as_deref(), Some("Manual SQLite Renamed"));
+    assert_eq!(edited.state, ConnectionState::Ready);
+}

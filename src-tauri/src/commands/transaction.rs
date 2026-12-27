@@ -1166,7 +1166,14 @@ async fn exec_tx_write(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> Res
                 .execute(sql_owned.as_str())
                 .await
                 .map(|done| done.rows_affected())
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, format!("PostgreSQL statement failed: {e}")))
+                .map_err(|e| {
+                    let s = super::query::StructuredDbError::from_postgres_sqlx(e);
+                    ApiError::new(
+                        ErrorCode::InvalidSql,
+                        format!("PostgreSQL statement failed: {}", s.legacy_message),
+                    )
+                    .with_details(s.to_api_error_details(false))
+                })
         }
         WriteTarget::Mysql(c) => {
             let mut conn = c.lock().await;
@@ -1174,7 +1181,11 @@ async fn exec_tx_write(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> Res
                 .execute(sql_owned.as_str())
                 .await
                 .map(|done| done.rows_affected())
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, format!("MySQL statement failed: {e}")))
+                .map_err(|e| {
+                    let s = super::query::StructuredDbError::from_mysql_sqlx(e);
+                    ApiError::new(ErrorCode::InvalidSql, s.legacy_message.clone())
+                        .with_details(s.to_api_error_details(false))
+                })
         }
     }
 }
@@ -1221,7 +1232,14 @@ async fn exec_tx_read(
             let rows = sqlx::query(sql_owned.as_str())
                 .fetch_all(&mut **conn)
                 .await
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, format!("PostgreSQL query failed: {e}")))?;
+                .map_err(|e| {
+                    let s = super::query::StructuredDbError::from_postgres_sqlx(e);
+                    ApiError::new(
+                        ErrorCode::InvalidSql,
+                        format!("PostgreSQL query failed: {}", s.legacy_message),
+                    )
+                    .with_details(s.to_api_error_details(false))
+                })?;
             let truncated = rows.len() > row_limit;
             let slice = if truncated { &rows[..row_limit] } else { &rows[..] };
             let columns: Vec<ColumnMeta> = slice
@@ -1253,7 +1271,14 @@ async fn exec_tx_read(
             let rows = sqlx::query(sql_owned.as_str())
                 .fetch_all(&mut **conn)
                 .await
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, format!("MySQL query failed: {e}")))?;
+                .map_err(|e| {
+                    let s = super::query::StructuredDbError::from_mysql_sqlx(e);
+                    ApiError::new(
+                        ErrorCode::InvalidSql,
+                        format!("MySQL query failed: {}", s.legacy_message),
+                    )
+                    .with_details(s.to_api_error_details(false))
+                })?;
             let truncated = rows.len() > row_limit;
             let slice = if truncated { &rows[..row_limit] } else { &rows[..] };
             let columns: Vec<ColumnMeta> = slice

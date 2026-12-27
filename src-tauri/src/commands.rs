@@ -7,6 +7,7 @@ pub mod ops;
 pub mod query;
 pub mod redis;
 pub mod schema;
+pub mod settings;
 pub mod transaction;
 pub mod transfer;
 pub mod workspace;

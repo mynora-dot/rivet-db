@@ -2,21 +2,28 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from '../components/ContextMenu';
 import {
   IconAlertTriangle,
+  IconArrowDown,
+  IconArrowUp,
   IconCheck,
   IconChevronDown,
+  IconChevronRight,
   IconCode,
+  IconCopy,
   IconCpu,
   IconDatabase,
+  IconDownload,
   IconFileCode,
   IconHistory,
+  IconInfo,
   IconPanelRight,
   IconPlay,
+  IconRefresh,
   IconSave,
   IconSearch,
   IconSparkles,
   IconSquare,
   IconTable,
-  IconTransfer,
+  IconTerminal,
   IconUnlock,
   IconX,
   IconZap,
@@ -35,7 +42,9 @@ import {
   execInSqlTx,
   executeSqlWrite,
   formatIpcError,
+  getAiConfig,
   getSqlTxStatus,
+  inlineCompleteSql,
   listQueryHistory,
   manageSqlTxSavepoint,
   QUERY_PROTOCOL_VERSION,
@@ -44,6 +53,8 @@ import {
   rollbackSqlTx,
   startExport,
   startQueryV1,
+  type AiConfigViewDto,
+  type AiInlineCompletionModeDto,
   type ApiErrorShape,
   type CatalogDiscoveryResponseDto,
   type QueryHistoryDto,
@@ -82,6 +93,24 @@ import {
   type SqlParamValueType,
 } from './parameters';
 import { resolveEditableResultTarget } from './resultEdit';
+import {
+  buildExecutionRunFromWriteError,
+  buildExecutionRunFromWriteSuccess,
+  createExecutionRun,
+  parseSqlErrorDisplay,
+  type SqlExecutionEntry,
+  type SqlExecutionRun,
+} from './executionSummary';
+import { SqlExecutionPanel } from './SqlExecutionPanel';
+import { ExplainPlanView } from './ExplainPlanView';
+import {
+  formatElapsedMs,
+  formatExecutionStatusZh,
+  formatTimestampLocal,
+  ResultSubToolbar,
+  SqlHighlight,
+  StatusBadge,
+} from './resultPanelPrimitives';
 import { SqlEditor, type SqlEditorHandle } from './SqlEditor';
 
 const isTauriRuntime =
@@ -97,6 +126,7 @@ export interface SqlConsoleProps {
   generation: number;
   readOnly: boolean;
   connectionState?: ConnectionState;
+  onConnectConnection?: () => void;
   schemaSnapshot?: SchemaSnapshotDto | null;
   capabilityToken?: string | null;
   executeSignal?: number;
@@ -106,7 +136,7 @@ export interface SqlConsoleProps {
   onSelectConnection?: (nextConnId: string) => void;
   onSwitchDatabaseOrSchema?: (nextValue: string) => Promise<void>;
   onSaveQuery?: (title: string, sqlText: string, saveAsNew?: boolean) => Promise<void>;
-  onOpenAiAssistant?: () => void;
+  onOpenAiAssistant?: (initialPrompt?: string) => void;
   onSchemaChanged?: () => void;
   onRequestUnlockProd?: () => void;
 }
@@ -122,6 +152,119 @@ interface ResultSetTab {
   status: 'running' | 'completed' | 'cancelled' | 'failed';
   error: string | null;
   truncated?: boolean;
+}
+
+interface ExplainResultEntry {
+  id: string;
+  label: string;
+  sql: string;
+  columns: string[];
+  rows: ValueEnvelopeV2[][];
+  elapsedMs: number | null;
+  error?: string | null;
+}
+
+function splitSqlStatementsFallback(sql: string): string[] {
+  const statements: string[] = [];
+  let buf = '';
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    const next = sql[i + 1] ?? '';
+
+    if (inLineComment) {
+      buf += ch;
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      buf += ch;
+      if (ch === '*' && next === '/') {
+        buf += '/';
+        i += 1;
+        inBlockComment = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      buf += ch;
+      if (ch === "'" && next === "'") {
+        buf += "'";
+        i += 1;
+      } else if (ch === "'" && sql[i - 1] !== '\\') {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      buf += ch;
+      if (ch === '"' && next === '"') {
+        buf += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      buf += ch;
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      buf += '--';
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      inLineComment = true;
+      buf += ch;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      buf += '/*';
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      buf += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      buf += ch;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      buf += ch;
+      continue;
+    }
+    if (ch === ';') {
+      const trimmed = buf.trim();
+      if (trimmed && stripLeadingSqlComments(trimmed).length > 0) {
+        statements.push(trimmed);
+      }
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+
+  const tail = buf.trim();
+  if (tail && stripLeadingSqlComments(tail).length > 0) {
+    statements.push(tail);
+  }
+  return statements;
 }
 
 function stripLeadingSqlComments(raw: string): string {
@@ -178,6 +321,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   generation,
   readOnly,
   connectionState = 'ready',
+  onConnectConnection,
   schemaSnapshot = null,
   capabilityToken = null,
   executeSignal = 0,
@@ -192,9 +336,13 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   onRequestUnlockProd,
 }) => {
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
-  const [subTab, setSubTab] = useState<'results' | 'explain' | 'history'>('results');
+  const [subTab, setSubTab] = useState<'messages' | 'summary' | 'results' | 'explain' | 'history'>('results');
+  const [executionRun, setExecutionRun] = useState<SqlExecutionRun | null>(null);
   const [editorHeight, setEditorHeight] = useState(268);
   const [resultPaneCollapsed, setResultPaneCollapsed] = useState(false);
+  const [resultPaneMaximized, setResultPaneMaximized] = useState(false);
+  const [resultQuickFilter, setResultQuickFilter] = useState('');
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [showSaveBar, setShowSaveBar] = useState(false);
   const [showFormatMenu, setShowFormatMenu] = useState(false);
@@ -224,16 +372,11 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const [analysis, setAnalysis] = useState<SqlAnalyzeResponseDto | null>(null);
   const [diagnostics, setDiagnostics] = useState<SqlDiagnosticDto[]>([]);
 
-  // Multi-statement independent result sets
+  // Multi-statement independent result sets & EXPLAIN entries
   const [resultSets, setResultSets] = useState<ResultSetTab[]>([]);
   const [activeResultId, setActiveResultId] = useState<string | null>(null);
-  const [explainResult, setExplainResult] = useState<{
-    columns: string[];
-    rows: ValueEnvelopeV2[][];
-    sql: string;
-    elapsedMs: number | null;
-  }>({ columns: [], rows: [], sql: '', elapsedMs: null });
-  const [showRawExplain, setShowRawExplain] = useState(false);
+  const [explainResults, setExplainResults] = useState<ExplainResultEntry[]>([]);
+  const [activeExplainIdx, setActiveExplainIdx] = useState<number>(0);
 
   // Named SQL parameter bindings
   const [paramValues, setParamValues] = useState<Record<string, SqlParamBinding>>({});
@@ -265,6 +408,52 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const [persistedHistory, setPersistedHistory] = useState<QueryHistoryDto[]>([]);
   const [historySearch, setHistorySearch] = useState('');
   const [historyStatusFilter, setHistoryStatusFilter] = useState<string>('all');
+  const [aiInlineMode, setAiInlineMode] = useState<AiInlineCompletionModeDto>('manual');
+  const [aiInlineBusy, setAiInlineBusy] = useState(false);
+
+  useEffect(() => {
+    if (!isTauriRuntime) return;
+    void getAiConfig()
+      .then((cfg) => {
+        setAiInlineMode(cfg.enabled ? cfg.inlineCompletionMode : 'off');
+      })
+      .catch(() => {});
+    const onChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<AiConfigViewDto>;
+      if (custom.detail) {
+        setAiInlineMode(custom.detail.enabled ? custom.detail.inlineCompletionMode : 'off');
+      }
+    };
+    window.addEventListener('rivet:ai-config-changed', onChanged);
+    return () => window.removeEventListener('rivet:ai-config-changed', onChanged);
+  }, []);
+
+  const handleRequestAiInlineComplete = useCallback(
+    async (input: { prefixSql: string; suffixSql: string; activeTables: string[] }) => {
+      if (!isTauriRuntime) return null;
+      if (connectionState && connectionState !== 'ready') {
+        return null;
+      }
+      setAiInlineBusy(true);
+      try {
+        return await inlineCompleteSql({
+          connId: tab.connId,
+          generation,
+          prefixSql: input.prefixSql,
+          suffixSql: input.suffixSql,
+          activeTables: input.activeTables,
+        });
+      } catch (err) {
+        if (aiInlineMode === 'manual') {
+          toast.error(`AI 行内补全失败: ${formatIpcError(err)}`);
+        }
+        return null;
+      } finally {
+        setAiInlineBusy(false);
+      }
+    },
+    [aiInlineMode, connectionState, generation, tab.connId],
+  );
 
   const editorRef = useRef<SqlEditorHandle | null>(null);
   const batchCancelRef = useRef(false);
@@ -340,7 +529,19 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
   // Sync backend transaction status when connection or generation changes
   useEffect(() => {
-    if (!isTauriRuntime) return;
+    if (!isTauriRuntime || connectionState !== 'ready') {
+      setTxStatus({
+        active: false,
+        connId: tab.connId,
+        generation,
+        ownerId: tab.id,
+        startedAt: null,
+        statementCount: 0,
+        savepoints: [],
+      });
+      setAutoCommit(true);
+      return;
+    }
     let cancelled = false;
     void getSqlTxStatus(tab.connId, generation, tab.id)
       .then((st) => {
@@ -365,7 +566,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [generation, tab.connId, tab.id]);
+  }, [connectionState, generation, tab.connId, tab.id]);
 
   // Hydrate persisted redacted query history from rivet_meta.db
   const refreshPersistedHistory = useCallback(async () => {
@@ -423,15 +624,22 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     if (resultSets.length === 0) return null;
     return resultSets.find((r) => r.id === activeResultId) ?? resultSets[0] ?? null;
   }, [activeResultId, resultSets]);
+  const executionError =
+    tab.result.lastError ?? (lastWriteResult || writingExec ? null : activeResultSet?.error);
+
+  const activeExplainEntry = useMemo<ExplainResultEntry | null>(() => {
+    if (explainResults.length === 0) return null;
+    return explainResults[activeExplainIdx] ?? explainResults[0] ?? null;
+  }, [activeExplainIdx, explainResults]);
 
   const explainPlan = useMemo(
     () =>
       parseNativeExplainResult(
         engine,
-        explainResult.columns.length > 0 ? explainResult.columns : tab.result.columns,
-        explainResult.rows.length > 0 ? explainResult.rows : tab.result.rows,
+        activeExplainEntry ? activeExplainEntry.columns : [],
+        activeExplainEntry ? activeExplainEntry.rows : [],
       ),
-    [engine, explainResult.columns, explainResult.rows, tab.result.columns, tab.result.rows],
+    [engine, activeExplainEntry],
   );
 
   // Dynamic SQL templates based on live schemaSnapshot
@@ -469,11 +677,14 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       rows: ValueEnvelopeV2[][];
       totalRows: number;
       elapsedMs: number;
+      queryTimeMs: number;
+      fetchTimeMs: number;
       status: 'completed' | 'cancelled' | 'failed';
       error: string | null;
       taskId: string;
     }> => {
       const t0 = performance.now();
+      let firstChunkAt: number | null = null;
       let columns: string[] = [];
       let rows: ValueEnvelopeV2[][] = [];
       let totalRows = 0;
@@ -488,11 +699,19 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           if (settled) return;
           settled = true;
           activeBatchTaskRef.current = null;
+          const endPerf = performance.now();
+          const totalMs = Math.max(1, Math.round(endPerf - t0));
+          const queryTimeMs =
+            firstChunkAt !== null ? Math.max(0, Math.round(firstChunkAt - t0)) : totalMs;
+          const fetchTimeMs =
+            firstChunkAt !== null ? Math.max(0, Math.round(endPerf - firstChunkAt)) : 0;
           resolve({
             columns,
             rows,
             totalRows,
-            elapsedMs: Math.max(1, Math.round(performance.now() - t0)),
+            elapsedMs: totalMs,
+            queryTimeMs,
+            fetchTimeMs,
             status,
             error: errMsg,
             taskId,
@@ -513,6 +732,9 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           },
           (event: QueryStreamEventV1) => {
             if (event.event === 'chunk') {
+              if (firstChunkAt === null) {
+                firstChunkAt = performance.now();
+              }
               if (columns.length === 0 && event.columns.length > 0) {
                 columns = event.columns;
               }
@@ -556,13 +778,18 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     [generation, pageState, tab.connId, tab.id],
   );
 
-  // Execute a write or DDL statement (either auto-commit via `sql_execute_write` or inside active tx via `sql_tx_exec`)
+  // The script mode is opt-in and submitted once, as a single backend transaction.
   const runWriteSql = useCallback(
-    async (sql: string, confirmedTargetName?: string, forceInTx?: boolean) => {
-      const inTx = forceInTx ?? txStatus.active;
+    async (
+      sql: string,
+      confirmedTargetName?: string,
+      mode: 'single' | 'script' | 'transaction' = txStatus.active ? 'transaction' : 'single',
+    ) => {
+      const inTx = mode === 'transaction';
       setWritingExec(true);
       setTabError(tab.id, null);
       setLastWriteResult(null);
+      const startedAtDate = new Date();
       const t0 = performance.now();
       try {
         if (inTx) {
@@ -576,9 +803,35 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             rowLimit: pageState.limit,
           });
           setTxStatus(res.txStatus);
-          setElapsedMs(res.elapsedMs || Math.max(1, Math.round(performance.now() - t0)));
+          const dur = res.elapsedMs || Math.max(1, Math.round(performance.now() - t0));
+          setElapsedMs(dur);
           setDangerousConfirm(null);
           setConfirmInput('');
+          setExecutionRun(
+            createExecutionRun(
+              [
+                {
+                  id: `tx-stmt-${Date.now()}`,
+                  index: 1,
+                  sql,
+                  status: 'ok',
+                  message:
+                    res.isWrite || res.isDdl
+                      ? res.isDdl
+                        ? 'OK'
+                        : `Affected rows: ${res.rowsAffected}`
+                      : `OK · 返回 ${res.rows.length} 行`,
+                  rowsAffected: res.isWrite ? res.rowsAffected : null,
+                  rowsReturned: !res.isWrite && !res.isDdl ? res.rows.length : null,
+                  queryTimeMs: dur,
+                  fetchTimeMs: 0,
+                },
+              ],
+              startedAtDate,
+              new Date(),
+              dur,
+            ),
+          );
           if (res.isWrite || res.isDdl) {
             setLastWriteResult({
               auditId: res.auditId ?? 'tx-session',
@@ -588,6 +841,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               isDdl: res.isDdl,
               message: res.message,
             });
+            setSubTab('summary');
             toast.success(res.message);
             if (res.isDdl) onSchemaChanged?.();
           } else {
@@ -618,16 +872,24 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           return;
         }
 
-        const res = await executeSqlWrite({
-          connId: tab.connId,
-          generation,
-          ownerId: tab.id,
-          sql,
-          writeCapability: capabilityToken ?? null,
-          confirmedTargetName: confirmedTargetName ?? null,
-        });
-        setElapsedMs(res.elapsedMs || Math.max(1, Math.round(performance.now() - t0)));
+        const res = await executeSqlWrite(
+          {
+            connId: tab.connId,
+            generation,
+            ownerId: tab.id,
+            sql,
+            writeCapability: capabilityToken ?? null,
+            confirmedTargetName: confirmedTargetName ?? null,
+          },
+          mode,
+        );
+        const dur = res.elapsedMs || Math.max(1, Math.round(performance.now() - t0));
+        setElapsedMs(dur);
         setLastWriteResult(res);
+        setExecutionRun(
+          buildExecutionRunFromWriteSuccess(sql, res, startedAtDate, new Date(), dur),
+        );
+        setSubTab('summary');
         setDangerousConfirm(null);
         setConfirmInput('');
         toast.success(res.message);
@@ -661,15 +923,23 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             return;
           }
         }
-        const msg = formatIpcError(err);
         const dur = Math.max(1, Math.round(performance.now() - t0));
-        setElapsedMs(dur);
-        setTabError(tab.id, msg);
-        toast.error(msg);
+        const { run, parsed } = buildExecutionRunFromWriteError(
+          sql,
+          err,
+          startedAtDate,
+          new Date(),
+          dur,
+        );
+        setExecutionRun(run);
+        setSubTab('summary');
+        setElapsedMs(run.totalTimeMs);
+        setTabError(tab.id, parsed.message);
+        toast.error(parsed.message);
         persistHistoryEntry({
           sql,
-          status: 'blocked',
-          durationMs: dur,
+          status: apiErr?.code === 'INVALID_SQL' ? 'failed' : 'blocked',
+          durationMs: run.totalTimeMs,
           rowsReturned: 0,
         });
       } finally {
@@ -689,15 +959,23 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     ],
   );
 
-  // Main execute entrypoint: supports parameter binding, Rust sql_analyze multi-statement readonly,
-  // active explicit transaction routing, single guarded writes, and streaming query_v1.
+  // Analyze the complete selection before routing any statement to a driver.
   const executeQuery = useCallback(
     async (sqlOverride?: string, targetSubTab: 'results' | 'explain' = 'results') => {
       const editorSelection =
         sqlOverride === undefined ? editorRef.current?.getSelectedSql() ?? selectedSql : '';
-      const rawSql = (sqlOverride ?? (editorSelection || tab.sqlText)).trim();
-      if (!rawSql) return;
+      const rawSql = sqlOverride ?? (editorSelection || tab.sqlText);
+      if (isRunning || !rawSql.trim()) return;
+      if (isTauriRuntime && connectionState !== 'ready') {
+        toast.warn(
+          connectionState === 'connecting'
+            ? '正在连接数据库，请稍候...'
+            : '当前连接尚未打开，请先手动打开连接后再运行 SQL',
+        );
+        return;
+      }
       setResultPaneCollapsed(false);
+      setLastWriteResult(null);
 
       // Apply named parameter bindings if present in the target SQL
       let sql = rawSql;
@@ -707,20 +985,34 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           sql = bindSqlParameters(rawSql, paramValues);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const now = new Date();
+          setExecutionRun(
+            createExecutionRun(
+              [
+                {
+                  id: `param-err-${Date.now()}`,
+                  index: 1,
+                  sql: rawSql,
+                  status: 'error',
+                  message: msg,
+                  queryTimeMs: 0,
+                  fetchTimeMs: 0,
+                },
+              ],
+              now,
+              now,
+              0,
+            ),
+          );
+          setSubTab('summary');
           setTabError(tab.id, msg);
           toast.warn(msg);
           return;
         }
       }
 
-      // If an explicit transaction is open, route single statement through `sql_tx_exec`
-      if (txStatus.active && targetSubTab !== 'explain') {
-        await runWriteSql(sql, undefined, true);
-        return;
-      }
-
-      // Authoritative Rust analysis to plan multi-statement read-only vs single write
       if (isTauriRuntime && targetSubTab !== 'explain') {
+        const analyzeStartedAt = new Date();
         try {
           const analyzed = await analyzeSqlConsole({
             connId: tab.connId,
@@ -731,18 +1023,97 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           setDiagnostics(analyzed.diagnostics);
 
           const syntaxErr = analyzed.diagnostics.find((d) => d.severity === 'error');
-          if (syntaxErr && analyzed.statements.length === 0) {
+          if (syntaxErr) {
             const msg = `${syntaxErr.code} (行 ${syntaxErr.line}:${syntaxErr.col}): ${syntaxErr.message}`;
+            const now = new Date();
+            setExecutionRun(
+              createExecutionRun(
+                [
+                  {
+                    id: `syntax-err-${Date.now()}`,
+                    index: 1,
+                    startLine: syntaxErr.line,
+                    sql,
+                    status: 'error',
+                    message: msg,
+                    errorCode: syntaxErr.code,
+                    queryTimeMs: 0,
+                    fetchTimeMs: 0,
+                  },
+                ],
+                analyzeStartedAt,
+                now,
+                0,
+              ),
+            );
+            setSubTab('summary');
             setTabError(tab.id, msg);
             toast.error(msg);
+            persistHistoryEntry({ sql, status: 'blocked', rowsReturned: 0 });
+            return;
+          }
+
+          if (txStatus.active) {
+            if (analyzed.statements.length > 1) {
+              const msg = '手动事务中请选中单条语句执行。要整段运行，请先提交或回滚当前事务。';
+              const now = new Date();
+              setExecutionRun(
+                createExecutionRun(
+                  [
+                    {
+                      id: `tx-multi-${Date.now()}`,
+                      index: 1,
+                      sql,
+                      status: 'error',
+                      message: msg,
+                      queryTimeMs: 0,
+                      fetchTimeMs: 0,
+                    },
+                  ],
+                  analyzeStartedAt,
+                  now,
+                  0,
+                ),
+              );
+              setSubTab('summary');
+              setTabError(tab.id, msg);
+              toast.warn(msg);
+              return;
+            }
+            await runWriteSql(sql, undefined, 'transaction');
             return;
           }
 
           // Multi-statement script handling
           if (analyzed.statements.length > 1) {
+            if (analyzed.canExecuteMultiWrite) {
+              setSubTab('summary');
+              await runWriteSql(sql, undefined, 'script');
+              return;
+            }
             if (!analyzed.allReadOnly || !analyzed.canExecuteMultiReadonly) {
-              const msg =
-                'MULTI_STATEMENT_BLOCKED: 含写入或 DDL 的多语句脚本禁止批量执行；请选中单条写语句后按 Ctrl+Enter 单独执行。';
+              const msg = 'MULTI_STATEMENT_BLOCKED: 无法安全批量执行，请选中单条语句执行。';
+              const now = new Date();
+              setExecutionRun(
+                createExecutionRun(
+                  [
+                    {
+                      id: `multi-block-${Date.now()}`,
+                      index: 1,
+                      sql,
+                      status: 'error',
+                      message: msg,
+                      errorCode: 'MULTI_STATEMENT_BLOCKED',
+                      queryTimeMs: 0,
+                      fetchTimeMs: 0,
+                    },
+                  ],
+                  analyzeStartedAt,
+                  now,
+                  0,
+                ),
+              );
+              setSubTab('summary');
               setTabError(tab.id, msg);
               toast.error(msg);
               persistHistoryEntry({ sql, status: 'blocked', rowsReturned: 0 });
@@ -768,7 +1139,9 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             }));
             setResultSets(initialTabs);
             setActiveResultId(initialTabs[0]?.id ?? null);
+            const batchStartedAt = new Date();
             const batchT0 = performance.now();
+            const batchEntries: SqlExecutionEntry[] = [];
 
             try {
               for (let idx = 0; idx < analyzed.statements.length; idx += 1) {
@@ -782,6 +1155,16 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                         : r,
                     ),
                   );
+                  batchEntries.push({
+                    id: tabEntry.id,
+                    index: idx + 1,
+                    startLine: st.startLine,
+                    sql: st.sql,
+                    status: 'cancelled',
+                    message: '已被用户取消',
+                    queryTimeMs: 0,
+                    fetchTimeMs: 0,
+                  });
                   continue;
                 }
                 try {
@@ -792,6 +1175,10 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                       ),
                     );
                   });
+                  const parsedErr =
+                    res.status === 'failed'
+                      ? parseSqlErrorDisplay(res.error ?? '查询执行失败')
+                      : null;
                   setResultSets((prev) =>
                     prev.map((r) =>
                       r.id === tabEntry.id
@@ -802,11 +1189,38 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                             totalRows: res.totalRows,
                             elapsedMs: res.elapsedMs,
                             status: res.status,
-                            error: res.error,
+                            error: parsedErr ? parsedErr.message : res.error,
                           }
                         : r,
                     ),
                   );
+                  batchEntries.push({
+                    id: tabEntry.id,
+                    index: idx + 1,
+                    startLine: st.startLine,
+                    sql: st.sql,
+                    status:
+                      res.status === 'completed'
+                        ? 'ok'
+                        : res.status === 'cancelled'
+                          ? 'cancelled'
+                          : 'error',
+                    message:
+                      res.status === 'completed'
+                        ? res.totalRows > 0
+                          ? `OK · 返回 ${res.totalRows.toLocaleString()} 行`
+                          : 'OK'
+                        : parsedErr
+                          ? parsedErr.message
+                          : (res.error ?? '已取消'),
+                    hint: parsedErr?.hint ?? null,
+                    rawError: parsedErr?.rawError ?? null,
+                    errorCode: parsedErr?.errorCode ?? null,
+                    dbCode: parsedErr?.dbCode ?? null,
+                    rowsReturned: res.status === 'completed' ? res.totalRows : null,
+                    queryTimeMs: res.queryTimeMs,
+                    fetchTimeMs: res.fetchTimeMs,
+                  });
                   persistHistoryEntry({
                     sql: st.sql,
                     status: res.status,
@@ -818,14 +1232,28 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                     batchCancelRef.current = true;
                   }
                 } catch (err) {
-                  const errMsg = formatIpcError(err);
+                  const parsedErr = parseSqlErrorDisplay(err);
                   setResultSets((prev) =>
                     prev.map((r) =>
                       r.id === tabEntry.id
-                        ? { ...r, status: 'failed', error: errMsg }
+                        ? { ...r, status: 'failed', error: parsedErr.message }
                         : r,
                     ),
                   );
+                  batchEntries.push({
+                    id: tabEntry.id,
+                    index: idx + 1,
+                    startLine: st.startLine,
+                    sql: st.sql,
+                    status: 'error',
+                    message: parsedErr.message,
+                    hint: parsedErr.hint,
+                    rawError: parsedErr.rawError,
+                    errorCode: parsedErr.errorCode,
+                    dbCode: parsedErr.dbCode,
+                    queryTimeMs: 0,
+                    fetchTimeMs: 0,
+                  });
                   persistHistoryEntry({
                     sql: st.sql,
                     status: 'failed',
@@ -834,7 +1262,13 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                 }
               }
             } finally {
-              setElapsedMs(Math.max(1, Math.round(performance.now() - batchT0)));
+              const totalMs = Math.max(1, Math.round(performance.now() - batchT0));
+              setElapsedMs(totalMs);
+              const run = createExecutionRun(batchEntries, batchStartedAt, new Date(), totalMs);
+              setExecutionRun(run);
+              if (run.successCount === 0 && run.errorCount > 0) {
+                setSubTab('summary');
+              }
               setBatchRunning(false);
             }
             return;
@@ -846,8 +1280,34 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             await runWriteSql(single.sql);
             return;
           }
-        } catch {
-          // Fallback to direct execution path (Rust still enforces DefaultSqlGuard on execution!)
+        } catch (err) {
+          const parsed = parseSqlErrorDisplay(err);
+          setExecutionRun(
+            createExecutionRun(
+              [
+                {
+                  id: `analyze-err-${Date.now()}`,
+                  index: 1,
+                  sql,
+                  status: 'error',
+                  message: parsed.message,
+                  hint: parsed.hint,
+                  rawError: parsed.rawError,
+                  errorCode: parsed.errorCode,
+                  dbCode: parsed.dbCode,
+                  queryTimeMs: 0,
+                  fetchTimeMs: 0,
+                },
+              ],
+              analyzeStartedAt,
+              new Date(),
+              0,
+            ),
+          );
+          setSubTab('summary');
+          setTabError(tab.id, parsed.message);
+          toast.error(parsed.message);
+          return;
         }
       }
 
@@ -863,7 +1323,9 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       const isExplainSql =
         targetSubTab === 'explain' || /^EXPLAIN\b/i.test(stripLeadingSqlComments(sql));
       setSubTab(isExplainSql ? 'explain' : 'results');
+      const startedAtDate = new Date();
       const t0 = performance.now();
+      let firstChunkAt: number | null = null;
 
       const singleResId = `rs-${Date.now()}-0`;
       if (!isExplainSql) {
@@ -882,7 +1344,19 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         ]);
         setActiveResultId(singleResId);
       } else {
-        setExplainResult({ columns: [], rows: [], sql, elapsedMs: null });
+        const expId = `exp-${Date.now()}-0`;
+        setExplainResults([
+          {
+            id: expId,
+            label: 'SQL #1',
+            sql,
+            columns: [],
+            rows: [],
+            elapsedMs: null,
+            error: null,
+          },
+        ]);
+        setActiveExplainIdx(0);
       }
 
       let accCols: string[] = [];
@@ -890,17 +1364,34 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
       const finalizeEvent = (event: QueryStreamEventV1) => {
         if (event.event === 'chunk') {
+          if (firstChunkAt === null) {
+            firstChunkAt = performance.now();
+          }
           if (accCols.length === 0 && event.columns.length > 0) {
             accCols = event.columns;
           }
           accRows = accRows.concat(event.rows);
           if (isExplainSql) {
-            setExplainResult({
-              columns: accCols,
-              rows: accRows,
-              sql,
-              elapsedMs: Math.max(1, Math.round(performance.now() - t0)),
-            });
+            const liveMs = Math.max(1, Math.round(performance.now() - t0));
+            setExplainResults((prev) =>
+              prev.length === 0
+                ? [
+                    {
+                      id: `exp-${Date.now()}-0`,
+                      label: 'SQL #1',
+                      sql,
+                      columns: accCols,
+                      rows: accRows,
+                      elapsedMs: liveMs,
+                      error: null,
+                    },
+                  ]
+                : prev.map((entry, idx) =>
+                    idx === 0
+                      ? { ...entry, columns: accCols, rows: accRows, elapsedMs: liveMs }
+                      : entry,
+                  ),
+            );
           } else {
             setResultSets((prev) =>
               prev.map((r) =>
@@ -919,7 +1410,12 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             ackSeq: event.seq,
           }).catch(() => {});
         } else if (event.event === 'terminal') {
-          const dur = Math.max(1, Math.round(performance.now() - t0));
+          const endPerf = performance.now();
+          const dur = Math.max(1, Math.round(endPerf - t0));
+          const queryTimeMs =
+            firstChunkAt !== null ? Math.max(0, Math.round(firstChunkAt - t0)) : dur;
+          const fetchTimeMs =
+            firstChunkAt !== null ? Math.max(0, Math.round(endPerf - firstChunkAt)) : 0;
           setElapsedMs(dur);
           const termStatus =
             event.status === 'Completed'
@@ -927,8 +1423,22 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               : event.status === 'Cancelled'
                 ? 'cancelled'
                 : 'failed';
+          const parsedErr =
+            termStatus === 'failed'
+              ? parseSqlErrorDisplay(event.reason ?? '查询执行失败')
+              : null;
           if (isExplainSql) {
-            setExplainResult((prev) => ({ ...prev, elapsedMs: dur }));
+            setExplainResults((prev) =>
+              prev.map((entry, idx) =>
+                idx === 0
+                  ? {
+                      ...entry,
+                      elapsedMs: dur,
+                      error: parsedErr ? parsedErr.message : (event.reason ?? null),
+                    }
+                  : entry,
+              ),
+            );
           } else {
             setResultSets((prev) =>
               prev.map((r) =>
@@ -938,11 +1448,50 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                       totalRows: event.totalRows,
                       elapsedMs: dur,
                       status: termStatus,
-                      error: event.reason ?? null,
+                      error: parsedErr ? parsedErr.message : (event.reason ?? null),
                     }
                   : r,
               ),
             );
+          }
+          setExecutionRun(
+            createExecutionRun(
+              [
+                {
+                  id: singleResId,
+                  index: 1,
+                  sql,
+                  status:
+                    termStatus === 'completed'
+                      ? 'ok'
+                      : termStatus === 'cancelled'
+                        ? 'cancelled'
+                        : 'error',
+                  message:
+                    termStatus === 'completed'
+                      ? event.totalRows > 0
+                        ? `OK · 返回 ${event.totalRows.toLocaleString()} 行`
+                        : 'OK'
+                      : parsedErr
+                        ? parsedErr.message
+                        : (event.reason ?? '查询已取消'),
+                  hint: parsedErr?.hint ?? null,
+                  rawError: parsedErr?.rawError ?? null,
+                  errorCode: parsedErr?.errorCode ?? null,
+                  dbCode: parsedErr?.dbCode ?? null,
+                  rowsReturned: termStatus === 'completed' ? event.totalRows : null,
+                  queryTimeMs,
+                  fetchTimeMs,
+                },
+              ],
+              startedAtDate,
+              new Date(),
+              dur,
+            ),
+          );
+          if (termStatus === 'failed') {
+            setTabError(tab.id, parsedErr?.message ?? event.reason ?? '查询执行失败');
+            setSubTab('summary');
           }
           persistHistoryEntry({
             sql,
@@ -989,14 +1538,40 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           }
         }
       } catch (err) {
-        const msg = formatIpcError(err);
+        const parsed = parseSqlErrorDisplay(err);
         const dur = Math.max(1, Math.round(performance.now() - t0));
         setElapsedMs(dur);
-        setTabError(tab.id, msg);
+        setTabError(tab.id, parsed.message);
+        setExecutionRun(
+          createExecutionRun(
+            [
+              {
+                id: singleResId,
+                index: 1,
+                sql,
+                status: 'error',
+                message: parsed.message,
+                hint: parsed.hint,
+                rawError: parsed.rawError,
+                errorCode: parsed.errorCode,
+                dbCode: parsed.dbCode,
+                rolledBack: parsed.rolledBack,
+                queryTimeMs: parsed.queryTimeMs ?? dur,
+                fetchTimeMs: 0,
+              },
+            ],
+            startedAtDate,
+            new Date(),
+            dur,
+          ),
+        );
+        setSubTab('summary');
         if (!isExplainSql) {
           setResultSets((prev) =>
             prev.map((r) =>
-              r.id === singleResId ? { ...r, status: 'failed', error: msg, elapsedMs: dur } : r,
+              r.id === singleResId
+                ? { ...r, status: 'failed', error: parsed.message, elapsedMs: dur }
+                : r,
             ),
           );
         }
@@ -1012,9 +1587,11 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     },
     [
       beginTaskStart,
+      connectionState,
       endTaskStart,
       generation,
       handleStreamEvent,
+      isRunning,
       pageState,
       paramValues,
       persistHistoryEntry,
@@ -1244,11 +1821,18 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     }
   }, [executeQuery, executeSignal, isRunning]);
 
-  const handleRunExplain = () => {
-    const raw = (editorRef.current?.getSelectedSql() || selectedSql || tab.sqlText)
-      .trim()
-      .replace(/;+\s*$/, '');
-    if (!raw) return;
+  const handleRunExplain = async () => {
+    const raw = (editorRef.current?.getSelectedSql() || selectedSql || tab.sqlText).trim();
+    if (!raw || isRunning) return;
+    if (isTauriRuntime && connectionState !== 'ready') {
+      toast.warn(
+        connectionState === 'connecting'
+          ? '正在连接数据库，请稍候...'
+          : '当前连接尚未打开，请先手动打开连接后再解释 SQL',
+      );
+      return;
+    }
+
     let bound = raw;
     if (extractSqlParameters(raw).length > 0) {
       try {
@@ -1258,8 +1842,94 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         return;
       }
     }
-    const explainSql = buildReadOnlyExplainSql(engine, bound);
-    void executeQuery(explainSql, 'explain');
+
+    let statements: string[] = [];
+    if (isTauriRuntime) {
+      try {
+        const analyzed = await analyzeSqlConsole({
+          connId: tab.connId,
+          generation,
+          sql: bound,
+        });
+        if (analyzed.statements.length > 0) {
+          statements = analyzed.statements.map((s) => s.sql.trim().replace(/;+\s*$/, ''));
+        }
+      } catch {
+        // fallback to client splitter below
+      }
+    }
+    if (statements.length === 0) {
+      statements = splitSqlStatementsFallback(bound).map((s) => s.replace(/;+\s*$/, ''));
+    }
+    if (statements.length === 0) return;
+
+    if (statements.length === 1) {
+      const singleSql = statements[0]!;
+      const explainSql = buildReadOnlyExplainSql(engine, singleSql);
+      void executeQuery(explainSql, 'explain');
+      return;
+    }
+
+    // Multi-statement EXPLAIN: run each statement sequentially and populate switcher tabs
+    setResultPaneCollapsed(false);
+    setSubTab('explain');
+    batchCancelRef.current = false;
+    setBatchRunning(true);
+    const initialEntries: ExplainResultEntry[] = statements.map((stmt, idx) => ({
+      id: `exp-${Date.now()}-${idx}`,
+      label: `SQL #${idx + 1}`,
+      sql: stmt,
+      columns: [],
+      rows: [],
+      elapsedMs: null,
+      error: null,
+    }));
+    setExplainResults(initialEntries);
+    setActiveExplainIdx(0);
+
+    try {
+      for (let idx = 0; idx < statements.length; idx += 1) {
+        if (batchCancelRef.current) break;
+        const stmt = statements[idx]!;
+        const entry = initialEntries[idx]!;
+        const explainSql = buildReadOnlyExplainSql(engine, stmt);
+        try {
+          const res = await streamSingleStatement(explainSql);
+          setExplainResults((prev) =>
+            prev.map((item) =>
+              item.id === entry.id
+                ? {
+                    ...item,
+                    columns: res.columns,
+                    rows: res.rows,
+                    elapsedMs: res.elapsedMs,
+                    error:
+                      res.status === 'failed'
+                        ? parseSqlErrorDisplay(res.error ?? 'EXPLAIN 执行失败').message
+                        : res.status === 'cancelled'
+                          ? '已被用户取消'
+                          : null,
+                  }
+                : item,
+            ),
+          );
+          if (res.status === 'cancelled') {
+            batchCancelRef.current = true;
+          }
+        } catch (err) {
+          const parsedErr = parseSqlErrorDisplay(err);
+          setExplainResults((prev) =>
+            prev.map((item) =>
+              item.id === entry.id
+                ? { ...item, error: parsedErr.message, elapsedMs: 0 }
+                : item,
+            ),
+          );
+        }
+      }
+    } finally {
+      setBatchRunning(false);
+    }
   };
 
   // Merge persisted history (rivet_meta.db) with in-memory history for browser preview fallback
@@ -1568,7 +2238,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       const canRedo = ed?.canRedo() ?? false;
       const hasDocText = tab.sqlText.length > 0;
       const hasSql = tab.sqlText.trim().length > 0;
-      const canRun = !isRunning && connectionState !== 'degraded' && connectionState !== 'closed' && hasSql;
+      const canRun = !isRunning && connectionState === 'ready' && hasSql;
       const canExplain = !isRunning && connectionState === 'ready' && hasSql;
       const copyTargetText = hasSelection ? selectedText : (currentStmt?.text ?? tab.sqlText.trim());
 
@@ -1906,11 +2576,23 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             <button
               type="button"
               className="rv-sql-flat-btn"
-              onClick={onOpenAiAssistant}
-              title="打开 Schema-Only AI SQL 助手"
+              onClick={() => onOpenAiAssistant()}
+              title="打开 Schema-Only AI SQL 助手 (Ctrl+I)"
             >
               <IconSparkles size={13} />
               <span>询问 AI</span>
+            </button>
+          )}
+          {aiInlineMode !== 'off' && (
+            <button
+              type="button"
+              className="rv-sql-flat-btn"
+              disabled={aiInlineBusy || (connectionState !== undefined && connectionState !== 'ready')}
+              onClick={() => editorRef.current?.triggerAiCompletion()}
+              title="AI 行内幽灵续写 (Alt+\\)，按 Tab 采纳 / Esc 取消"
+            >
+              <IconZap size={12} />
+              <span>{aiInlineBusy ? 'AI 思考中…' : 'AI 续写'}</span>
             </button>
           )}
           <button
@@ -1959,7 +2641,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           <span className="rv-muted mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
             {errorCount > 0 && <span className="rv-diag-pill is-err">{errorCount} 错误</span>}
             {warningCount > 0 && <span className="rv-diag-pill is-warn">{warningCount} 警告</span>}
-            {elapsedMs !== null && <span>{elapsedMs} ms</span>}
+            {elapsedMs !== null && <span>{formatElapsedMs(elapsedMs)}</span>}
           </span>
           <button
             type="button"
@@ -2068,23 +2750,41 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           <button
             type="button"
             className="rv-sql-run-btn"
-            disabled={isRunning || connectionState === 'degraded' || connectionState === 'closed'}
-            title={selectedSql ? '运行当前选中的 SQL (Ctrl+Enter)' : '运行 SQL / 多语句只读脚本 (Ctrl+Enter)'}
+            disabled={isRunning || connectionState !== 'ready'}
+            title={
+              connectionState !== 'ready'
+                ? '当前连接尚未打开，请先手动打开连接'
+                : selectedSql
+                  ? '运行当前选中的 SQL (Ctrl+Enter)'
+                  : '运行 SQL；多条普通写入在同一事务中执行，出错回滚 (Ctrl+Enter)'
+            }
             onClick={() => void executeQuery()}
           >
             <IconPlay size={12} />
             <span>
               {selectedSql
                 ? '运行选中'
-                : analysis && analysis.statements.length > 1 && analysis.allReadOnly
+                : analysis && analysis.statements.length > 1 &&
+                    (analysis.canExecuteMultiReadonly || analysis.canExecuteMultiWrite)
                   ? `运行 ${analysis.statements.length} 条`
                   : '运行'}
             </span>
           </button>
+          {(connectionState === 'closed' || connectionState === 'degraded') && onConnectConnection && (
+            <button
+              type="button"
+              className="rv-sql-flat-btn"
+              onClick={onConnectConnection}
+              title="手动打开当前数据库连接"
+            >
+              <IconPlay size={11} />
+              <span>打开连接</span>
+            </button>
+          )}
           <button
             type="button"
             className="rv-sql-flat-btn"
-            disabled={!isRunning}
+            disabled={!isRunning || writingExec || txBusy}
             onClick={() => void cancelRunning()}
             title="停止当前执行中的查询"
           >
@@ -2108,7 +2808,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             <input
               type="checkbox"
               checked={autoCommit}
-              disabled={txBusy || connectionState !== 'ready'}
+              disabled={isRunning || connectionState !== 'ready'}
               onChange={() => void handleToggleAutoCommit()}
             />
             <span>Auto-commit</span>
@@ -2117,7 +2817,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             <button
               type="button"
               className="rv-sql-flat-btn"
-              disabled={txBusy || connectionState !== 'ready'}
+              disabled={isRunning || connectionState !== 'ready'}
               onClick={() => void handleToggleAutoCommit()}
               title="开启显式事务 (BEGIN)"
             >
@@ -2317,24 +3017,28 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       )}
 
       {/* CodeMirror 6 Professional SQL Editor */}
-      <div
-        className="rv-sql-editor-shell"
-        style={resultPaneCollapsed ? { flex: 1, minHeight: 140 } : { height: editorHeight }}
-      >
-        <SqlEditor
-          ref={editorRef}
-          value={tab.sqlText}
-          engine={engine}
-          schemaSnapshot={schemaSnapshot}
-          diagnostics={diagnostics}
-          onChange={(next) => updateTabSql(tab.id, next)}
-          onSelectionChange={setSelectedSql}
-          onRunShortcut={() => void executeQuery()}
-          onContextMenu={handleEditorContextMenu}
-        />
-      </div>
+      {!(resultPaneMaximized && !resultPaneCollapsed) && (
+        <div
+          className="rv-sql-editor-shell"
+          style={resultPaneCollapsed ? { flex: 1, minHeight: 140 } : { height: editorHeight }}
+        >
+          <SqlEditor
+            ref={editorRef}
+            value={tab.sqlText}
+            engine={engine}
+            schemaSnapshot={schemaSnapshot}
+            diagnostics={diagnostics}
+            aiInlineMode={aiInlineMode}
+            onRequestAiInlineComplete={handleRequestAiInlineComplete}
+            onChange={(next) => updateTabSql(tab.id, next)}
+            onSelectionChange={setSelectedSql}
+            onRunShortcut={() => void executeQuery()}
+            onContextMenu={handleEditorContextMenu}
+          />
+        </div>
+      )}
 
-      {!resultPaneCollapsed && (
+      {!resultPaneCollapsed && !resultPaneMaximized && (
         <div
           className="rv-split-handle"
           onMouseDown={handleResizeMouseDown}
@@ -2342,11 +3046,43 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         />
       )}
 
-      {/* Sleek Navicat-style Result Sub-Tab Bar + Integrated Quick-Edit & Export */}
+      {/* Level-1 Result Panel Tab Bar (fixed 36px — strictly 5 tabs + global panel controls) */}
       <div className={`rv-sql-result-bar ${resultPaneCollapsed ? 'is-collapsed' : ''}`}>
-        <div className="rv-result-tabs">
+        <div className="rv-result-tabs" role="tablist" aria-label="查询结果面板">
           <button
             type="button"
+            role="tab"
+            aria-selected={!resultPaneCollapsed && subTab === 'messages'}
+            className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'messages' ? 'is-active' : ''}`}
+            onClick={() => {
+              setSubTab('messages');
+              setResultPaneCollapsed(false);
+            }}
+          >
+            <IconTerminal size={12} />
+            <span>消息</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!resultPaneCollapsed && subTab === 'summary'}
+            className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'summary' ? 'is-active' : ''}`}
+            onClick={() => {
+              setSubTab('summary');
+              setResultPaneCollapsed(false);
+            }}
+          >
+            <span>摘要</span>
+            {executionRun && executionRun.errorCount > 0 ? (
+              <span className="rv-result-tab-count is-error mono">{executionRun.errorCount}</span>
+            ) : executionRun && executionRun.totalQueries > 0 ? (
+              <span className="rv-result-tab-count mono">{executionRun.totalQueries}</span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!resultPaneCollapsed && subTab === 'results'}
             className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'results' ? 'is-active' : ''}`}
             onClick={() => {
               setSubTab('results');
@@ -2357,12 +3093,14 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             <span>结果集</span>
             {(resultSets.length > 1 || displayedTotalRows > 0) && (
               <span className="rv-result-tab-count mono">
-                {resultSets.length > 1 ? `${resultSets.length} 组` : displayedTotalRows.toLocaleString()}
+                {resultSets.length > 1 ? resultSets.length : displayedTotalRows.toLocaleString()}
               </span>
             )}
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={!resultPaneCollapsed && subTab === 'explain'}
             className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'explain' ? 'is-active' : ''}`}
             onClick={() => {
               setSubTab('explain');
@@ -2371,12 +3109,16 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           >
             <IconCpu size={12} />
             <span>EXPLAIN</span>
-            {explainPlan.nodes.length > 0 && (
-              <span className="rv-result-tab-count mono">{explainPlan.nodes.length}</span>
+            {(explainResults.length > 1 || explainPlan.nodes.length > 0) && (
+              <span className="rv-result-tab-count mono">
+                {explainResults.length > 1 ? explainResults.length : explainPlan.nodes.length}
+              </span>
             )}
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={!resultPaneCollapsed && subTab === 'history'}
             className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'history' ? 'is-active' : ''}`}
             onClick={() => {
               setSubTab('history');
@@ -2393,137 +3135,64 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         </div>
 
         <div className="rv-sql-result-actions">
-          {!resultPaneCollapsed && subTab === 'results' && displayedColumns.length > 0 && (
-            <>
-              {editTarget.editable && editTarget.tableMeta ? (
-                readOnly ? (
-                  <>
-                    <span className="rv-qe-pill is-ro" title={`只读连接 · 无法直接编辑 ${editTarget.tableMeta.name}`}>
-                      只读
-                    </span>
-                    {onRequestUnlockProd && (
-                      <button
-                        type="button"
-                        className="rv-sql-flat-btn rv-sql-mini-btn"
-                        onClick={onRequestUnlockProd}
-                      >
-                        <IconUnlock size={11} />
-                        <span>解锁</span>
-                      </button>
-                    )}
-                  </>
-                ) : (
-                  <span
-                    className="rv-qe-pill is-editable"
-                    title={
-                      editTarget.isJoinBaseOnly && editTarget.readOnlyColumns.size > 0
-                        ? `双击主表列可快速编辑（关联列 ${Array.from(editTarget.readOnlyColumns).join(', ')} 只读）`
-                        : `双击单元格快速编辑 · 主键 ${editTarget.pkColumns.join(', ')}`
-                    }
-                  >
-                    可编辑 · {editTarget.tableMeta.name}
-                  </span>
-                )
+          <button
+            type="button"
+            className={`rv-icon-btn-xs ${resultPaneMaximized && !resultPaneCollapsed ? 'is-active-blue' : ''}`}
+            onClick={() => {
+              if (resultPaneCollapsed) {
+                setResultPaneCollapsed(false);
+                setResultPaneMaximized(true);
+              } else {
+                setResultPaneMaximized((v) => !v);
+              }
+            }}
+            title={resultPaneMaximized && !resultPaneCollapsed ? '还原结果面板高度' : '最大化结果面板'}
+            aria-label={resultPaneMaximized && !resultPaneCollapsed ? '还原结果面板高度' : '最大化结果面板'}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              {resultPaneMaximized && !resultPaneCollapsed ? (
+                <>
+                  <polyline points="4 14 10 14 10 20" />
+                  <polyline points="20 10 14 10 14 4" />
+                  <line x1="14" y1="10" x2="21" y2="3" />
+                  <line x1="3" y1="21" x2="10" y2="14" />
+                </>
               ) : (
-                <span
-                  className="rv-muted"
-                  style={{ fontSize: 11 }}
-                  title={editTarget.reason ?? '当前查询结果不支持直接编辑'}
-                >
-                  只读结果
-                </span>
+                <>
+                  <polyline points="15 3 21 3 21 9" />
+                  <polyline points="9 21 3 21 3 15" />
+                  <line x1="21" y1="3" x2="14" y2="10" />
+                  <line x1="3" y1="21" x2="10" y2="14" />
+                </>
               )}
-
-              {resultStagedCounts.total > 0 && (
-                <div className="rv-sql-quickedit-actions">
-                  <span className="rv-qe-dirty-count mono">
-                    待提交 {resultStagedCounts.total} 项
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-primary rv-btn-xs"
-                    disabled={committingResultEdits}
-                    onClick={() => void handleCommitResultEdits()}
-                    title="原子提交暂存修改到数据库 (Ctrl+S)"
-                  >
-                    <IconCheck size={11} />
-                    <span>{committingResultEdits ? '提交中...' : '应用更改'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn rv-btn-xs"
-                    disabled={committingResultEdits}
-                    onClick={() => {
-                      setResultStagedRows({});
-                      setResultInsertedRows([]);
-                    }}
-                  >
-                    <IconX size={11} />
-                    <span>放弃</span>
-                  </button>
-                </div>
-              )}
-
-              <button
-                type="button"
-                className="rv-sql-flat-btn rv-sql-mini-btn"
-                disabled={isRunning || !isTauriRuntime}
-                title="将当前结果集通过 Rust 脱敏流式导出为 CSV / JSON / SQL"
-                onClick={handleOpenExportResult}
-              >
-                <IconTransfer size={12} />
-                <span>导出</span>
-              </button>
-            </>
-          )}
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="rv-icon-btn-xs"
+            onClick={() => {
+              setResultPaneCollapsed((v) => {
+                if (!v) setResultPaneMaximized(false);
+                return !v;
+              });
+            }}
+            title={resultPaneCollapsed ? '展开底部面板' : '收起底部面板'}
+            aria-label={resultPaneCollapsed ? '展开底部面板' : '收起底部面板'}
+          >
+            {resultPaneCollapsed ? <IconArrowUp size={12} /> : <IconArrowDown size={12} />}
+          </button>
         </div>
       </div>
 
-      {/* Multi-Statement Independent Result Set Strip */}
-      {subTab === 'results' && resultSets.length > 1 && (
-        <div className="rv-sql-multiset-bar">
-          {resultSets.map((rs) => (
-            <button
-              key={rs.id}
-              type="button"
-              className={`rv-multiset-tab mono ${activeResultSet?.id === rs.id ? 'is-active' : ''} is-${rs.status}`}
-              onClick={() => setActiveResultId(rs.id)}
-              title={rs.sql}
-            >
-              <span>{rs.label}</span>
-              <span className="rv-muted">
-                {rs.status === 'running'
-                  ? '运行中...'
-                  : rs.status === 'failed'
-                    ? '失败'
-                    : rs.status === 'cancelled'
-                      ? '已取消'
-                      : `${rs.totalRows} 行${rs.elapsedMs != null ? ` · ${rs.elapsedMs}ms` : ''}`}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {lastWriteResult && (
-        <div className="rv-sql-write-banner mono">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <IconCheck size={13} />
-            <span>{lastWriteResult.message}</span>
-          </span>
-          <span className="rv-muted">审计 {lastWriteResult.auditId.slice(0, 8)}</span>
-        </div>
-      )}
-
-      {(tab.result.lastError || activeResultSet?.error) && (
+      {!resultPaneCollapsed && executionError && !executionRun && (
         <div className="rv-error-banner mono" style={{ justifyContent: 'space-between' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <IconZap size={13} />
-            <span>{activeResultSet?.error ?? tab.result.lastError}</span>
+            <span>{executionError}</span>
           </span>
           {readOnly &&
             onRequestUnlockProd &&
-            (activeResultSet?.error ?? tab.result.lastError ?? '').includes('FORBIDDEN') && (
+            executionError.includes('FORBIDDEN') && (
               <button type="button" className="btn" onClick={onRequestUnlockProd}>
                 <IconUnlock size={12} />
                 <span>临时解锁</span>
@@ -2599,7 +3268,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                   void runWriteSql(
                     dangerousConfirm.sql,
                     confirmInput.trim(),
-                    dangerousConfirm.inTransaction,
+                    dangerousConfirm.inTransaction ? 'transaction' : 'single',
                   )
                 }
               >
@@ -2623,7 +3292,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           >
             <div className="rv-modal-header">
               <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <IconTransfer size={15} />
+                <IconDownload size={15} />
                 <span>直接导出当前 SQL 结果集</span>
               </h3>
               <button
@@ -2732,14 +3401,203 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       {/* Main Output Area */}
       {!resultPaneCollapsed && (
       <div className="rv-sql-output">
-        {subTab === 'results' ? (
+        {subTab === 'summary' || subTab === 'messages' ? (
+          <SqlExecutionPanel
+            mode={subTab}
+            run={executionRun}
+            readOnly={readOnly}
+            resultSetCount={resultSets.length}
+            onJumpToResult={(idx) => {
+              const target = resultSets[idx];
+              if (target) {
+                setActiveResultId(target.id);
+                setSubTab('results');
+              }
+            }}
+            onRequestUnlockProd={onRequestUnlockProd}
+            onAskAi={onOpenAiAssistant ? (prompt) => onOpenAiAssistant(prompt) : undefined}
+          />
+        ) : subTab === 'results' ? (
           <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+            <ResultSubToolbar
+              left={
+                resultSets.length > 0 ? (
+                  <div className="rv-rp-stmt-switcher" role="tablist" aria-label="切换结果集">
+                    {resultSets.map((rs) => {
+                      const isActive = activeResultSet?.id === rs.id;
+                      const metaText =
+                        rs.status === 'running'
+                          ? '运行中...'
+                          : rs.status === 'failed'
+                            ? '失败'
+                            : rs.status === 'cancelled'
+                              ? '已取消'
+                              : `${rs.totalRows.toLocaleString()} 行${
+                                  rs.elapsedMs != null ? ` · ${formatElapsedMs(rs.elapsedMs)}` : ''
+                                }`;
+                      return (
+                        <button
+                          key={rs.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={isActive}
+                          className={`rv-rp-pill-tab mono ${isActive ? 'is-active' : ''} ${
+                            rs.status === 'failed' ? 'is-error' : ''
+                          }`}
+                          onClick={() => setActiveResultId(rs.id)}
+                          title={rs.sql}
+                        >
+                          <span className="rv-rp-pill-label">{rs.label}</span>
+                          <span className="rv-rp-pill-dot">·</span>
+                          <span className="rv-rp-pill-meta">{metaText}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <span className="rv-muted" style={{ fontSize: 11.5 }}>
+                    {displayedTotalRows > 0
+                      ? `结果 #1 · ${displayedTotalRows.toLocaleString()} 行`
+                      : '等待执行 SQL 查询'}
+                  </span>
+                )
+              }
+              right={
+                displayedColumns.length > 0 ? (
+                  <>
+                    {editTarget.editable && editTarget.tableMeta ? (
+                      readOnly ? (
+                        <>
+                          <StatusBadge
+                            tone="warn"
+                            title={`只读连接 · 无法直接编辑 ${editTarget.tableMeta.name}`}
+                          >
+                            只读
+                          </StatusBadge>
+                          {onRequestUnlockProd && (
+                            <button
+                              type="button"
+                              className="rv-sql-flat-btn rv-sql-mini-btn"
+                              onClick={onRequestUnlockProd}
+                            >
+                              <IconUnlock size={11} />
+                              <span>解锁</span>
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <StatusBadge
+                          tone="ok"
+                          title={
+                            editTarget.isJoinBaseOnly && editTarget.readOnlyColumns.size > 0
+                              ? `双击主表列可快速编辑（关联列 ${Array.from(editTarget.readOnlyColumns).join(', ')} 只读）`
+                              : `双击单元格快速编辑 · 主键 ${editTarget.pkColumns.join(', ')}`
+                          }
+                        >
+                          可编辑 · {editTarget.tableMeta.name}
+                        </StatusBadge>
+                      )
+                    ) : (
+                      <StatusBadge
+                        tone="neutral"
+                        title={editTarget.reason ?? '当前查询结果不支持直接编辑'}
+                      >
+                        只读结果
+                      </StatusBadge>
+                    )}
+
+                    {resultStagedCounts.total > 0 && (
+                      <div className="rv-sql-quickedit-actions">
+                        <span className="rv-qe-dirty-count mono">
+                          待提交 {resultStagedCounts.total} 项
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-primary rv-btn-xs"
+                          disabled={committingResultEdits}
+                          onClick={() => void handleCommitResultEdits()}
+                          title="原子提交暂存修改到数据库 (Ctrl+S)"
+                        >
+                          <IconCheck size={11} />
+                          <span>{committingResultEdits ? '提交中...' : '应用更改'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn rv-btn-xs"
+                          disabled={committingResultEdits}
+                          onClick={() => {
+                            setResultStagedRows({});
+                            setResultInsertedRows([]);
+                          }}
+                        >
+                          <IconX size={11} />
+                          <span>放弃</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <span className="rv-rp-vsep" />
+
+                    <div className="rv-rp-search-compact">
+                      <IconSearch size={11} />
+                      <input
+                        className="rv-rp-search-input"
+                        placeholder="筛选当前结果..."
+                        value={resultQuickFilter}
+                        onChange={(e) => setResultQuickFilter(e.target.value)}
+                      />
+                      {resultQuickFilter && (
+                        <button
+                          type="button"
+                          className="rv-icon-btn-xs"
+                          onClick={() => setResultQuickFilter('')}
+                          aria-label="清空筛选"
+                        >
+                          <IconX size={10} />
+                        </button>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      className="rv-sql-flat-btn rv-sql-mini-btn"
+                      disabled={isRunning}
+                      title="重新执行当前结果集 SQL"
+                      onClick={() => void executeQuery(activeResultSet?.sql)}
+                    >
+                      <IconRefresh size={11} />
+                      <span>刷新</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="rv-sql-flat-btn rv-sql-mini-btn"
+                      disabled={isRunning || !isTauriRuntime}
+                      title="将当前结果集通过 Rust 脱敏流式导出为 CSV / JSON / SQL"
+                      onClick={handleOpenExportResult}
+                    >
+                      <IconDownload size={12} />
+                      <span>导出</span>
+                    </button>
+                  </>
+                ) : null
+              }
+            />
             <DataGrid
               chromeMode="result"
+              externalFilterText={resultQuickFilter}
               emptyStateHint={
-                elapsedMs !== null
-                  ? '查询已执行，返回 0 行'
-                  : '按 Ctrl+Enter 或点击上方「运行」执行当前 SQL'
+                connectionState === 'connecting'
+                  ? '正在连接数据库，请稍候...'
+                  : connectionState === 'closed' || connectionState === 'degraded'
+                    ? '当前连接尚未打开，请在左侧双击连接或点击上方「打开连接」后再运行 SQL'
+                    : executionError
+                      ? '上次查询执行失败，请切换到「摘要」或「消息」查看详情'
+                      : lastWriteResult
+                        ? '写入语句已执行，请查看「摘要」或「消息」'
+                        : elapsedMs !== null
+                          ? '查询已执行，返回 0 行'
+                          : '按 Ctrl+Enter 或点击上方「运行」执行当前 SQL'
               }
               connId={tab.connId}
               generation={generation}
@@ -2773,133 +3631,170 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             />
           </div>
         ) : subTab === 'explain' ? (
-          <div className="rv-explain-list">
-            {explainPlan.nodes.length === 0 ? (
-              <div className="rv-grid-empty">
-                <IconCpu size={22} />
-                <span>
-                  点击上方「EXPLAIN」查看 {engine.toUpperCase()} 原生只读执行计划（绝不触发 EXPLAIN ANALYZE 写入）
-                </span>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={handleRunExplain}
-                  disabled={isRunning || connectionState !== 'ready'}
-                >
-                  立即分析当前 SQL
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="rv-explain-summary-bar">
-                  <span className="mono" style={{ fontSize: 12 }}>
-                    {explainPlan.summary}
-                    {explainResult.elapsedMs != null ? ` · ${explainResult.elapsedMs} ms` : ''}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn rv-btn-xs"
-                    onClick={() => setShowRawExplain((v) => !v)}
+          <ExplainPlanView
+            plan={explainPlan}
+            sqlText={activeExplainEntry?.sql || tab.sqlText}
+            elapsedMs={activeExplainEntry?.elapsedMs ?? null}
+            isRunning={isRunning}
+            canRun={connectionState === 'ready' || !isTauriRuntime}
+            statements={explainResults.map((e) => ({
+              id: e.id,
+              label: e.label,
+              sql: e.sql,
+              elapsedMs: e.elapsedMs,
+              error: e.error,
+            }))}
+            activeStatementIndex={activeExplainIdx}
+            onSelectStatement={setActiveExplainIdx}
+            onRerunExplain={() => void handleRunExplain()}
+            onAskAiOptimize={onOpenAiAssistant ? (prompt) => onOpenAiAssistant(prompt) : undefined}
+          />
+        ) : (
+          <div className="rv-history-panel">
+            <ResultSubToolbar
+              left={
+                <>
+                  <div className="rv-rp-search-compact is-wide">
+                    <IconSearch size={12} />
+                    <input
+                      className="rv-rp-search-input"
+                      placeholder="搜索历史 SQL..."
+                      value={historySearch}
+                      onChange={(e) => setHistorySearch(e.target.value)}
+                    />
+                    {historySearch && (
+                      <button
+                        type="button"
+                        className="rv-icon-btn-xs"
+                        onClick={() => setHistorySearch('')}
+                        aria-label="清空搜索"
+                      >
+                        <IconX size={10} />
+                      </button>
+                    )}
+                  </div>
+                  <span
+                    className="rv-history-info-hint"
+                    title="本地历史由 Rust 侧自动对字面量脱敏持久化；除 SQL 文本外，也支持直接输入 statement hash 检索。"
                   >
-                    {showRawExplain ? '结构化视图' : '原始 JSON / 文本'}
-                  </button>
+                    <IconInfo size={13} />
+                  </span>
+                  <select
+                    className="rv-rp-select"
+                    value={historyStatusFilter}
+                    onChange={(e) => setHistoryStatusFilter(e.target.value)}
+                    aria-label="按执行状态筛选历史"
+                  >
+                    <option value="all">全部状态</option>
+                    <option value="completed">成功</option>
+                    <option value="failed">失败</option>
+                    <option value="cancelled">已取消</option>
+                    <option value="blocked">已拦截</option>
+                  </select>
+                </>
+              }
+              right={
+                <span className="rv-muted mono" style={{ fontSize: 11.5 }}>
+                  共 {mergedHistory.length} 条
+                </span>
+              }
+            />
+
+            <div className="rv-history-table-wrap">
+              {mergedHistory.length === 0 ? (
+                <div className="rv-grid-empty-centered">
+                  <span>尚无匹配的执行历史记录</span>
                 </div>
-                {showRawExplain ? (
-                  <pre className="rv-explain-raw mono">{explainPlan.rawText}</pre>
-                ) : (
-                  explainPlan.nodes.map((node) => (
+              ) : (
+                mergedHistory.map((item) => {
+                  const statusInfo = formatExecutionStatusZh(item.status);
+                  const isExpanded = Boolean(expandedHistoryIds[item.id]);
+                  const localTime = formatTimestampLocal(item.createdAt);
+                  const rowsText =
+                    item.rowsReturned != null
+                      ? `${item.rowsReturned.toLocaleString()} 行`
+                      : '—';
+                  const durText =
+                    item.durationMs != null ? formatElapsedMs(item.durationMs) : '—';
+
+                  return (
                     <div
-                      key={node.id}
-                      className="rv-explain-card"
-                      style={{ marginLeft: `${Math.min(node.depth, 6) * 18}px` }}
+                      key={item.id}
+                      className={`rv-history-row ${isExpanded ? 'is-expanded' : ''}`}
+                      title={`执行时间: ${localTime}\n语句哈希: ${item.statementHash}`}
+                      onClick={() =>
+                        setExpandedHistoryIds((prev) => ({
+                          ...prev,
+                          [item.id]: !prev[item.id],
+                        }))
+                      }
                     >
-                      <div className="rv-explain-head">
-                        <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-                          {node.title}
+                      <div className="rv-history-row-main">
+                        <span className="rv-expand-chevron" aria-hidden="true">
+                          {isExpanded ? (
+                            <IconChevronDown size={12} />
+                          ) : (
+                            <IconChevronRight size={12} />
+                          )}
                         </span>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          {node.cost && (
-                            <span className="rv-muted mono" style={{ fontSize: 11 }}>
-                              cost={node.cost}
-                            </span>
-                          )}
-                          {node.rowsEstimate && (
-                            <span className="rv-muted mono" style={{ fontSize: 11 }}>
-                              rows≈{node.rowsEstimate}
-                            </span>
-                          )}
-                          <span
-                            className={`rv-explain-badge mono ${
-                              node.badge === 'index'
-                                ? 'is-index'
-                                : node.badge === 'scan'
-                                  ? 'is-scan'
-                                  : node.badge === 'sort'
-                                    ? 'is-sort'
-                                    : 'is-info'
-                            }`}
-                          >
-                            {node.badgeLabel}
-                          </span>
+                        <StatusBadge tone={statusInfo.tone}>{statusInfo.label}</StatusBadge>
+                        <div className="rv-history-sql-cell">
+                          <SqlHighlight sql={item.sqlRedacted} singleLine={!isExpanded} />
                         </div>
                       </div>
-                      <div className="mono" style={{ fontSize: 12, color: 'var(--text-primary)' }}>
-                        {node.detail}
+
+                      <div className="rv-history-row-right">
+                        <div
+                          className="rv-history-actions"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            className="rv-icon-btn-xs"
+                            title="载入到编辑器"
+                            aria-label="载入到编辑器"
+                            onClick={() => {
+                              updateTabSql(tab.id, item.sqlRedacted);
+                              toast.info('已将历史 SQL 载入编辑器');
+                            }}
+                          >
+                            <IconFileCode size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="rv-icon-btn-xs"
+                            title="复制 SQL"
+                            aria-label="复制 SQL"
+                            onClick={() => {
+                              void navigator.clipboard
+                                ?.writeText(item.sqlRedacted)
+                                .then(() => toast.success('已复制 SQL'))
+                                .catch(() => toast.warn('无法写入剪贴板'));
+                            }}
+                          >
+                            <IconCopy size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="rv-icon-btn-xs"
+                            title="重新执行此 SQL"
+                            aria-label="重新执行此 SQL"
+                            disabled={isRunning}
+                            onClick={() => void executeQuery(item.sqlRedacted)}
+                          >
+                            <IconPlay size={11} />
+                          </button>
+                        </div>
+
+                        <span className="rv-history-col-rows mono">{rowsText}</span>
+                        <span className="rv-history-col-dur mono">{durText}</span>
+                        <span className="rv-history-col-time mono">{localTime}</span>
                       </div>
                     </div>
-                  ))
-                )}
-              </>
-            )}
-          </div>
-        ) : (
-          <div className="rv-history-list">
-            <div className="rv-history-filter-bar">
-              <div className="rv-search-box" style={{ flex: 1, maxWidth: 320 }}>
-                <IconSearch size={12} />
-                <input
-                  className="rv-search-input"
-                  placeholder="搜索已持久化脱敏 SQL 或哈希..."
-                  value={historySearch}
-                  onChange={(e) => setHistorySearch(e.target.value)}
-                />
-              </div>
-              <select
-                className="rv-param-type-select mono"
-                value={historyStatusFilter}
-                onChange={(e) => setHistoryStatusFilter(e.target.value)}
-              >
-                <option value="all">全部状态</option>
-                <option value="completed">completed</option>
-                <option value="cancelled">cancelled</option>
-                <option value="failed">failed</option>
-                <option value="blocked">blocked</option>
-              </select>
+                  );
+                })
+              )}
             </div>
-            {mergedHistory.length === 0 ? (
-              <div className="rv-grid-empty">尚无匹配的脱敏执行历史（字面量已在 Rust 侧脱敏）</div>
-            ) : (
-              mergedHistory.map((item) => (
-                <div
-                  key={item.id}
-                  className="rv-history-item is-clickable"
-                  title="点击回填到当前 SQL 编辑器"
-                  onClick={() => {
-                    updateTabSql(tab.id, item.sqlRedacted);
-                    toast.info('已将脱敏 SQL 回填到编辑器');
-                  }}
-                >
-                  <div className="rv-history-meta mono">
-                    <span className={`rv-status-pill rv-status-${item.status}`}>{item.status}</span>
-                    <span>{item.statementHash}</span>
-                    {item.rowsReturned != null && <span>{item.rowsReturned} rows</span>}
-                    {item.durationMs != null && <span>{item.durationMs} ms</span>}
-                    <span className="rv-muted">{item.createdAt.slice(0, 19).replace('T', ' ')}</span>
-                  </div>
-                  <div className="rv-history-sql mono">{item.sqlRedacted}</div>
-                </div>
-              ))
-            )}
           </div>
         )}
       </div>

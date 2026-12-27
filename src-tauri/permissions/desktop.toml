@@ -62,7 +62,7 @@ commands.allow = ["connection_discover_catalog"]
 
 [[permission]]
 identifier = "allow-sql-execute-write"
-description = "Allow executing a single SqlGuard-checked write or DDL statement with PROD capability and AEAD audit"
+description = "Allow guarded single writes, single DDL, or transactional DML scripts with PROD capability and AEAD audit"
 commands.allow = ["sql_execute_write"]
 
 [[permission]]

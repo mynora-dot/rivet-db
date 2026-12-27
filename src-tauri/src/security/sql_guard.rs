@@ -30,6 +30,8 @@ pub struct QualifiedName {
 pub enum StatementKind {
     Select,
     Explain,
+    /// Aggregate execution result only; never accepted as a SQL keyword.
+    Script,
     Insert,
     Update,
     Delete,
@@ -1415,6 +1417,27 @@ pub struct SqlConsoleStatement {
     pub summary: String,
 }
 
+impl SqlConsoleStatement {
+    fn is_batch_dml(&self) -> bool {
+        // The guard also classifies REPLACE/MERGE as Insert, and WITH by its
+        // final statement. Only admit direct DML with one known target here.
+        let keyword = match self.kind {
+            StatementKind::Insert => "INSERT",
+            StatementKind::Update if self.has_where => "UPDATE",
+            StatementKind::Delete if self.has_where => "DELETE",
+            _ => return false,
+        };
+        self.is_write
+            && !self.is_ddl
+            && !self.is_dangerous
+            && self.target_objects.len() == 1
+            && self
+                .sql
+                .get(..keyword.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(keyword))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlAnalyzeResponse {
@@ -1422,6 +1445,7 @@ pub struct SqlAnalyzeResponse {
     pub statements: Vec<SqlConsoleStatement>,
     pub all_read_only: bool,
     pub can_execute_multi_readonly: bool,
+    pub can_execute_multi_write: bool,
     pub requires_confirmation: bool,
     pub normalized_sql_hash: String,
     pub diagnostics: Vec<SqlDiagnostic>,
@@ -1772,7 +1796,7 @@ pub fn split_sql_statements_with_spans(
 }
 
 /// Authoritative Rust SQL console analyzer powering CodeMirror diagnostics, multi-statement
-/// read-only execution planning, and write/danger badges without ever weakening `DefaultSqlGuard`.
+/// execution planning, and write/danger badges without ever weakening `DefaultSqlGuard`.
 pub fn analyze_sql_for_console(
     dialect: SqlDialect,
     sql: &str,
@@ -1784,6 +1808,7 @@ pub fn analyze_sql_for_console(
             statements: Vec::new(),
             all_read_only: true,
             can_execute_multi_readonly: false,
+            can_execute_multi_write: false,
             requires_confirmation: false,
             normalized_sql_hash: String::new(),
             diagnostics: Vec::new(),
@@ -1798,6 +1823,7 @@ pub fn analyze_sql_for_console(
                 statements: Vec::new(),
                 all_read_only: false,
                 can_execute_multi_readonly: false,
+                can_execute_multi_write: false,
                 requires_confirmation: false,
                 normalized_sql_hash: String::new(),
                 diagnostics: vec![SqlDiagnostic {
@@ -1901,27 +1927,43 @@ pub fn analyze_sql_for_console(
         }
     }
 
-    if spans.len() > 1 && !all_read_only && !has_parse_error {
-        if let Some(first_write) = statements.iter().find(|s| s.is_write || s.is_ddl) {
+    let whole_script = DefaultSqlGuard.analyze(SqlGuardRequest {
+        dialect,
+        sql,
+        mode: SqlExecutionMode::Ddl,
+        allow_multi_statement: true,
+    });
+    let can_execute_multi_write = !has_parse_error
+        && spans.len() > 1
+        && statements.len() == spans.len()
+        && statements.iter().all(SqlConsoleStatement::is_batch_dml)
+        && whole_script.as_ref().is_ok_and(|plan| {
+            !plan.requires_confirmation
+                && plan.statements.len() == statements.len()
+                && plan.statements.iter().zip(&statements).all(|(a, s)| {
+                    a.kind == s.kind && a.target_objects == s.target_objects && !a.is_ddl
+                })
+        });
+
+    if spans.len() > 1 && !all_read_only && !has_parse_error && !can_execute_multi_write {
+        if let Some(blocked) = statements
+            .iter()
+            .find(|s| !s.is_batch_dml())
+            .or(statements.first())
+        {
             diagnostics.push(SqlDiagnostic {
                 severity: SqlDiagnosticSeverity::Error,
                 code: "MULTI_STATEMENT_BLOCKED".into(),
-                message: "含写入或 DDL 的多语句脚本禁止批量执行；请选中单条写语句单独执行".into(),
-                from_utf16: first_write.from_utf16,
-                to_utf16: first_write.to_utf16,
-                line: first_write.start_line,
-                col: first_write.start_col,
+                message: "批量执行仅支持纯查询，或由 INSERT、带 WHERE 的 UPDATE/DELETE 组成的写入脚本。请选中其他语句单独执行。".into(),
+                from_utf16: blocked.from_utf16,
+                to_utf16: blocked.to_utf16,
+                line: blocked.start_line,
+                col: blocked.start_col,
             });
         }
     }
 
-    let normalized_sql_hash = DefaultSqlGuard
-        .analyze(SqlGuardRequest {
-            dialect,
-            sql,
-            mode: SqlExecutionMode::Ddl,
-            allow_multi_statement: true,
-        })
+    let normalized_sql_hash = whole_script
         .map(|a| a.normalized_sql_hash)
         .unwrap_or_default();
 
@@ -1932,6 +1974,7 @@ pub fn analyze_sql_for_console(
         statements,
         all_read_only: !has_parse_error && all_read_only,
         can_execute_multi_readonly,
+        can_execute_multi_write,
         requires_confirmation,
         normalized_sql_hash,
         diagnostics,

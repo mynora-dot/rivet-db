@@ -28,7 +28,8 @@
 
 ## 1.2 P0-C SQL 控制台 v2 新增命令安全边界
 
-- `sql_analyze`：以 Rust `DefaultSqlGuard` 按连接引擎方言切分语句并返回精确 UTF-16 与行列诊断；多语句仅在全部为只读语句时标记为可批量顺序执行，任何包含写/DDL 的多语句脚本均返回 `MULTI_STATEMENT_BLOCKED`。
+- `sql_analyze`：Rust 按数据库方言切分语句，返回 UTF-16 位置、行列诊断和执行方式。纯查询脚本逐条返回结果集；纯 `INSERT`、带 `WHERE` 的 `UPDATE` / `DELETE` 可组成写入脚本。读写混合、危险语句、DDL、事务控制或无法识别的语句不可批量写入。
+- `sql_execute_write`：默认仅允许一条语句。控制台在 Auto-commit 下可显式指定 `mode: "script"`；后端重新分析整段 SQL 和每条语句，通过租约、写权限和审计检查后才在同一连接上逐条执行。参考 [DBeaver 的脚本提交和错误处理](https://dbeaver.com/docs/dbeaver/SQL-Execution/)，全部成功后提交，首个错误停止并请求回滚，报告语句序号、行号及回滚结果。整批记录一次加密审计。回滚要求表支持事务（例如 MySQL InnoDB）。已打开的手动事务仍逐条执行。
 - `sql_tx_status` / `sql_tx_begin` / `sql_tx_commit` / `sql_tx_rollback` / `sql_tx_savepoint` / `sql_tx_exec`：按 `(conn_id, generation, owner_id)` 绑定真实独立数据库事务连接（SQLite 专属线程 / PG `PoolConnection` / MySQL `PoolConnection`）；只读或 PROD 连接开启事务及执行写入均强制校验 `WriteCapability`，事务内查询经 `MaskingPolicy` 脱敏，事务内写入经 AEAD 审计落盘；连接撤销/重连或窗口关闭时自动 `ROLLBACK` 释放会话。
 - `export_start`（`sql` 字段扩展）：支持直接导出只读 SQL 查询结果，强制经 Rust `DefaultSqlGuard`（ReadOnly + 单语句）、`MaskingPolicy`、`ScopedFilePurpose::ExportDestination` 单次句柄与原子替换写入。
 - `query_history_list` / `query_history_record`：Rust 侧始终调用 `redact_sql_literals` 重新脱敏字符串与数值字面量后再写入 `rivet_meta.db::query_history`。

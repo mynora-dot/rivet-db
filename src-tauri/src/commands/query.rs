@@ -2,6 +2,7 @@ use crate::api::protocol_v1::{
     ApiError, ErrorCode, QueryRequest, QueryStreamEventV1, QueryV1AckRequest, QueryV1AckResponse,
     QueryV1CancelAck, QueryV1CancelRequest, QueryV1Sink, QueryV1StartResponse,
 };
+use crate::commands::transaction::SqlTransactionManager;
 use crate::drivers::lease::ConnectionRegistry;
 use crate::drivers::{ConnectionGeneration, ConnectionLease, EngineDriver, EngineKind};
 use crate::protocol::CallerContext;
@@ -11,8 +12,9 @@ use crate::security::audit::{
 use crate::security::capability::{CapabilityScope, CapabilityStore};
 use crate::security::masking::{DefaultMaskingPolicy, MaskingPolicy};
 use crate::security::sql_guard::{
-    analyze_sql_for_console, DefaultSqlGuard, SqlAnalyzeResponse, SqlDialect, SqlExecutionMode,
-    SqlGuard, SqlGuardRequest, StatementKind,
+    analyze_sql_for_console, DefaultSqlGuard, QualifiedName, SqlAnalyzeResponse,
+    SqlConsoleStatement, SqlDiagnosticSeverity, SqlDialect, SqlExecutionMode, SqlGuard,
+    SqlGuardRequest, StatementKind,
 };
 use crate::storage::audit_store::SqliteAuditStore;
 use crate::tasks::TaskManager;
@@ -107,6 +109,27 @@ pub struct SqlExecuteWriteRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SqlStatementExecutionDto {
+    pub index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    pub sql: String,
+    pub status: String,
+    pub rows_affected: u64,
+    pub query_time_ms: u64,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SqlExecuteWriteResponse {
     pub audit_id: String,
     pub rows_affected: u64,
@@ -114,43 +137,59 @@ pub struct SqlExecuteWriteResponse {
     pub statement_kind: StatementKind,
     pub is_ddl: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<SqlStatementExecutionDto>,
 }
 
-/// Executes a single guarded write or DDL statement across SQLite / PostgreSQL / MySQL:
-/// - Rejects multi-statement scripts (`allow_multi_statement = false`) and pure read-only queries.
-/// - Enforces fail-closed `DefaultSqlGuard` analysis & exact target table-name confirmation for
-///   dangerous statements (`DROP`, `TRUNCATE`, `UPDATE`/`DELETE` without `WHERE`).
-/// - Enforces backend `WriteCapability` (`sql_write` and/or `ddl`) whenever `cfg.read_only == true`
-///   (including ALL `PROD` connections).
-/// - Persists ChaCha20-Poly1305 AEAD audit records (`pending -> committed | failed`).
-pub async fn execute_sql_write_with_stores(
-    window_label: &str,
-    registry: &ConnectionRegistry,
-    capabilities: &dyn CapabilityStore,
-    audit_sink: &dyn AuditSink,
-    request: SqlExecuteWriteRequest,
-) -> Result<SqlExecuteWriteResponse, ApiError> {
-    let sql = request.sql.trim();
-    if sql.is_empty() {
-        return Err(ApiError::new(
-            ErrorCode::InvalidSql,
-            "SQL statement must not be empty",
-        ));
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SqlWriteMode {
+    #[default]
+    Single,
+    Script,
+}
+
+struct WritePlan {
+    kind: StatementKind,
+    is_write: bool,
+    is_ddl: bool,
+    hash: String,
+    target: Option<QualifiedName>,
+    script: Vec<SqlConsoleStatement>,
+}
+
+fn prepare_write(
+    dialect: SqlDialect,
+    sql: &str,
+    mode: SqlWriteMode,
+    confirmed_target_name: Option<&str>,
+) -> Result<WritePlan, ApiError> {
+    if mode == SqlWriteMode::Script {
+        // Rebuild the plan from the original text. Never trust client-provided
+        // fragments or send the entire script to a driver as a single query.
+        let plan = analyze_sql_for_console(dialect, sql, false);
+        if !plan.can_execute_multi_write {
+            let error = plan
+                .diagnostics
+                .iter()
+                .find(|d| d.severity == SqlDiagnosticSeverity::Error);
+            return Err(ApiError::new(
+                ErrorCode::MultiStatementBlocked,
+                error.map_or_else(
+                    || "脚本模式仅允许多条普通写入语句".to_string(),
+                    |d| format!("第 {} 行：{}", d.line, d.message),
+                ),
+            ));
+        }
+        return Ok(WritePlan {
+            kind: StatementKind::Script,
+            is_write: true,
+            is_ddl: false,
+            hash: plan.normalized_sql_hash,
+            target: None,
+            script: plan.statements,
+        });
     }
-
-    let lease = ConnectionLease {
-        conn_id: request.conn_id.clone(),
-        generation: ConnectionGeneration(request.generation),
-    };
-    let cfg = registry.get_config(&lease.conn_id)?;
-    let driver = registry.driver_for_lease(&lease)?;
-
-    let dialect = match cfg.engine {
-        EngineKind::Sqlite => SqlDialect::Sqlite,
-        EngineKind::Mysql => SqlDialect::Mysql,
-        EngineKind::Postgres => SqlDialect::Postgres,
-    };
-
     let analysis = DefaultSqlGuard
         .analyze(SqlGuardRequest {
             dialect,
@@ -183,11 +222,7 @@ pub async fn execute_sql_write_with_stores(
                     "dangerous SQL target object could not be resolved; execution blocked fail-closed",
                 )
             })?;
-        let confirmed = request
-            .confirmed_target_name
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("");
+        let confirmed = confirmed_target_name.map(str::trim).unwrap_or("");
         if confirmed != expected_target {
             let mut err = ApiError::new(
                 ErrorCode::DangerousSqlConfirmationRequired,
@@ -204,6 +239,64 @@ pub async fn execute_sql_write_with_stores(
             return Err(err);
         }
     }
+
+    Ok(WritePlan {
+        kind: stmt.kind,
+        is_write: stmt.is_write,
+        is_ddl: stmt.is_ddl,
+        hash: analysis.normalized_sql_hash,
+        target: analysis.target_objects.into_iter().next(),
+        script: Vec::new(),
+    })
+}
+
+/// Non-console callers keep the strict single-statement contract.
+pub async fn execute_sql_write_with_stores(
+    window_label: &str,
+    registry: &ConnectionRegistry,
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    request: SqlExecuteWriteRequest,
+) -> Result<SqlExecuteWriteResponse, ApiError> {
+    execute_sql_write_with_mode(
+        window_label,
+        registry,
+        capabilities,
+        audit_sink,
+        request,
+        SqlWriteMode::Single,
+    )
+    .await
+}
+
+pub async fn execute_sql_write_with_mode(
+    window_label: &str,
+    registry: &ConnectionRegistry,
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    request: SqlExecuteWriteRequest,
+    mode: SqlWriteMode,
+) -> Result<SqlExecuteWriteResponse, ApiError> {
+    let sql = request.sql.as_str();
+    if sql.trim().is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidSql,
+            "SQL statement must not be empty",
+        ));
+    }
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    let cfg = registry.get_config(&lease.conn_id)?;
+    let driver = registry.driver_for_lease(&lease)?;
+    let dialect = match cfg.engine {
+        EngineKind::Sqlite => SqlDialect::Sqlite,
+        EngineKind::Mysql => SqlDialect::Mysql,
+        EngineKind::Postgres => SqlDialect::Postgres,
+    };
+    let stmt = prepare_write(dialect, sql, mode, request.confirmed_target_name.as_deref())?;
+    let count = stmt.script.len().max(1);
 
     if cfg.read_only {
         let token = request.write_capability.as_deref().ok_or_else(|| {
@@ -251,13 +344,14 @@ pub async fn execute_sql_write_with_stores(
             generation: lease.generation.0,
             owner_id_hash: hash_audit_field(&request.owner_id),
             action,
-            request_hash: analysis.normalized_sql_hash.clone(),
-            target: analysis.target_objects.first().cloned(),
+            request_hash: stmt.hash,
+            target: stmt.target,
             before: Some(sealed_before),
             after: None,
             metadata: serde_json::json!({
-                "kind": if stmt.is_ddl { "sql_ddl" } else { "sql_write" },
+                "kind": if count > 1 { "sql_script" } else if stmt.is_ddl { "sql_ddl" } else { "sql_write" },
                 "statementKind": format!("{:?}", stmt.kind),
+                "statementCount": count,
                 "engine": format!("{:?}", cfg.engine),
             }),
             status: AuditStatus::Pending,
@@ -266,115 +360,11 @@ pub async fn execute_sql_write_with_stores(
     audit_sink.flush().map_err(ApiError::from)?;
 
     let started = Instant::now();
-    let exec_result: Result<u64, ApiError> = match driver.as_ref() {
-        EngineDriver::Sqlite(_) => {
-            let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
-            let conn = Connection::open(&db_path).map_err(|e| {
-                ApiError::new(
-                    ErrorCode::ConnectionFailed,
-                    format!("failed to open SQLite DB for SQL execution: {e}"),
-                )
-            })?;
-            conn.busy_timeout(Duration::from_secs(5))
-                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            conn.execute_batch("BEGIN IMMEDIATE")
-                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            match conn.execute(sql, []) {
-                Ok(n) => {
-                    if let Err(e) = conn.execute_batch("COMMIT") {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        Err(ApiError::new(ErrorCode::Internal, e.to_string()))
-                    } else {
-                        Ok(n as u64)
-                    }
-                }
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(ApiError::new(
-                        ErrorCode::InvalidSql,
-                        format!("SQLite statement failed and rolled back: {e}"),
-                    ))
-                }
-            }
-        }
-        EngineDriver::Postgres(pg) => {
-            let pool = pg.query_pool(&lease.conn_id).ok_or_else(|| {
-                ApiError::new(
-                    ErrorCode::ConnectionClosed,
-                    format!("PostgreSQL pool closed for '{}'", lease.conn_id),
-                )
-            })?;
-            let mut conn = pool
-                .acquire()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            sqlx::Executor::execute(&mut *conn, "BEGIN")
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            match sqlx::Executor::execute(&mut *conn, sql).await {
-                Ok(done) => {
-                    if let Err(e) = sqlx::Executor::execute(&mut *conn, "COMMIT").await {
-                        let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
-                        Err(ApiError::new(ErrorCode::Internal, e.to_string()))
-                    } else {
-                        Ok(done.rows_affected())
-                    }
-                }
-                Err(e) => {
-                    let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
-                    Err(ApiError::new(
-                        ErrorCode::InvalidSql,
-                        format!("PostgreSQL statement failed and rolled back: {e}"),
-                    ))
-                }
-            }
-        }
-        EngineDriver::Mysql(my) => {
-            let pool = my.query_pool(&lease.conn_id).ok_or_else(|| {
-                ApiError::new(
-                    ErrorCode::ConnectionClosed,
-                    format!("MySQL pool closed for '{}'", lease.conn_id),
-                )
-            })?;
-            let mut conn = pool
-                .acquire()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            if stmt.is_ddl {
-                sqlx::Executor::execute(&mut *conn, sql)
-                    .await
-                    .map(|done| done.rows_affected())
-                    .map_err(|e| {
-                        ApiError::new(ErrorCode::InvalidSql, format!("MySQL DDL failed: {e}"))
-                    })
-            } else {
-                sqlx::Executor::execute(&mut *conn, "START TRANSACTION")
-                    .await
-                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-                match sqlx::Executor::execute(&mut *conn, sql).await {
-                    Ok(done) => {
-                        if let Err(e) = sqlx::Executor::execute(&mut *conn, "COMMIT").await {
-                            let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
-                            Err(ApiError::new(ErrorCode::Internal, e.to_string()))
-                        } else {
-                            Ok(done.rows_affected())
-                        }
-                    }
-                    Err(e) => {
-                        let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
-                        Err(ApiError::new(
-                            ErrorCode::InvalidSql,
-                            format!("MySQL statement failed and rolled back: {e}"),
-                        ))
-                    }
-                }
-            }
-        }
-    };
-
+    let exec_result =
+        run_write_transaction(driver.as_ref(), &lease, sql, stmt.is_ddl, &stmt.script).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let rows_affected = match exec_result {
-        Ok(n) => n,
+    let (rows_affected, statements) = match exec_result {
+        Ok(res) => res,
         Err(err) => {
             let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
             let _ = audit_sink.flush();
@@ -396,7 +386,9 @@ pub async fn execute_sql_write_with_stores(
         .map_err(ApiError::from)?;
     audit_sink.flush().map_err(ApiError::from)?;
 
-    let message = if stmt.is_ddl {
+    let message = if count > 1 {
+        format!("已提交 {count} 条语句，影响 {rows_affected} 行 ({elapsed_ms} ms)")
+    } else if stmt.is_ddl {
         format!("{:?} 执行成功 ({elapsed_ms} ms)", stmt.kind)
     } else {
         format!(
@@ -412,7 +404,358 @@ pub async fn execute_sql_write_with_stores(
         statement_kind: stmt.kind,
         is_ddl: stmt.is_ddl,
         message,
+        statements,
     })
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct StructuredDbError {
+    pub navicat_message: String,
+    pub db_code: Option<String>,
+    pub sql_state: Option<String>,
+    pub hint: Option<String>,
+    pub raw_error: String,
+    pub legacy_message: String,
+}
+
+impl StructuredDbError {
+    pub(super) fn from_mysql_sqlx(error: sqlx::Error) -> Self {
+        let raw_error = error.to_string();
+        if let Some(my) = error
+            .as_database_error()
+            .and_then(|e| e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+        {
+            let number = my.number();
+            let db_msg = my.message().trim();
+            let navicat_message = format!("{number} - {db_msg}");
+            let hint = match number {
+                3140 => Some(
+                    "JSON 格式无效，请检查引号转义，或使用 JSON_OBJECT / JSON_ARRAY 构造值。"
+                        .to_string(),
+                ),
+                1452 => Some(
+                    "外键找不到对应的父记录。请先写入父表，按实际主键关联，不要假设自增 ID 连续。"
+                        .to_string(),
+                ),
+                1062 => Some("主键或唯一键重复，请检查已有记录或脚本中的重复值。".to_string()),
+                1146 => Some("目标表不存在，请确认当前选中的数据库与表名拼写。".to_string()),
+                1054 => Some("列不存在，请检查字段名拼写或表结构。".to_string()),
+                1064 => Some("SQL 语法错误，请检查报错位置附近的关键字、引号与分号。".to_string()),
+                1406 => Some("写入内容超出列长度限制，请检查字段定义或缩短值长度。".to_string()),
+                1366 => Some("字段值类型或字符集不匹配，请检查数据类型与编码。".to_string()),
+                _ => None,
+            };
+            let legacy_message = match &hint {
+                Some(h) => format!("{h} {raw_error}"),
+                None => raw_error.clone(),
+            };
+            return Self {
+                navicat_message,
+                db_code: Some(number.to_string()),
+                sql_state: my.code().map(|c| c.to_string()),
+                hint,
+                raw_error,
+                legacy_message,
+            };
+        }
+        Self {
+            navicat_message: raw_error.clone(),
+            db_code: None,
+            sql_state: None,
+            hint: None,
+            raw_error: raw_error.clone(),
+            legacy_message: raw_error,
+        }
+    }
+
+    pub(super) fn from_postgres_sqlx(error: sqlx::Error) -> Self {
+        let raw_error = error.to_string();
+        if let Some(pg) = error
+            .as_database_error()
+            .and_then(|e| e.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+        {
+            let code = pg.code().to_string();
+            let db_msg = pg.message().trim();
+            let navicat_message = match pg.detail().map(str::trim).filter(|d| !d.is_empty()) {
+                Some(detail) => format!("ERROR: {db_msg}\nDETAIL: {detail}"),
+                None => format!("ERROR: {db_msg}"),
+            };
+            let hint = pg
+                .hint()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(str::to_string)
+                .or_else(|| match code.as_str() {
+                    "23505" => Some("主键或唯一约束冲突，请检查已有记录或脚本中的重复值。".to_string()),
+                    "23503" => Some("外键约束冲突，请确认关联父表记录已存在。".to_string()),
+                    "22P02" => Some("字段输入格式或数据类型无效，请检查字面量与类型转换。".to_string()),
+                    "42P01" => Some("目标表或视图不存在，请确认当前 Schema 与表名。".to_string()),
+                    "42703" => Some("列不存在，请检查字段名拼写或大小写引号。".to_string()),
+                    "42601" => Some("SQL 语法错误，请检查报错位置附近的语法结构。".to_string()),
+                    _ => None,
+                });
+            return Self {
+                navicat_message,
+                db_code: Some(code.clone()),
+                sql_state: Some(code),
+                hint,
+                raw_error: raw_error.clone(),
+                legacy_message: raw_error,
+            };
+        }
+        Self {
+            navicat_message: raw_error.clone(),
+            db_code: None,
+            sql_state: None,
+            hint: None,
+            raw_error: raw_error.clone(),
+            legacy_message: raw_error,
+        }
+    }
+
+    pub(super) fn from_sqlite(error: rusqlite::Error) -> Self {
+        let raw_error = error.to_string();
+        let (db_code, navicat_message) = match &error {
+            rusqlite::Error::SqliteFailure(ffi, msg) => {
+                let code = ffi.extended_code.to_string();
+                let clean = msg
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| raw_error.clone());
+                (Some(code), clean)
+            }
+            _ => (None, raw_error.clone()),
+        };
+        Self {
+            navicat_message,
+            db_code,
+            sql_state: None,
+            hint: None,
+            raw_error: raw_error.clone(),
+            legacy_message: raw_error,
+        }
+    }
+
+    pub(super) fn to_api_error_details(&self, rolled_back: bool) -> serde_json::Value {
+        serde_json::json!({
+            "navicatMessage": self.navicat_message,
+            "dbCode": self.db_code,
+            "sqlState": self.sql_state,
+            "hint": self.hint,
+            "rawError": self.raw_error,
+            "rolledBack": rolled_back,
+        })
+    }
+}
+
+/// Keep all fragments on one connection. SQLx transactions also roll back on
+/// drop if the command is interrupted; MySQL DDL is never part of a script.
+async fn run_write_transaction(
+    driver: &EngineDriver,
+    lease: &ConnectionLease,
+    sql: &str,
+    is_ddl: bool,
+    script: &[SqlConsoleStatement],
+) -> Result<(u64, Vec<SqlStatementExecutionDto>), ApiError> {
+    enum Tx {
+        Sqlite(Connection),
+        Postgres(sqlx::Transaction<'static, sqlx::Postgres>),
+        Mysql(sqlx::Transaction<'static, sqlx::MySql>),
+    }
+    let total_started = Instant::now();
+    let closed = || ApiError::new(ErrorCode::ConnectionClosed, "SQL connection pool closed");
+    let begin_error = |e: sqlx::Error| ApiError::new(ErrorCode::ConnectionFailed, e.to_string());
+    let mut tx = match driver {
+        EngineDriver::Sqlite(_) => {
+            let db_path = driver.sqlite_db_path(lease).map_err(ApiError::from)?;
+            let conn = Connection::open(db_path)
+                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+            conn.busy_timeout(Duration::from_secs(5))
+                .and_then(|_| conn.execute_batch("BEGIN IMMEDIATE"))
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            Tx::Sqlite(conn)
+        }
+        EngineDriver::Postgres(pg) => {
+            let pool = pg.query_pool(&lease.conn_id).ok_or_else(closed)?;
+            Tx::Postgres(pool.begin().await.map_err(begin_error)?)
+        }
+        EngineDriver::Mysql(my) => {
+            let pool = my.query_pool(&lease.conn_id).ok_or_else(closed)?;
+            if is_ddl {
+                let ddl_started = Instant::now();
+                return sqlx::Executor::execute(&pool, sql)
+                    .await
+                    .map(|done| {
+                        let affected = done.rows_affected();
+                        let query_time_ms = ddl_started.elapsed().as_millis() as u64;
+                        let stmts = vec![SqlStatementExecutionDto {
+                            index: 1,
+                            start_line: Some(1),
+                            sql: sql.to_string(),
+                            status: "ok".to_string(),
+                            rows_affected: affected,
+                            query_time_ms,
+                            message: "OK".to_string(),
+                            hint: None,
+                            db_code: None,
+                            sql_state: None,
+                            raw_error: None,
+                        }];
+                        (affected, stmts)
+                    })
+                    .map_err(|e| {
+                        let structured = StructuredDbError::from_mysql_sqlx(e);
+                        let query_time_ms = ddl_started.elapsed().as_millis() as u64;
+                        let failed_stmt = SqlStatementExecutionDto {
+                            index: 1,
+                            start_line: Some(1),
+                            sql: sql.to_string(),
+                            status: "error".to_string(),
+                            rows_affected: 0,
+                            query_time_ms,
+                            message: structured.navicat_message.clone(),
+                            hint: structured.hint.clone(),
+                            db_code: structured.db_code.clone(),
+                            sql_state: structured.sql_state.clone(),
+                            raw_error: Some(structured.raw_error.clone()),
+                        };
+                        ApiError::new(
+                            ErrorCode::InvalidSql,
+                            format!("MySQL DDL failed: {}", structured.legacy_message),
+                        )
+                        .with_details(serde_json::json!({
+                            "navicatMessage": structured.navicat_message,
+                            "dbCode": structured.db_code,
+                            "sqlState": structured.sql_state,
+                            "hint": structured.hint,
+                            "rawError": structured.raw_error,
+                            "rolledBack": false,
+                            "queryTimeMs": query_time_ms,
+                            "totalElapsedMs": total_started.elapsed().as_millis() as u64,
+                            "statements": [failed_stmt],
+                        }))
+                    });
+            }
+            Tx::Mysql(pool.begin().await.map_err(begin_error)?)
+        }
+    };
+
+    let mut rows = 0;
+    let mut executed_statements: Vec<SqlStatementExecutionDto> = Vec::with_capacity(script.len().max(1));
+    for index in 0..script.len().max(1) {
+        let part = script.get(index);
+        let text = part.map_or(sql, |s| s.sql.as_str());
+        let stmt_started = Instant::now();
+        let result = match &mut tx {
+            Tx::Sqlite(conn) => conn
+                .execute(text, [])
+                .map(|n| n as u64)
+                .map_err(StructuredDbError::from_sqlite),
+            Tx::Postgres(conn) => {
+                let res = if part.is_some() {
+                    sqlx::query(text)
+                        .persistent(false)
+                        .execute(&mut **conn)
+                        .await
+                } else {
+                    sqlx::Executor::execute(&mut **conn, text).await
+                };
+                res.map(|done| done.rows_affected())
+                    .map_err(StructuredDbError::from_postgres_sqlx)
+            }
+            Tx::Mysql(conn) => {
+                let res = if part.is_some() {
+                    sqlx::query(text)
+                        .persistent(false)
+                        .execute(&mut **conn)
+                        .await
+                } else {
+                    sqlx::Executor::execute(&mut **conn, text).await
+                };
+                res.map(|done| done.rows_affected())
+                    .map_err(StructuredDbError::from_mysql_sqlx)
+            }
+        };
+        let stmt_elapsed_ms = stmt_started.elapsed().as_millis() as u64;
+        match result {
+            Ok(n) => {
+                rows += n;
+                executed_statements.push(SqlStatementExecutionDto {
+                    index: index + 1,
+                    start_line: part.map(|s| s.start_line),
+                    sql: text.to_string(),
+                    status: "ok".to_string(),
+                    rows_affected: n,
+                    query_time_ms: stmt_elapsed_ms,
+                    message: if is_ddl {
+                        "OK".to_string()
+                    } else {
+                        format!("Affected rows: {n}")
+                    },
+                    hint: None,
+                    db_code: None,
+                    sql_state: None,
+                    raw_error: None,
+                });
+            }
+            Err(structured) => {
+                let rollback = match tx {
+                    Tx::Sqlite(conn) => conn.execute_batch("ROLLBACK").map_err(|e| e.to_string()),
+                    Tx::Postgres(tx) => tx.rollback().await.map_err(|e| e.to_string()),
+                    Tx::Mysql(tx) => tx.rollback().await.map_err(|e| e.to_string()),
+                };
+                let rolled_back = rollback.is_ok();
+                let status = match rollback {
+                    Ok(()) => "事务已回滚".to_string(),
+                    Err(e) => format!("无法确认回滚结果：{e}"),
+                };
+                let location = part.map_or_else(
+                    || "SQL".to_string(),
+                    |s| format!("第 {} 条语句（脚本第 {} 行）", s.index + 1, s.start_line),
+                );
+                executed_statements.push(SqlStatementExecutionDto {
+                    index: index + 1,
+                    start_line: part.map(|s| s.start_line),
+                    sql: text.to_string(),
+                    status: "error".to_string(),
+                    rows_affected: 0,
+                    query_time_ms: stmt_elapsed_ms,
+                    message: structured.navicat_message.clone(),
+                    hint: structured.hint.clone(),
+                    db_code: structured.db_code.clone(),
+                    sql_state: structured.sql_state.clone(),
+                    raw_error: Some(structured.raw_error.clone()),
+                });
+                return Err(ApiError::new(
+                    ErrorCode::InvalidSql,
+                    format!("{location}执行失败，{status}。{}", structured.legacy_message),
+                )
+                .with_details(serde_json::json!({
+                    "navicatMessage": structured.navicat_message,
+                    "dbCode": structured.db_code,
+                    "sqlState": structured.sql_state,
+                    "hint": structured.hint,
+                    "rawError": structured.raw_error,
+                    "rolledBack": rolled_back,
+                    "rollbackNote": status,
+                    "failedStatementIndex": index + 1,
+                    "failedLine": part.map(|s| s.start_line),
+                    "queryTimeMs": stmt_elapsed_ms,
+                    "totalElapsedMs": total_started.elapsed().as_millis() as u64,
+                    "statements": executed_statements,
+                })));
+            }
+        }
+    }
+    match tx {
+        Tx::Sqlite(conn) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
+        Tx::Postgres(tx) => tx.commit().await.map_err(|e| e.to_string()),
+        Tx::Mysql(tx) => tx.commit().await.map_err(|e| e.to_string()),
+    }
+    .map_err(|e| ApiError::new(ErrorCode::Internal, format!("COMMIT 失败：{e}")))?;
+    Ok((rows, executed_statements))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -440,7 +783,11 @@ pub fn analyze_sql_with_registry(
         EngineKind::Mysql => SqlDialect::Mysql,
         EngineKind::Postgres => SqlDialect::Postgres,
     };
-    Ok(analyze_sql_for_console(dialect, &request.sql, cfg.read_only))
+    Ok(analyze_sql_for_console(
+        dialect,
+        &request.sql,
+        cfg.read_only,
+    ))
 }
 
 #[tauri::command]
@@ -455,16 +802,30 @@ pub fn sql_analyze(
 pub async fn sql_execute_write(
     window: WebviewWindow,
     registry: State<'_, Arc<ConnectionRegistry>>,
+    transactions: State<'_, Arc<SqlTransactionManager>>,
     capabilities: State<'_, Arc<dyn CapabilityStore>>,
     audit_store: State<'_, Arc<SqliteAuditStore>>,
     request: SqlExecuteWriteRequest,
+    mode: Option<SqlWriteMode>,
 ) -> Result<SqlExecuteWriteResponse, ApiError> {
-    execute_sql_write_with_stores(
+    let mode = mode.unwrap_or_default();
+    if mode == SqlWriteMode::Script
+        && transactions
+            .status(&request.conn_id, request.generation, &request.owner_id)
+            .active
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "手动事务中请逐条执行。要整段运行，请先提交或回滚当前事务。",
+        ));
+    }
+    execute_sql_write_with_mode(
         window.label(),
         registry.as_ref(),
         capabilities.as_ref(),
         audit_store.as_ref(),
         request,
+        mode,
     )
     .await
 }

@@ -3,6 +3,7 @@ import type { TabKind } from '../store/workspace';
 
 export type ShortcutAction =
   | 'TOGGLE_COMMAND_PALETTE'
+  | 'OPEN_SETTINGS'
   | 'OPEN_INLINE_AI'
   | 'EXECUTE_SQL'
   | 'SAVE_OR_COMMIT'
@@ -62,6 +63,17 @@ export function resolveShortcutAction(
       return 'NONE';
     }
     return 'TOGGLE_COMMAND_PALETTE';
+  }
+
+  // Mod+,: toggle Settings modal; NEVER hijacks another open modal
+  if (key === ',' && !e.shiftKey) {
+    if (topModal === 'settings') {
+      return 'OPEN_SETTINGS';
+    }
+    if (hasModal) {
+      return 'NONE';
+    }
+    return 'OPEN_SETTINGS';
   }
 
   // All remaining workspace shortcuts are strictly blocked while ANY modal is open

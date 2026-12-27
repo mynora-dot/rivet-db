@@ -4,7 +4,9 @@ use rivet_db_lib::commands::mutation::{
     execute_grid_commit_with_policy, execute_remote_grid_commit, ColumnEdit, GridCommitRequest,
     KeyValue, RowChange, SqliteGridTxBackend,
 };
-use rivet_db_lib::commands::query::{execute_sql_write_with_stores, SqlExecuteWriteRequest};
+use rivet_db_lib::commands::query::{
+    execute_sql_write_with_mode, execute_sql_write_with_stores, SqlExecuteWriteRequest, SqlWriteMode,
+};
 use rivet_db_lib::commands::schema::{
     execute_ddl_async, plan_ddl_with_stores, DdlExecuteRequest, DdlPlanStore,
 };
@@ -619,6 +621,33 @@ async fn live_postgres_ddl_execute_and_grid_insert_commit() {
     .await
     .expect("live PG grid insert");
     assert_eq!(grid_res.committed, 1);
+
+    // Use the same key after a failed script to prove that the first write rolled back.
+    let script = |tail: &str| {
+        execute_sql_write_with_mode(
+            "main",
+            &registry,
+            &caps,
+            &audit,
+            SqlExecuteWriteRequest {
+                conn_id: "pg-live-nav".into(),
+                generation: 1,
+                owner_id: "tab-sql".into(),
+                sql: format!("INSERT INTO {tbl} VALUES (1, $$a;b$$); {tail}"),
+                write_capability: None,
+                confirmed_target_name: None,
+            },
+            SqlWriteMode::Script,
+        )
+    };
+    let failure = script(&format!("INSERT INTO {tbl} VALUES (1, 'duplicate')"))
+        .await
+        .unwrap_err();
+    assert!(failure.message.contains("第 2 条语句"));
+    let success = script(&format!("DELETE FROM {tbl} WHERE id = 1"))
+        .await
+        .unwrap();
+    assert_eq!(success.rows_affected, 2);
 
     let drop_res = execute_sql_write_with_stores(
         "main",

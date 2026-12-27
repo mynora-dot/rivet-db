@@ -554,6 +554,20 @@ export interface SqlExecuteWriteRequest {
   confirmedTargetName?: string | null;
 }
 
+export interface SqlStatementExecutionDto {
+  index: number;
+  startLine?: number | null;
+  sql: string;
+  status: 'ok' | 'error';
+  rowsAffected: number;
+  queryTimeMs: number;
+  message: string;
+  hint?: string | null;
+  dbCode?: string | null;
+  sqlState?: string | null;
+  rawError?: string | null;
+}
+
 export interface SqlExecuteWriteResponse {
   auditId: string;
   rowsAffected: number;
@@ -561,6 +575,7 @@ export interface SqlExecuteWriteResponse {
   statementKind: string;
   isDdl: boolean;
   message: string;
+  statements?: SqlStatementExecutionDto[];
 }
 
 export interface ConnectionLeaseRequest {
@@ -792,8 +807,9 @@ export async function discoverConnectionCatalog(
 
 export async function executeSqlWrite(
   request: SqlExecuteWriteRequest,
+  mode: 'single' | 'script' = 'single',
 ): Promise<SqlExecuteWriteResponse> {
-  return invoke<SqlExecuteWriteResponse>('sql_execute_write', { request });
+  return invoke<SqlExecuteWriteResponse>('sql_execute_write', { request, mode });
 }
 
 export async function pingConnection(request: ConnectionLeaseRequest): Promise<PingInfoDto> {
@@ -1002,6 +1018,7 @@ export interface SqlAnalyzeResponseDto {
   statements: SqlConsoleStatementDto[];
   allReadOnly: boolean;
   canExecuteMultiReadonly: boolean;
+  canExecuteMultiWrite: boolean;
   requiresConfirmation: boolean;
   normalizedSqlHash: string;
   diagnostics: SqlDiagnosticDto[];
@@ -1205,6 +1222,21 @@ export async function runSchemaDiff(request: {
 }
 
 export type AiProviderDto = 'localOffline' | 'ollama' | 'openAiCompatible';
+export type AiInlineCompletionModeDto = 'off' | 'manual' | 'auto';
+
+export interface AiProfileViewDto {
+  id: string;
+  name: string;
+  provider: AiProviderDto;
+  endpointUrl: string;
+  model: string;
+  allowInsecureTls: boolean;
+  allowPrivateHttp: boolean;
+  timeoutSeconds: number;
+  temperature: number;
+  hasApiKey: boolean;
+  credentialRef?: string | null;
+}
 
 export interface AiConfigViewDto {
   enabled: boolean;
@@ -1214,6 +1246,13 @@ export interface AiConfigViewDto {
   schemaOnly: boolean;
   hasApiKey: boolean;
   credentialRef?: string | null;
+  allowInsecureTls: boolean;
+  allowPrivateHttp: boolean;
+  timeoutSeconds: number;
+  temperature: number;
+  inlineCompletionMode: AiInlineCompletionModeDto;
+  activeProfileId: string;
+  profiles: AiProfileViewDto[];
 }
 
 export interface AiConfigSaveRequestDto {
@@ -1223,6 +1262,41 @@ export interface AiConfigSaveRequestDto {
   model: string;
   apiKey?: string | null;
   clearApiKey?: boolean;
+  profileId?: string | null;
+  profileName?: string | null;
+  allowInsecureTls?: boolean;
+  allowPrivateHttp?: boolean;
+  timeoutSeconds?: number;
+  temperature?: number;
+  inlineCompletionMode?: AiInlineCompletionModeDto;
+}
+
+export interface AiConnectionProbeRequestDto {
+  profileId?: string | null;
+  provider?: AiProviderDto;
+  endpointUrl?: string;
+  model?: string;
+  apiKey?: string | null;
+  allowInsecureTls?: boolean;
+  allowPrivateHttp?: boolean;
+  timeoutSeconds?: number;
+}
+
+export interface AiTestConnectionResponseDto {
+  ok: boolean;
+  provider: AiProviderDto;
+  endpointHost: string;
+  latencyMs: number;
+  statusCode?: number | null;
+  message: string;
+  models: string[];
+}
+
+export interface AiListModelsResponseDto {
+  provider: AiProviderDto;
+  endpointHost: string;
+  latencyMs: number;
+  models: string[];
 }
 
 export interface PromptAuditSummaryDto {
@@ -1249,12 +1323,42 @@ export interface AiGenerateSqlResponseDto {
   providerUsed: AiProviderDto;
 }
 
+export interface AiInlineCompleteResponseDto {
+  completionText: string;
+  guardVerdict: AiSqlGuardVerdictDto;
+  guardWarnings: string[];
+  latencyMs: number;
+  providerUsed: AiProviderDto;
+  modelUsed: string;
+  includedTables: string[];
+}
+
 export async function getAiConfig(): Promise<AiConfigViewDto> {
   return invoke<AiConfigViewDto>('ai_config_get');
 }
 
 export async function saveAiConfig(request: AiConfigSaveRequestDto): Promise<AiConfigViewDto> {
   return invoke<AiConfigViewDto>('ai_config_save', { request });
+}
+
+export async function selectAiProfile(profileId: string): Promise<AiConfigViewDto> {
+  return invoke<AiConfigViewDto>('ai_profile_select', { request: { profileId } });
+}
+
+export async function deleteAiProfile(profileId: string): Promise<AiConfigViewDto> {
+  return invoke<AiConfigViewDto>('ai_profile_delete', { request: { profileId } });
+}
+
+export async function testAiConnection(
+  request?: AiConnectionProbeRequestDto,
+): Promise<AiTestConnectionResponseDto> {
+  return invoke<AiTestConnectionResponseDto>('ai_test_connection', { request: request ?? null });
+}
+
+export async function listAiModels(
+  request?: AiConnectionProbeRequestDto,
+): Promise<AiListModelsResponseDto> {
+  return invoke<AiListModelsResponseDto>('ai_list_models', { request: request ?? null });
 }
 
 export async function generateAiSql(request: {
@@ -1264,6 +1368,16 @@ export async function generateAiSql(request: {
   selectedTables?: string[];
 }): Promise<AiGenerateSqlResponseDto> {
   return invoke<AiGenerateSqlResponseDto>('ai_generate_sql', { request });
+}
+
+export async function inlineCompleteSql(request: {
+  connId: string;
+  generation: number;
+  prefixSql: string;
+  suffixSql?: string;
+  activeTables?: string[];
+}): Promise<AiInlineCompleteResponseDto> {
+  return invoke<AiInlineCompleteResponseDto>('ai_inline_complete', { request });
 }
 
 export interface RedisSessionSummaryDto {

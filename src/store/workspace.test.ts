@@ -290,4 +290,31 @@ describe('WorkspaceStore & TaskRegistry (T1-04)', () => {
     expect(tabs.map((t) => t.title)).toEqual(['orders', 'SQL 控制台', '新查询']);
     expect(tabs.find((t) => t.id === activeTabId)?.title).toBe('新查询');
   });
+
+  it('reorderTab moves a tab cleanly while preserving activeTabId and ignoring out-of-range indices', () => {
+    const store = createWorkspaceStore(vi.fn(async () => {}));
+    const thirdId = store.getState().openTab({
+      kind: 'sql',
+      title: '第三标签',
+      connId: 'sqlite-default',
+      sqlText: 'SELECT 3;',
+    });
+
+    store.getState().reorderTab(2, 0);
+    expect(store.getState().tabs.tabs.map((t) => t.title)).toEqual([
+      '第三标签',
+      'orders',
+      'SQL 控制台',
+    ]);
+    expect(store.getState().tabs.activeTabId).toBe(thirdId);
+
+    // Out-of-range reorder is a no-op
+    store.getState().reorderTab(-1, 1);
+    store.getState().reorderTab(0, 99);
+    expect(store.getState().tabs.tabs.map((t) => t.title)).toEqual([
+      '第三标签',
+      'orders',
+      'SQL 控制台',
+    ]);
+  });
 });

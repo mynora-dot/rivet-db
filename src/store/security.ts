@@ -1,6 +1,6 @@
 import type { CapabilityScopeDto } from '../ipc/query_v1';
 
-export type ModalKind = 'commandPalette' | 'connection' | 'export' | 'unlockProd' | 'ai';
+export type ModalKind = 'commandPalette' | 'connection' | 'export' | 'unlockProd' | 'ai' | 'settings';
 
 export interface CapabilityView {
   token: string;

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { IconAlertTriangle, IconUnlock, IconX } from '../components/Icons';
 import { toast } from '../components/Toast';
 import { formatIpcError, unlockProdConnection } from '../ipc/query_v1';
+import { useSettingsStore } from '../store/settings';
 import { useWorkspaceStore } from '../store/workspace';
 
 export interface UnlockProdModalProps {
@@ -19,6 +20,10 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
   ownerId,
   onClose,
 }) => {
+  const defaultTtlSeconds = useSettingsStore((s) => s.settings.prodUnlockDefaultTtlSeconds);
+  const [ttlSeconds, setTtlSeconds] = useState<number>(() =>
+    Math.min(900, Math.max(60, defaultTtlSeconds || 900)),
+  );
   const [ticket, setTicket] = useState('');
   const [reason, setReason] = useState('');
   const [reauthToken, setReauthToken] = useState('');
@@ -59,11 +64,12 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
           import: allowImport,
           exportUnmasked,
         },
-        ttlSeconds: 900,
+        ttlSeconds,
       });
       applyBackendCapability(resp);
       setReauthToken('');
-      toast.warn(`PROD 已临时解锁 15 分钟（审计 ${resp.auditId.slice(0, 8)}）`);
+      const mins = Math.max(1, Math.round(resp.expiresInSeconds / 60));
+      toast.warn(`PROD 已临时解锁 ${mins} 分钟（审计 ${resp.auditId.slice(0, 8)}）`);
       onClose();
     } catch (err) {
       setError(formatIpcError(err));
@@ -161,6 +167,26 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
             </div>
           </div>
 
+          <div className="rv-field">
+            <span>临时解锁时长（Rust 硬上限 15 分钟）</span>
+            <div className="rv-segmented" style={{ alignSelf: 'flex-start' }}>
+              {[
+                { sec: 300, label: '5 分钟' },
+                { sec: 600, label: '10 分钟' },
+                { sec: 900, label: '15 分钟' },
+              ].map((opt) => (
+                <button
+                  key={opt.sec}
+                  type="button"
+                  className={`rv-seg-btn ${ttlSeconds === opt.sec ? 'is-active' : ''}`}
+                  onClick={() => setTtlSeconds(opt.sec)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {error && <div className="rv-error-banner mono" style={{ borderRadius: 6 }}>{error}</div>}
 
           <div className="rv-modal-actions">
@@ -169,7 +195,7 @@ export const UnlockProdModal: React.FC<UnlockProdModalProps> = ({
             </button>
             <button type="submit" className="btn btn-primary" disabled={!canSubmit}>
               <IconUnlock size={13} />
-              <span>{submitting ? '校验中...' : '申请 15 分钟写能力'}</span>
+              <span>{submitting ? '校验中...' : `申请 ${Math.round(ttlSeconds / 60)} 分钟写能力`}</span>
             </button>
           </div>
         </div>

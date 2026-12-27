@@ -21,7 +21,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
 use sqlx::mysql::{MySql, MySqlConnectOptions, MySqlConnection, MySqlPoolOptions, MySqlRow, MySqlSslMode};
 use sqlx::pool::PoolConnection;
-use sqlx::{Column, Connection as SqlxConnection, MySqlPool, Row, TypeInfo, ValueRef};
+use sqlx::{Column, Connection as SqlxConnection, MySqlPool, Row, Type, TypeInfo, ValueRef};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -1236,9 +1236,11 @@ pub fn mysql_row_value_to_envelope_v2(
         return Ok(ValueEnvelopeV2::Null { nullable: true });
     }
 
-    let type_name = row.column(idx).type_info().name();
-    match type_name {
-        "TINYINT" | "SMALLINT" | "INT" | "BIGINT" => {
+    let ty = row.column(idx).type_info();
+    match ty.name() {
+        // SQLx names TINYINT(1) "BOOLEAN" even for unsigned columns. Use the
+        // wire type and flags so values other than 0/1 survive a round trip.
+        _ if <i64 as Type<MySql>>::compatible(ty) => {
             let v: i64 = row
                 .try_get(idx)
                 .map_err(|e| DriverError::Internal(e.to_string()))?;
@@ -1247,7 +1249,7 @@ pub fn mysql_row_value_to_envelope_v2(
                 signed: true,
             })
         }
-        "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "INT UNSIGNED" | "BIGINT UNSIGNED" => {
+        _ if <u64 as Type<MySql>>::compatible(ty) => {
             let v: u64 = row
                 .try_get(idx)
                 .map_err(|e| DriverError::Internal(e.to_string()))?;
@@ -1326,12 +1328,12 @@ pub fn mysql_row_value_to_envelope_v2(
             let bytes: Vec<u8> = row
                 .try_get(idx)
                 .map_err(|e| DriverError::Internal(e.to_string()))?;
-            Ok(encode_mysql_blob(&bytes))
+            Ok(decode_mysql_binary_or_utf8_text(&bytes))
         }
         _ => {
             let s: String = row
                 .try_get(idx)
-                .map_err(|e| DriverError::UnsupportedValue(format!("{type_name}: {e}")))?;
+                .map_err(|e| DriverError::UnsupportedValue(format!("{}: {e}", ty.name())))?;
             Ok(ValueEnvelopeV2::Text { text: s })
         }
     }
@@ -1362,6 +1364,30 @@ pub fn encode_mysql_float(v: f64) -> ValueEnvelopeV2 {
             precision_unknown: false,
         }
     }
+}
+
+/// Decodes MySQL wire bytes flagged with `BINARY_FLAG` (`BLOB` / `LONGBLOB` / `VARBINARY` / `BINARY`).
+///
+/// `sqlx-mysql` 0.8 discards column collation IDs and maps any `*_bin`-collated string expression
+/// (such as `JSON_UNQUOTE(JSON_EXTRACT(...))`, `col->>'$.path'`, `GROUP_CONCAT`, or
+/// `VARCHAR/TEXT COLLATE utf8mb4_bin`) to `LONGBLOB` / `BLOB` / `VARBINARY` / `BINARY`.
+/// Bounded printable UTF-8 text (no NUL or non-whitespace control chars) is promoted to
+/// `ValueEnvelopeV2::Text`, while true binary payloads remain `ValueEnvelopeV2::Blob`.
+pub fn decode_mysql_binary_or_utf8_text(bytes: &[u8]) -> ValueEnvelopeV2 {
+    const MAX_INLINE_TEXT_PROMOTE_BYTES: usize = 64 * 1024;
+    if bytes.len() <= MAX_INLINE_TEXT_PROMOTE_BYTES {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            let is_printable_text = text
+                .chars()
+                .all(|ch| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r'));
+            if is_printable_text {
+                return ValueEnvelopeV2::Text {
+                    text: text.to_string(),
+                };
+            }
+        }
+    }
+    encode_mysql_blob(bytes)
 }
 
 pub fn encode_mysql_blob(bytes: &[u8]) -> ValueEnvelopeV2 {

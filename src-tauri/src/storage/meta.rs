@@ -952,6 +952,65 @@ impl MetaStore {
         }
         Ok(())
     }
+
+    pub fn get_app_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT value_json FROM app_settings WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_app_setting(&self, key: &str, value_json: &str) -> Result<(), StorageError> {
+        reject_plaintext_secrets("app_settings.value_json", value_json)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = excluded.updated_at",
+            params![key, value_json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_app_setting(&self, key: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+        Ok(affected > 0)
+    }
+
+    pub fn clear_query_history(&self) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute("DELETE FROM query_history", [])?;
+        Ok(affected)
+    }
+
+    pub fn count_connections(&self) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn count_saved_queries(&self) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM saved_queries", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn count_query_history(&self) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM query_history", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

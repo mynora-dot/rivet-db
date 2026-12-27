@@ -1,0 +1,56 @@
+"$schema" = "schemas/schema.json"
+
+[[permission]]
+identifier = "allow-settings-get"
+description = "Allow reading persisted non-secret application preferences from rivet_meta.db"
+commands.allow = ["settings_get"]
+
+[[permission]]
+identifier = "allow-settings-save"
+description = "Allow validating and persisting non-secret application preferences into rivet_meta.db"
+commands.allow = ["settings_save"]
+
+[[permission]]
+identifier = "allow-settings-reset"
+description = "Allow resetting application preferences to defaults while preserving persistent device ID"
+commands.allow = ["settings_reset"]
+
+[[permission]]
+identifier = "allow-diagnostics-get"
+description = "Allow reading local storage paths, metadata statistics, and runtime platform diagnostics"
+commands.allow = ["diagnostics_get"]
+
+[[permission]]
+identifier = "allow-storage-open-dir"
+description = "Allow opening an allowlisted Rivet application directory (data/exports/updates) in the OS file manager"
+commands.allow = ["storage_open_dir"]
+
+[[permission]]
+identifier = "allow-storage-clear-query-history"
+description = "Allow clearing local redacted SQL query history records from rivet_meta.db"
+commands.allow = ["storage_clear_query_history"]
+
+[[permission]]
+identifier = "allow-update-check"
+description = "Allow checking for Rivet updates against the configured ShipHub server from Rust"
+commands.allow = ["update_check"]
+
+[[permission]]
+identifier = "allow-update-download"
+description = "Allow downloading an update package from ShipHub with streaming progress and mandatory SHA-256 verification"
+commands.allow = ["update_download"]
+
+[[permission]]
+identifier = "allow-update-download-cancel"
+description = "Allow cancelling an active ShipHub update download task"
+commands.allow = ["update_download_cancel"]
+
+[[permission]]
+identifier = "allow-update-open-installer"
+description = "Allow launching a SHA-256 verified update installer registered by Rust"
+commands.allow = ["update_open_installer"]
+
+[[permission]]
+identifier = "allow-update-open-download-page"
+description = "Allow opening the configured ShipHub public download page in the OS default browser"
+commands.allow = ["update_open_download_page"]

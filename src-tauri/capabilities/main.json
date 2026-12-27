@@ -60,7 +60,12 @@
     "allow-er-layout-save",
     "allow-ai-config-get",
     "allow-ai-config-save",
+    "allow-ai-profile-select",
+    "allow-ai-profile-delete",
+    "allow-ai-test-connection",
+    "allow-ai-list-models",
     "allow-ai-generate-sql",
+    "allow-ai-inline-complete",
     "allow-redis-session-list",
     "allow-redis-session-connect",
     "allow-redis-scan",
@@ -77,6 +82,17 @@
     "allow-activity-snapshot",
     "allow-activity-cancel-session",
     "allow-data-diff-preview",
-    "allow-data-sync-execute"
+    "allow-data-sync-execute",
+    "allow-settings-get",
+    "allow-settings-save",
+    "allow-settings-reset",
+    "allow-diagnostics-get",
+    "allow-storage-open-dir",
+    "allow-storage-clear-query-history",
+    "allow-update-check",
+    "allow-update-download",
+    "allow-update-download-cancel",
+    "allow-update-open-installer",
+    "allow-update-open-download-page"
   ]
 }

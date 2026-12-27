@@ -6,6 +6,7 @@ import {
   parseClipboardGrid,
 } from './clipboard';
 import { buildServerWhereSql, createFilterCondition } from './filters';
+import { buildInlineBlobResponse } from './masking';
 import {
   classifyColumnEditorKind,
   parseEnumOptions,
@@ -89,5 +90,29 @@ describe('P0-D DataGrid v2 helpers', () => {
     expect(validateTypedCellInput('json', '{"a":1}', false, COLS[3]).ok).toBe(true);
     expect(validateTypedCellInput('json', '{broken', false, COLS[3]).ok).toBe(false);
     expect(validateTypedCellInput('boolean', 'true', false, COLS[2]).normalized).toBe('1');
+  });
+
+  it('decodes inline BLOB previews to UTF-8 text or binary metadata without needing a table PK', () => {
+    const cityBlob = buildInlineBlobResponse('city', {
+      kind: 'blob',
+      byteLen: 6,
+      previewHex: 'e4b88ae6b5b7',
+      truncated: false,
+    });
+    expect(cityBlob.utf8Preview).toBe('上海');
+    expect(cityBlob.returnedBytes).toBe(6);
+    expect(cityBlob.truncated).toBe(false);
+    expect(cityBlob.mimeHint).toBe('text/plain; charset=utf-8');
+
+    const pngBlob = buildInlineBlobResponse('avatar', {
+      kind: 'blob',
+      byteLen: 1024,
+      previewHex: '89504e470d0a1a0a0000000d',
+      truncated: true,
+    });
+    expect(pngBlob.utf8Preview).toBeNull();
+    expect(pngBlob.mimeHint).toBe('image/png');
+    expect(pngBlob.returnedBytes).toBe(12);
+    expect(pngBlob.truncated).toBe(true);
   });
 });

@@ -10,7 +10,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -89,7 +89,7 @@ pub type AuditCiphertexts = (Option<Vec<u8>>, Option<Vec<u8>>, Option<String>);
 pub struct SqliteAuditStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
-    retention_days: i64,
+    retention_days: AtomicI64,
     key_ref: String,
     key_material: Vec<u8>,
     fail_closed_simulation: AtomicBool,
@@ -164,7 +164,7 @@ impl SqliteAuditStore {
         Ok(Self {
             db_path: path,
             conn: Mutex::new(conn),
-            retention_days: retention_days.max(1),
+            retention_days: AtomicI64::new(retention_days.max(1)),
             key_ref: AUDIT_MASTER_KEY_REF.to_string(),
             key_material,
             fail_closed_simulation: AtomicBool::new(false),
@@ -199,11 +199,20 @@ impl SqliteAuditStore {
         Ok(Self {
             db_path: path,
             conn: Mutex::new(conn),
-            retention_days: retention_days.max(1),
+            retention_days: AtomicI64::new(retention_days.max(1)),
             key_ref,
             key_material,
             fail_closed_simulation: AtomicBool::new(false),
         })
+    }
+
+    pub fn retention_days(&self) -> i64 {
+        self.retention_days.load(Ordering::Relaxed).max(1)
+    }
+
+    pub fn set_retention_days(&self, days: i64) {
+        self.retention_days
+            .store(days.clamp(1, 3650), Ordering::Relaxed);
     }
 
     pub fn db_path(&self) -> &Path {
@@ -499,7 +508,8 @@ impl AuditSink for SqliteAuditStore {
         }
 
         let now = Utc::now();
-        let expires_at = (now + ChronoDuration::days(self.retention_days)).to_rfc3339();
+        let retention = self.retention_days.load(Ordering::Relaxed).max(1);
+        let expires_at = (now + ChronoDuration::days(retention)).to_rfc3339();
         let target_str = record.target.as_ref().map(|t| match &t.schema {
             Some(s) => format!("{s}.{}", t.name),
             None => t.name.clone(),

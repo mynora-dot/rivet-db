@@ -116,6 +116,7 @@ export interface RightInspectorPanelProps {
   onRefreshSchema: () => void;
   onOpenTable: (tableName: string) => void;
   onOpenTableSchema: (tableName: string) => void;
+  width?: number;
 }
 
 export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
@@ -130,6 +131,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   onRefreshSchema,
   onOpenTable,
   onOpenTableSchema,
+  width,
 }) => {
   const [selectedTag, setSelectedTag] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -180,7 +182,11 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   }, [schemaSnapshot?.tables, searchQuery]);
 
   return (
-    <aside className="rv-right-inspector" aria-label="右侧辅助检查器">
+    <aside
+      className="rv-right-inspector"
+      aria-label="右侧辅助检查器"
+      style={width ? { width } : undefined}
+    >
       {/* Navicat-style top 3-icon switcher + close */}
       <div className="rv-inspector-header">
         <div className="rv-inspector-tabs" role="tablist">

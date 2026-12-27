@@ -196,6 +196,14 @@ CREATE INDEX IF NOT EXISTS idx_connections_group_sort
     ON connections(favorite DESC, sort_order ASC, group_name ASC, name ASC);
 "#;
 
+pub const MIGRATION_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
+
 pub fn default_migrations() -> Vec<MigrationSpec> {
     // Computed deterministically from exact DDL bytes; if an applied DB row's checksum differs,
     // startup is blocked immediately.
@@ -210,6 +218,12 @@ pub fn default_migrations() -> Vec<MigrationSpec> {
             version: 2,
             name: "002_connection_wizard_v2",
             sql: MIGRATION_V2_SQL,
+            checksum: "",
+        },
+        MigrationSpec {
+            version: 3,
+            name: "003_app_settings",
+            sql: MIGRATION_V3_SQL,
             checksum: "",
         },
     ]

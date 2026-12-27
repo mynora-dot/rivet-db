@@ -3,6 +3,7 @@ import {
   IconActivity,
   IconColumns,
   IconDatabase,
+  IconDownload,
   IconGitCompare,
   IconLayers,
   IconLock,
@@ -10,6 +11,7 @@ import {
   IconPlus,
   IconRefresh,
   IconSearch,
+  IconSettings,
   IconShare2,
   IconSparkles,
   IconSun,
@@ -50,6 +52,8 @@ export interface CommandPaletteProps {
   onOpenAiAssistant: () => void;
   onOpenRedisWorkbench: () => void;
   onOpenOpsWorkbench: () => void;
+  onOpenSettings: () => void;
+  onCheckUpdates: () => void;
   onOpenSpikePanel: () => void;
   onClose: () => void;
 }
@@ -75,6 +79,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenAiAssistant,
   onOpenRedisWorkbench,
   onOpenOpsWorkbench,
+  onOpenSettings,
+  onCheckUpdates,
   onOpenSpikePanel,
   onClose,
 }) => {
@@ -151,6 +157,24 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <IconRefresh size={14} />,
         keywords: 'refresh schema reload 刷新 结构',
         onSelect: onRefreshSchema,
+      },
+      {
+        id: 'cmd-settings',
+        group: '外观与诊断',
+        label: '打开应用设置（外观 / 编辑器 / 安全 / AI / 存储 / 快捷键）',
+        hint: 'Ctrl+,',
+        icon: <IconSettings size={14} />,
+        keywords: 'settings preferences config 设置 偏好 配置 快捷键',
+        onSelect: onOpenSettings,
+      },
+      {
+        id: 'cmd-check-updates',
+        group: '外观与诊断',
+        label: '检查应用更新（ShipHub）',
+        hint: 'Update',
+        icon: <IconDownload size={14} />,
+        keywords: 'update upgrade shiphub version 检查 更新 版本',
+        onSelect: onCheckUpdates,
       },
       {
         id: 'cmd-theme',

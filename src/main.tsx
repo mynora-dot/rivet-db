@@ -35,6 +35,7 @@ import {
   IconRivetMark,
   IconRotateCcw,
   IconSearch,
+  IconSettings,
   IconShare2,
   IconSparkles,
   IconSquare,
@@ -56,7 +57,11 @@ import {
   type ConnectionSortMode,
 } from './connection/organization';
 import { UnlockProdModal } from './connection/UnlockProdModal';
-import { connectionSummaryToView, type ConnectionView } from './store/connection';
+import {
+  connectionSummaryToView,
+  type ConnectionState,
+  type ConnectionView,
+} from './store/connection';
 import { ObjectInspectorPane } from './explorer/ObjectInspectorPane';
 import {
   buildDropObjectSql,
@@ -115,6 +120,7 @@ import {
   fetchSchemaObjectDetail,
   fetchSchemaSnapshot,
   formatIpcError,
+  getAiConfig,
   listConnections,
   listSavedQueries,
   listSchemaObjects,
@@ -168,6 +174,9 @@ import {
   type GridFilterOp,
   type TabView,
 } from './store/workspace';
+import { useSettingsStore } from './store/settings';
+import { SettingsModal, type SettingsSectionId } from './settings/SettingsModal';
+import { formatElapsedMs } from './sql/resultPanelPrimitives';
 import { SpikeStreamSession, StreamMetrics } from './stream';
 import { TransferWizard } from './transfer/TransferWizard';
 import type { ImportRowError } from './transfer/types';
@@ -609,6 +618,8 @@ function generateCreateTableDdl(
 function GridTabPane({
   tab,
   engine,
+  connName,
+  connectionState = 'ready',
   generation,
   readOnly,
   tableMeta,
@@ -616,9 +627,12 @@ function GridTabPane({
   commitSignal,
   onDirtyCountChange,
   onFkJump,
+  onConnectConnection,
 }: {
   tab: TabView;
   engine: 'sqlite' | 'mysql' | 'postgres';
+  connName?: string;
+  connectionState?: ConnectionState;
   generation: number;
   readOnly: boolean;
   tableMeta?: SchemaTableDto;
@@ -626,6 +640,7 @@ function GridTabPane({
   commitSignal: number;
   onDirtyCountChange?: (tabId: string, count: number) => void;
   onFkJump?: (targetTable: string, targetColumn: string, value: ValueEnvelopeV2) => void;
+  onConnectConnection?: () => void;
 }) {
   const gridState = tab.gridState ?? createInitialGridTabState();
   const {
@@ -908,13 +923,20 @@ function GridTabPane({
     ],
   );
 
-  // Auto-load page 1 ONLY once per tab (persisted in store `hasInitialized` so tab switch/refresh never re-triggers page 1)
+  // Auto-load page 1 ONLY once per tab when connection is ready
+  // (persisted in store `hasInitialized` so tab switch/refresh never re-triggers page 1)
   useEffect(() => {
-    if (!hasInitialized && tab.result.rows.length === 0 && !tab.result.lastError) {
+    if (
+      connectionState === 'ready' &&
+      !hasInitialized &&
+      tab.result.rows.length === 0 &&
+      !tab.result.lastError
+    ) {
       updateTabGridState(tab.id, (prev) => ({ ...prev, hasInitialized: true }));
       void loadPage(pageState.limit, null, 'asc', null, 0, true);
     }
   }, [
+    connectionState,
     hasInitialized,
     loadPage,
     pageState.limit,
@@ -1458,6 +1480,43 @@ function GridTabPane({
     [inspectedRow, pkCols, tab.result.columns],
   );
   const inspectedStagedRow = inspectedRowPk ? stagedRows[inspectedRowPk.rowKey] : undefined;
+
+  if (connectionState !== 'ready' && tab.result.rows.length === 0) {
+    const label = connName || tab.connId;
+    return (
+      <div className="rv-grid-tab">
+        <div className="rv-grid-empty">
+          <IconDatabase size={26} />
+          <span>
+            {connectionState === 'connecting'
+              ? `正在连接「${label}」...`
+              : connectionState === 'degraded'
+                ? `连接「${label}」当前不可用，请重试连接后查看表数据`
+                : `连接「${label}」尚未打开，请手动打开连接后查看表数据`}
+          </span>
+          {onConnectConnection && (
+            <div className="rv-grid-toolbar-group" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={connectionState === 'connecting'}
+                onClick={onConnectConnection}
+              >
+                <IconPlay size={12} />
+                <span>
+                  {connectionState === 'connecting'
+                    ? '连接中...'
+                    : connectionState === 'degraded'
+                      ? '重试连接'
+                      : '打开连接'}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="rv-grid-tab">
@@ -2064,20 +2123,57 @@ function SchemaTabPane({
   );
 }
 
+const LEFT_SIDEBAR_STORAGE_KEY = 'rivet.leftSidebarWidth';
+const RIGHT_SIDEBAR_STORAGE_KEY = 'rivet.rightSidebarWidth';
+const LEFT_SIDEBAR_DEFAULT = 244;
+const LEFT_SIDEBAR_MIN = 180;
+const RIGHT_SIDEBAR_DEFAULT = 268;
+const RIGHT_SIDEBAR_MIN = 220;
+const SIDEBAR_MAX = 520;
+
+function clampSidebarWidth(width: number, min: number, fallback: number): number {
+  if (!Number.isFinite(width)) return fallback;
+  const maxByViewport =
+    typeof window !== 'undefined'
+      ? Math.max(min, Math.min(SIDEBAR_MAX, Math.floor(window.innerWidth * 0.45)))
+      : SIDEBAR_MAX;
+  return Math.max(min, Math.min(Math.round(width), maxByViewport));
+}
+
+function loadStoredSidebarWidth(key: string, min: number, fallback: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = Number(raw);
+    return clampSidebarWidth(parsed, min, fallback);
+  } catch {
+    return fallback;
+  }
+}
+
 function App() {
   const [dataset, setDataset] = useState<DatasetInfo | null>(null);
   const [railPanel, setRailPanel] = useState<'explorer' | 'saved' | 'history'>('explorer');
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(() =>
+    loadStoredSidebarWidth(LEFT_SIDEBAR_STORAGE_KEY, LEFT_SIDEBAR_MIN, LEFT_SIDEBAR_DEFAULT),
+  );
+  const [rightSidebarWidth, setRightSidebarWidth] = useState<number>(() =>
+    loadStoredSidebarWidth(RIGHT_SIDEBAR_STORAGE_KEY, RIGHT_SIDEBAR_MIN, RIGHT_SIDEBAR_DEFAULT),
+  );
+  const [resizingPane, setResizingPane] = useState<'left' | 'right' | null>(null);
   const [savedQueries, setSavedQueries] = useState<SavedQueryDto[]>([]);
   const [treeSearch, setTreeSearch] = useState('');
   const [collapsedConns, setCollapsedConns] = useState<Record<string, boolean>>({});
   const [dirtyTabs, setDirtyTabs] = useState<Record<string, number>>({});
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    try {
-      return window.localStorage.getItem('rivet.theme') === 'dark' ? 'dark' : 'light';
-    } catch {
-      return 'light';
-    }
-  });
+  const appSettings = useSettingsStore((s) => s.settings);
+  const theme = useSettingsStore((s) => s.effectiveTheme);
+  const updateResult = useSettingsStore((s) => s.updateResult);
+  const loadAppSettings = useSettingsStore((s) => s.loadSettings);
+  const updateAppSettings = useSettingsStore((s) => s.updateSettings);
+  const syncSystemTheme = useSettingsStore((s) => s.syncSystemTheme);
+  const checkAppUpdates = useSettingsStore((s) => s.checkUpdates);
+  const [settingsInitialSection, setSettingsInitialSection] =
+    useState<SettingsSectionId>('updates');
   const [rightInspectorOpen, setRightInspectorOpen] = useState(true);
   const [rightInspectorTab, setRightInspectorTab] = useState<RightInspectorTab>('snippets');
   const [opsInitialSubView, setOpsInitialSubView] = useState<OpsSubView>('backup');
@@ -2118,6 +2214,7 @@ function App() {
   const [explorerMenu, setExplorerMenu] = useState<ContextMenuState | null>(null);
   const [connSortMode, setConnSortMode] = useState<ConnectionSortMode>('manual');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [statusConnPopoverOpen, setStatusConnPopoverOpen] = useState(false);
   const [collapsedSchemas, setCollapsedSchemas] = useState<Record<string, boolean>>({});
   const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({});
   const [loadingCatByKey, setLoadingCatByKey] = useState<Record<string, boolean>>({});
@@ -2162,6 +2259,13 @@ function App() {
     folderInput: string;
   } | null>(null);
   const tabbarRef = useRef<HTMLDivElement | null>(null);
+  const tabListPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [tabListOpen, setTabListOpen] = useState(false);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const [dragOverTab, setDragOverTab] = useState<{
+    id: string;
+    edge: 'before' | 'after';
+  } | null>(null);
   const tabsHydratedRef = useRef<boolean>(!isTauriRuntime);
   const transferSessionIdRef = useRef(0);
   const transferStageSeqRef = useRef(0);
@@ -2180,6 +2284,95 @@ function App() {
   const updateTabGridState = useWorkspaceStore((s) => s.updateTabGridState);
   const closeTab = useWorkspaceStore((s) => s.closeTab);
   const closeTabs = useWorkspaceStore((s) => s.closeTabs);
+  const reorderTab = useWorkspaceStore((s) => s.reorderTab);
+
+  const startSidebarResize = useCallback(
+    (side: 'left' | 'right', e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startWidth = side === 'left' ? leftSidebarWidth : rightSidebarWidth;
+      const minWidth = side === 'left' ? LEFT_SIDEBAR_MIN : RIGHT_SIDEBAR_MIN;
+      const defaultWidth = side === 'left' ? LEFT_SIDEBAR_DEFAULT : RIGHT_SIDEBAR_DEFAULT;
+      const storageKey = side === 'left' ? LEFT_SIDEBAR_STORAGE_KEY : RIGHT_SIDEBAR_STORAGE_KEY;
+      let latestWidth = startWidth;
+
+      setResizingPane(side);
+      document.body.classList.add('rv-resizing-col');
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        const delta = moveEvent.clientX - startX;
+        const rawNext = side === 'left' ? startWidth + delta : startWidth - delta;
+        latestWidth = clampSidebarWidth(rawNext, minWidth, defaultWidth);
+        if (side === 'left') {
+          setLeftSidebarWidth(latestWidth);
+        } else {
+          setRightSidebarWidth(latestWidth);
+        }
+      };
+
+      const onMouseUp = () => {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+        document.body.classList.remove('rv-resizing-col');
+        setResizingPane(null);
+        try {
+          window.localStorage.setItem(storageKey, String(latestWidth));
+        } catch {
+          // Ignore restricted storage environments
+        }
+      };
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [leftSidebarWidth, rightSidebarWidth],
+  );
+
+  const resetSidebarWidth = useCallback((side: 'left' | 'right') => {
+    const next = side === 'left' ? LEFT_SIDEBAR_DEFAULT : RIGHT_SIDEBAR_DEFAULT;
+    const key = side === 'left' ? LEFT_SIDEBAR_STORAGE_KEY : RIGHT_SIDEBAR_STORAGE_KEY;
+    if (side === 'left') {
+      setLeftSidebarWidth(next);
+    } else {
+      setRightSidebarWidth(next);
+    }
+    try {
+      window.localStorage.setItem(key, String(next));
+    } catch {
+      // Ignore restricted storage environments
+    }
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      setLeftSidebarWidth((w) => clampSidebarWidth(w, LEFT_SIDEBAR_MIN, LEFT_SIDEBAR_DEFAULT));
+      setRightSidebarWidth((w) => clampSidebarWidth(w, RIGHT_SIDEBAR_MIN, RIGHT_SIDEBAR_DEFAULT));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!tabListOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        tabListPopoverRef.current &&
+        !tabListPopoverRef.current.contains(e.target as Node)
+      ) {
+        setTabListOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTabListOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [tabListOpen]);
 
   // R6-03: Unified tab-close guard — prevents silently discarding staged edits/inserts via close button or Mod+W
   const requestCloseTab = useCallback(
@@ -2272,8 +2465,24 @@ function App() {
   const openModal = useWorkspaceStore((s) => s.openModal);
   const toggleCommandPalette = useWorkspaceStore((s) => s.toggleCommandPalette);
   const closeTopModal = useWorkspaceStore((s) => s.closeTopModal);
+  const setAiEnabled = useWorkspaceStore((s) => s.setAiEnabled);
   const revokeConnectionCapability = useWorkspaceStore((s) => s.revokeConnectionCapability);
   const setSecurityNotice = useWorkspaceStore((s) => s.setSecurityNotice);
+
+  const openSettingsModal = useCallback(
+    (section: SettingsSectionId = 'updates') => {
+      setSettingsInitialSection(section);
+      openModal('settings');
+    },
+    [openModal],
+  );
+
+  const handleToggleQuickTheme = useCallback(() => {
+    const nextTheme = theme === 'dark' ? 'light' : 'dark';
+    void updateAppSettings({ theme: nextTheme }).catch((err) => {
+      toast.error(`切换主题失败: ${formatIpcError(err)}`);
+    });
+  }, [theme, updateAppSettings]);
 
   // R5-09: Auto-scroll active tab into tabbar viewport whenever active tab changes or tabs are added
   useEffect(() => {
@@ -2291,14 +2500,14 @@ function App() {
     });
   }, []);
 
+  // Sync system prefers-color-scheme changes when theme preference is 'system'
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    try {
-      window.localStorage.setItem('rivet.theme', theme);
-    } catch {
-      // Ignore restricted storage environments
-    }
-  }, [theme]);
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => syncSystemTheme();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [syncSystemTheme]);
 
   const refreshSchemaForConn = useCallback(
     async (connId: string, gen: number, silent = true) => {
@@ -2370,12 +2579,13 @@ function App() {
   const handleDisconnectAllConnections = useCallback(async () => {
     const state = useWorkspaceStore.getState();
     const targets = Object.values(state.connections.byId).filter(
-      (c) => c.id !== 'sqlite-default' && c.state !== 'closed',
+      (c) => (c.state ?? (isTauriRuntime ? 'closed' : 'ready')) === 'ready',
     );
     if (targets.length === 0) return;
 
     let closedCount = 0;
     let failedCount = 0;
+    const closedIds: string[] = [];
     await Promise.all(
       targets.map(async (conn) => {
         const connGen = state.connections.generationById[conn.id] ?? 1;
@@ -2384,13 +2594,27 @@ function App() {
             await closeConnection({ connId: conn.id, generation: connGen });
           }
           revokeConnectionCapability(conn.id, '连接已关闭');
-          registerConnection({ ...conn, state: 'closed' }, connGen + 1);
+          registerConnection({ ...conn, state: 'closed', lastError: null }, connGen + 1);
+          closedIds.push(conn.id);
           closedCount += 1;
         } catch {
           failedCount += 1;
         }
       }),
     );
+
+    if (closedIds.length > 0) {
+      setSchemasByConnId((prev) => {
+        const next = { ...prev };
+        for (const id of closedIds) delete next[id];
+        return next;
+      });
+      setCollapsedConns((prev) => {
+        const next = { ...prev };
+        for (const id of closedIds) next[id] = true;
+        return next;
+      });
+    }
 
     if (failedCount > 0) {
       toast.warn(`已断开 ${closedCount} 个连接，${failedCount} 个连接断开失败`);
@@ -2409,10 +2633,33 @@ function App() {
       // Ignore restricted storage environments
     }
     if (!isTauriRuntime) {
+      void loadAppSettings();
       setSchemasByConnId({ 'sqlite-default': BROWSER_PREVIEW_SCHEMA });
       setSecurityNotice('浏览器 UI 预览模式（完整数据库能力请通过 Tauri 桌面端启动）');
       return;
     }
+
+    let autoCheckTimer: number | null = null;
+    const settingsPromise = loadAppSettings().then((loaded) => {
+      if (loaded.updateAutoCheck) {
+        autoCheckTimer = window.setTimeout(() => {
+          void checkAppUpdates({ silent: true }).then((res) => {
+            if (res?.status === 'updateAvailable' && res.latestVersion) {
+              if (res.forceUpdate) {
+                toast.warn(`发现强制更新 v${res.latestVersion}，请在「设置 → 更新与关于」升级`);
+              } else {
+                toast.info(`发现 Rivet 新版本 v${res.latestVersion}，可在设置中查看更新日志`);
+              }
+            }
+          });
+        }, 2200);
+      }
+      return loaded;
+    });
+
+    void getAiConfig()
+      .then((cfg) => setAiEnabled(cfg.enabled))
+      .catch(() => {});
 
     void refreshSavedQueries();
     getSpikeDatasetInfo()
@@ -2423,34 +2670,41 @@ function App() {
           'sqlite-default': formatIpcError(err),
         }));
       });
-    listConnections()
-      .then((list) => {
+    Promise.all([listConnections(), settingsPromise])
+      .then(([list, loadedSettings]) => {
         const knownIds = new Set<string>(['sqlite-default']);
+        const initialCollapsed: Record<string, boolean> = {};
         for (const item of list) {
           knownIds.add(item.connId);
           const view = connectionSummaryToView(item);
           registerConnection(view, item.generation);
           if (item.state === 'ready') {
             void refreshSchemaForConn(item.connId, item.generation, true);
-          } else if (item.lastError) {
-            setSchemaErrorsByConnId((prev) => ({
-              ...prev,
-              [item.connId]: item.lastError!.summary,
-            }));
+          } else {
+            initialCollapsed[item.connId] = true;
+            if (item.lastError) {
+              setSchemaErrorsByConnId((prev) => ({
+                ...prev,
+                [item.connId]: item.lastError!.summary,
+              }));
+            }
           }
         }
+        setCollapsedConns((prev) => ({ ...initialCollapsed, ...prev }));
         // P1: Restore persisted non-sensitive workspace tabs once connections are hydrated
         // Replace initial placeholder tabs (deduplicating any legacy accumulated duplicates)
-        try {
-          const restored = parsePersistedWorkspaceSnapshot(
-            window.localStorage.getItem(WORKSPACE_TABS_STORAGE_KEY),
-            knownIds,
-          );
-          if (restored && restored.tabs.length > 0) {
-            restoreTabs(restored.tabs, restored.activeIndex);
+        if (loadedSettings.restoreTabsOnStartup) {
+          try {
+            const restored = parsePersistedWorkspaceSnapshot(
+              window.localStorage.getItem(WORKSPACE_TABS_STORAGE_KEY),
+              knownIds,
+            );
+            if (restored && restored.tabs.length > 0) {
+              restoreTabs(restored.tabs, restored.activeIndex);
+            }
+          } catch {
+            // Ignore restricted storage environments
           }
-        } catch {
-          // Ignore restricted storage environments
         }
       })
       .catch((err) => {
@@ -2462,7 +2716,20 @@ function App() {
       .finally(() => {
         tabsHydratedRef.current = true;
       });
-  }, [refreshSchemaForConn, registerConnection, restoreTabs]);
+    return () => {
+      if (autoCheckTimer !== null) {
+        window.clearTimeout(autoCheckTimer);
+      }
+    };
+  }, [
+    checkAppUpdates,
+    loadAppSettings,
+    refreshSchemaForConn,
+    registerConnection,
+    restoreTabs,
+    setAiEnabled,
+    setSecurityNotice,
+  ]);
 
   // P1: Persist lightweight, secret-free tab list whenever tabs or active tab change
   useEffect(() => {
@@ -2506,6 +2773,14 @@ function App() {
 
       if (action === 'TOGGLE_COMMAND_PALETTE') {
         toggleCommandPalette();
+      } else if (action === 'OPEN_SETTINGS') {
+        if (modalStack[modalStack.length - 1] === 'settings') {
+          closeTopModal();
+        } else {
+          openSettingsModal('appearance');
+        }
+      } else if (action === 'OPEN_INLINE_AI') {
+        openModal('ai');
       } else if (action === 'EXECUTE_SQL') {
         setExecuteSignal((n) => n + 1);
       } else if (action === 'CLOSE_MODAL_OR_CANCEL') {
@@ -2545,6 +2820,8 @@ function App() {
     aiEnabled,
     closeTopModal,
     modalStack,
+    openModal,
+    openSettingsModal,
     openTab,
     pendingCloseTabId,
     requestCloseTab,
@@ -2556,6 +2833,8 @@ function App() {
   const showConnectionModal = modalStack[modalStack.length - 1] === 'connection';
   const showTransferModal = modalStack[modalStack.length - 1] === 'export';
   const showAiModal = modalStack[modalStack.length - 1] === 'ai';
+  const showSettingsModal = modalStack[modalStack.length - 1] === 'settings';
+  const [aiInitialPrompt, setAiInitialPrompt] = useState<string>('');
 
   // R4-02 & R4-03: Unified transfer modal lifecycle cleanup across ALL close/switch paths
   useEffect(() => {
@@ -2572,6 +2851,9 @@ function App() {
     }
   }, [showTransferModal, activeTab?.id, activeTab?.tableName, activeConn?.id]);
 
+  const activeConnState: ConnectionState = activeConn
+    ? activeConn.state ?? (isTauriRuntime ? 'closed' : 'ready')
+    : 'closed';
   const envClass = activeConn ? `rv-env-${activeConn.environment.toLowerCase()}` : 'rv-env-dev';
   const activeCap = activeConn ? capabilityByConnId[activeConn.id] : undefined;
   const isProdUnlocked = Boolean(
@@ -2695,6 +2977,8 @@ function App() {
 
   const handleReconnect = useCallback(
     async (conn: ConnectionView) => {
+      if (reconnectingByConnId[conn.id]) return;
+      const wasClosed = (conn.state ?? (isTauriRuntime ? 'closed' : 'ready')) === 'closed';
       setReconnectingByConnId((prev) => ({ ...prev, [conn.id]: true }));
       try {
         const updated = await reconnectConnection({ connId: conn.id });
@@ -2703,23 +2987,35 @@ function App() {
         }
         const view = connectionSummaryToView(updated);
         registerConnection(view, updated.generation);
-        toast.success(`已恢复连接「${view.name}」(Gen #${updated.generation})`);
+        setCollapsedConns((prev) => ({ ...prev, [conn.id]: false }));
+        toast.success(
+          wasClosed
+            ? `已连接「${view.name}」`
+            : `已恢复连接「${view.name}」(Gen #${updated.generation})`,
+        );
         void refreshSchemaForConn(view.id, updated.generation, true);
       } catch (err) {
         const msg = formatIpcError(err);
         setSchemaErrorsByConnId((prev) => ({ ...prev, [conn.id]: msg }));
+        setCollapsedConns((prev) => ({ ...prev, [conn.id]: false }));
         // Refresh connection list so lastError diagnostic stays synchronized
         void listConnections().then((list) => {
           for (const item of list) {
             registerConnection(connectionSummaryToView(item), item.generation);
           }
         });
-        toast.error(`重连失败: ${msg}`);
+        toast.error(wasClosed ? `连接失败: ${msg}` : `重连失败: ${msg}`);
       } finally {
         setReconnectingByConnId((prev) => ({ ...prev, [conn.id]: false }));
       }
     },
-    [bumpConnectionGeneration, generationById, refreshSchemaForConn, registerConnection],
+    [
+      bumpConnectionGeneration,
+      generationById,
+      reconnectingByConnId,
+      refreshSchemaForConn,
+      registerConnection,
+    ],
   );
 
   const handleOpenSwitchCatalog = useCallback(async (conn: ConnectionView, connGen: number) => {
@@ -3106,6 +3402,17 @@ function App() {
           <button type="button" className="rv-menu-item" onClick={toggleCommandPalette}>
             命令面板
           </button>
+          <button
+            type="button"
+            className="rv-menu-item"
+            onClick={() => openSettingsModal(updateResult?.hasUpdate ? 'updates' : 'appearance')}
+            style={{ position: 'relative' }}
+          >
+            设置
+            {updateResult?.hasUpdate && (
+              <span className="rv-update-dot" style={{ marginLeft: 5 }} title="有可用更新" />
+            )}
+          </button>
         </div>
 
         <div className="rv-menubar-right">
@@ -3156,9 +3463,31 @@ function App() {
           <button
             type="button"
             className="rv-icon-btn"
+            style={{ color: 'var(--text-secondary)', position: 'relative' }}
+            onClick={() => openSettingsModal(updateResult?.hasUpdate ? 'updates' : 'appearance')}
+            title={
+              updateResult?.hasUpdate
+                ? `发现新版本 v${updateResult.latestVersion} · 点击打开设置 (Ctrl+,)`
+                : '应用设置 (Ctrl+,)'
+            }
+            aria-label="应用设置"
+          >
+            <IconSettings size={14} />
+            {updateResult?.hasUpdate && <span className="rv-update-dot-corner" />}
+          </button>
+
+          <button
+            type="button"
+            className="rv-icon-btn"
             style={{ color: 'var(--text-secondary)' }}
-            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-            title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+            onClick={handleToggleQuickTheme}
+            title={
+              appSettings.theme === 'system'
+                ? `跟随系统（当前${theme === 'dark' ? '深色' : '浅色'}）· 点击切换`
+                : theme === 'dark'
+                  ? '切换浅色主题'
+                  : '切换深色主题'
+            }
             aria-label="切换主题"
           >
             {theme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />}
@@ -3367,7 +3696,7 @@ function App() {
 
       <div className="rv-body">
         {/* Left Navigation Panel (Navicat "我的连接" / Saved Queries / History) */}
-        <aside className="rv-sidebar">
+        <aside className="rv-sidebar" style={{ width: leftSidebarWidth }}>
           {railPanel === 'explorer' ? (
             <>
               <div className="rv-sidebar-top">
@@ -3406,7 +3735,7 @@ function App() {
                   e.preventDefault();
                   const allConns = Object.values(connectionsById);
                   const closableConns = allConns.filter(
-                    (c) => c.id !== 'sqlite-default' && c.state !== 'closed',
+                    (c) => (c.state ?? (isTauriRuntime ? 'closed' : 'ready')) === 'ready',
                   );
                   const sortOptions: Array<{ mode: ConnectionSortMode; label: string }> = [
                     { mode: 'manual', label: '自定义顺序' },
@@ -3506,19 +3835,30 @@ function App() {
                     (t) => connMatches || t.name.toLowerCase().includes(q),
                   );
                   if (!connMatches && connTables.length === 0) return null;
-                  const isCollapsed = Boolean(collapsedConns[conn.id]) && !q;
-                  const isDegraded = conn.state === 'degraded' || conn.state === 'closed';
-                  const isConnecting = conn.state === 'connecting' || Boolean(reconnectingByConnId[conn.id]);
+                  const connState: ConnectionState =
+                    conn.state ?? (isTauriRuntime ? 'closed' : 'ready');
+                  const isConnecting =
+                    connState === 'connecting' || Boolean(reconnectingByConnId[conn.id]);
+                  const isClosed = connState === 'closed' && !isConnecting;
+                  const isDegraded = connState === 'degraded' && !isConnecting;
+                  const isDisconnected = isClosed || isDegraded;
+                  const isCollapsed = isClosed || (Boolean(collapsedConns[conn.id]) && !q);
 
                   return (
                     <div key={`${keyPrefix}-${conn.id}`} className="rv-tree-group">
                       <div
-                        className={`rv-tree-conn-row ${activeConn?.id === conn.id ? 'is-active' : ''} ${isDegraded ? 'is-degraded' : ''}`}
+                        className={`rv-tree-conn-row ${activeConn?.id === conn.id ? 'is-active' : ''} ${isDisconnected ? 'is-degraded' : ''}`}
                         onClick={() => {
                           selectConnection(conn.id);
+                          if (isClosed) return;
                           setCollapsedConns((prev) => ({ ...prev, [conn.id]: !prev[conn.id] }));
                           if (!snap && !isDegraded && !isConnecting) {
                             void refreshSchemaForConn(conn.id, connGen, true);
+                          }
+                        }}
+                        onDoubleClick={() => {
+                          if (isDisconnected && !isConnecting) {
+                            void handleReconnect(conn);
                           }
                         }}
                         onContextMenu={(e) => {
@@ -3528,21 +3868,35 @@ function App() {
                             x: e.clientX,
                             y: e.clientY,
                             items: [
-                              isDegraded
+                              isDisconnected
                                 ? {
                                     id: 'conn-open',
                                     label: '打开连接',
+                                    disabled: isConnecting,
                                     onSelect: () => void handleReconnect(conn),
                                   }
                                 : {
                                     id: 'conn-close',
                                     label: '关闭连接',
-                                    disabled: conn.id === 'sqlite-default',
+                                    disabled: isConnecting,
                                     onSelect: () => {
                                       void closeConnection({ connId: conn.id, generation: connGen })
                                         .then(() => {
                                           revokeConnectionCapability(conn.id, '连接已关闭');
-                                          registerConnection({ ...conn, state: 'closed' }, connGen + 1);
+                                          registerConnection(
+                                            { ...conn, state: 'closed', lastError: null },
+                                            connGen + 1,
+                                          );
+                                          setSchemasByConnId((prev) => {
+                                            if (!prev[conn.id]) return prev;
+                                            const next = { ...prev };
+                                            delete next[conn.id];
+                                            return next;
+                                          });
+                                          setCollapsedConns((prev) => ({
+                                            ...prev,
+                                            [conn.id]: true,
+                                          }));
                                           toast.info(`已关闭连接 ${conn.name}`);
                                         })
                                         .catch((err) => toast.error(`关闭失败: ${formatIpcError(err)}`));
@@ -3551,7 +3905,7 @@ function App() {
                               {
                                 id: 'conn-switch-catalog',
                                 label: '切换数据库 / Schema...',
-                                disabled: isDegraded || conn.engine === 'sqlite',
+                                disabled: isDisconnected || isConnecting || conn.engine === 'sqlite',
                                 onSelect: () => void handleOpenSwitchCatalog(conn, connGen),
                               },
                               { id: 'sep-conn-1', label: '', separator: true },
@@ -3592,19 +3946,20 @@ function App() {
                               {
                                 id: 'conn-new-table',
                                 label: '新建表',
-                                disabled: isDegraded,
+                                disabled: isDisconnected || isConnecting,
                                 onSelect: () => openCreateTableTab(conn.id, conn.name),
                               },
                               {
                                 id: 'conn-new-query',
                                 label: '新建查询',
-                                disabled: isDegraded,
+                                disabled: isDisconnected || isConnecting,
                                 onSelect: () => openNewSqlTab(conn.id),
                               },
                               { id: 'sep-conn-3', label: '', separator: true },
                               {
                                 id: 'conn-ping',
                                 label: '测试连接 (Ping)',
+                                disabled: isDisconnected || isConnecting,
                                 onSelect: () => {
                                   void pingConnection({ connId: conn.id, generation: connGen })
                                     .then((p) => {
@@ -3615,11 +3970,16 @@ function App() {
                                     .catch((err) => toast.error(`Ping 失败: ${formatIpcError(err)}`));
                                 },
                               },
-                              {
-                                id: 'conn-reconnect',
-                                label: '重载 / 重新连接',
-                                onSelect: () => void handleReconnect(conn),
-                              },
+                              ...(!isClosed
+                                ? [
+                                    {
+                                      id: 'conn-reconnect',
+                                      label: '重载 / 重新连接',
+                                      disabled: isConnecting,
+                                      onSelect: () => void handleReconnect(conn),
+                                    },
+                                  ]
+                                : []),
                               { id: 'sep-conn-4', label: '', separator: true },
                               {
                                 id: 'conn-fav',
@@ -3647,7 +4007,7 @@ function App() {
                               {
                                 id: 'conn-refresh',
                                 label: '刷新',
-                                disabled: isDegraded,
+                                disabled: isDisconnected || isConnecting,
                                 onSelect: () => void refreshSchemaForConn(conn.id, connGen, false),
                               },
                             ],
@@ -3659,7 +4019,7 @@ function App() {
                         </span>
                         <span
                           className={`rv-tree-node-icon ${
-                            isDegraded
+                            isDisconnected
                               ? 'is-degraded'
                               : conn.environment === 'PROD'
                                 ? 'is-prod'
@@ -3668,7 +4028,14 @@ function App() {
                         >
                           <IconDatabase size={14} />
                         </span>
-                        <span className="rv-truncate" title={`${conn.name} · ${conn.database}${conn.defaultSchema ? ` (${conn.defaultSchema})` : ''}`}>
+                        <span
+                          className="rv-truncate"
+                          title={
+                            isClosed
+                              ? `${conn.name} · 未连接（双击或右键打开连接）`
+                              : `${conn.name} · ${conn.database}${conn.defaultSchema ? ` (${conn.defaultSchema})` : ''}`
+                          }
+                        >
                           {conn.name}
                         </span>
                         {conn.environment === 'PROD' && (
@@ -3676,6 +4043,9 @@ function App() {
                         )}
                         {isDegraded && (
                           <span className="rv-conn-state-badge is-degraded mono">离线</span>
+                        )}
+                        {isClosed && (
+                          <span className="rv-conn-state-badge is-closed mono">未连接</span>
                         )}
                         {isConnecting && (
                           <span className="rv-conn-state-badge is-connecting mono">连接中</span>
@@ -3700,14 +4070,27 @@ function App() {
                           <button
                             type="button"
                             className="rv-icon-btn-xs"
-                            title={isDegraded ? '重试重连' : '刷新表结构'}
+                            disabled={isConnecting}
+                            title={
+                              isClosed
+                                ? '打开连接'
+                                : isDegraded
+                                  ? '重试重连'
+                                  : '刷新表结构'
+                            }
                             onClick={() =>
-                              isDegraded
+                              isDisconnected
                                 ? void handleReconnect(conn)
                                 : void refreshSchemaForConn(conn.id, connGen, false)
                             }
                           >
-                            <IconRefresh size={11} />
+                            {isClosed ? (
+                              <IconPlay size={11} />
+                            ) : isDegraded ? (
+                              <IconRotateCcw size={11} />
+                            ) : (
+                              <IconRefresh size={11} />
+                            )}
                           </button>
                         </span>
                       </div>
@@ -3771,7 +4154,7 @@ function App() {
                             </div>
                           ) : (
                             <div className="rv-muted" style={{ padding: '4px 24px', fontSize: 11 }}>
-                              正在加载结构...
+                              {isConnecting ? '正在连接...' : '正在加载结构...'}
                             </div>
                           )
                         ) : (() => {
@@ -4667,7 +5050,11 @@ function App() {
                     className="rv-icon-btn-xs"
                     title="刷新当前连接对象"
                     onClick={() => {
-                      if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, false);
+                      if (activeConn && activeConnState === 'ready') {
+                        void refreshSchemaForConn(activeConn.id, activeGen, false);
+                      } else if (activeConn) {
+                        toast.info(`连接「${activeConn.name}」尚未打开，请先双击或右键打开连接`);
+                      }
                     }}
                   >
                     <IconRefresh size={12} />
@@ -4949,121 +5336,416 @@ function App() {
           )}
         </aside>
 
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整左侧边栏宽度"
+          aria-valuemin={LEFT_SIDEBAR_MIN}
+          aria-valuemax={SIDEBAR_MAX}
+          aria-valuenow={leftSidebarWidth}
+          tabIndex={0}
+          title="左右拖拽调整侧边栏宽度（双击恢复默认）"
+          className={`rv-pane-resizer ${resizingPane === 'left' ? 'is-dragging' : ''}`}
+          onMouseDown={(e) => startSidebarResize('left', e)}
+          onDoubleClick={() => resetSidebarWidth('left')}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+              e.preventDefault();
+              const delta = e.key === 'ArrowRight' ? 12 : -12;
+              setLeftSidebarWidth((prev) => {
+                const next = clampSidebarWidth(prev + delta, LEFT_SIDEBAR_MIN, LEFT_SIDEBAR_DEFAULT);
+                try {
+                  window.localStorage.setItem(LEFT_SIDEBAR_STORAGE_KEY, String(next));
+                } catch {}
+                return next;
+              });
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              resetSidebarWidth('left');
+            }
+          }}
+        />
+
         {/* Main Workspace */}
         <main className="rv-workspace">
-          <div
-            ref={tabbarRef}
-            className="rv-tabbar"
-            role="tablist"
-            onContextMenu={(e) => {
-              e.preventDefault();
-            }}
-          >
-            {tabs.map((tab, tabIndex) => {
-              const isActive = activeTab?.id === tab.id;
-              const isDirty = (dirtyTabs[tab.id] ?? 0) > 0;
-              const tabConn = connectionsById[tab.connId];
-              const isProdTab = tabConn?.environment === 'PROD';
-              return (
+          {(() => {
+            const distinctTabConnIds = new Set(tabs.map((t) => t.connId));
+            const hasMultiConnTabs = distinctTabConnIds.size > 1;
+            const renderTabIcon = (kind: TabView['kind']) =>
+              kind === 'grid' ? (
+                <IconTable size={12} />
+              ) : kind === 'sql' ? (
+                <IconTerminal size={12} />
+              ) : kind === 'schema' ? (
+                <IconColumns size={12} />
+              ) : kind === 'object' ? (
+                <IconFileCode size={12} />
+              ) : kind === 'er' ? (
+                <IconShare2 size={12} />
+              ) : kind === 'diff' ? (
+                <IconGitCompare size={12} />
+              ) : kind === 'redis' ? (
+                <IconLayers size={12} />
+              ) : (
+                <IconActivity size={12} />
+              );
+
+            return (
+              <div className="rv-tabbar-wrap">
                 <div
-                  key={tab.id}
-                  data-tab-id={tab.id}
-                  role="tab"
-                  aria-selected={isActive}
-                  className={`rv-tab ${isActive ? 'is-active' : ''} ${isProdTab ? 'is-prod-tab' : ''}`}
-                  onClick={() => setActiveTab(tab.id)}
+                  ref={tabbarRef}
+                  className="rv-tabbar"
+                  role="tablist"
+                  onWheel={(e) => {
+                    const el = tabbarRef.current;
+                    if (!el || el.scrollWidth <= el.clientWidth) return;
+                    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                      el.scrollLeft += e.deltaY;
+                    }
+                  }}
+                  onDoubleClick={(e) => {
+                    if (e.target === e.currentTarget) {
+                      openNewSqlTab();
+                    }
+                  }}
                   onContextMenu={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     e.preventDefault();
-                    e.stopPropagation();
-                    const canCloseOthers = tabs.length > 1;
-                    const canCloseRight = tabIndex < tabs.length - 1;
-                    const canCloseLeft = tabIndex > 0;
                     setExplorerMenu({
                       x: e.clientX,
                       y: e.clientY,
                       items: [
                         {
-                          id: 'tab-close-current',
-                          label: '关闭当前标签页',
-                          shortcut: isActive ? 'Ctrl+W' : undefined,
-                          onSelect: () => requestCloseTab(tab.id),
+                          id: 'tabbar-new-sql',
+                          label: '新建 SQL 查询',
+                          shortcut: 'Ctrl+T',
+                          onSelect: () => openNewSqlTab(),
                         },
-                        { id: 'sep-tab-1', label: '', separator: true },
+                        { id: 'sep-tabbar-1', label: '', separator: true },
                         {
-                          id: 'tab-close-others',
-                          label: '关闭其他标签页',
-                          disabled: !canCloseOthers,
-                          onSelect: () => void requestBatchCloseTabs(tab.id, 'other'),
-                        },
-                        {
-                          id: 'tab-close-right',
-                          label: '关闭右侧标签页',
-                          disabled: !canCloseRight,
-                          onSelect: () => void requestBatchCloseTabs(tab.id, 'right'),
-                        },
-                        {
-                          id: 'tab-close-left',
-                          label: '关闭左侧标签页',
-                          disabled: !canCloseLeft,
-                          onSelect: () => void requestBatchCloseTabs(tab.id, 'left'),
-                        },
-                        { id: 'sep-tab-2', label: '', separator: true },
-                        {
-                          id: 'tab-close-all',
+                          id: 'tabbar-close-all',
                           label: '关闭全部标签页',
                           danger: true,
                           disabled: tabs.length === 0,
-                          onSelect: () => void requestBatchCloseTabs(tab.id, 'all'),
+                          onSelect: () => {
+                            if (activeTab) void requestBatchCloseTabs(activeTab.id, 'all');
+                          },
                         },
                       ],
                     });
                   }}
                 >
-                  <span style={{ color: 'var(--text-muted)', display: 'inline-flex', flexShrink: 0 }}>
-                    {tab.kind === 'grid' ? (
-                      <IconTable size={12} />
-                    ) : tab.kind === 'sql' ? (
-                      <IconTerminal size={12} />
-                    ) : tab.kind === 'schema' ? (
-                      <IconColumns size={12} />
-                    ) : tab.kind === 'object' ? (
-                      <IconFileCode size={12} />
-                    ) : tab.kind === 'er' ? (
-                      <IconShare2 size={12} />
-                    ) : tab.kind === 'diff' ? (
-                      <IconGitCompare size={12} />
-                    ) : tab.kind === 'redis' ? (
-                      <IconLayers size={12} />
-                    ) : (
-                      <IconActivity size={12} />
-                    )}
-                  </span>
-                  <span className="rv-truncate">{tab.title}</span>
-                  {isDirty && <span className="rv-tab-dirty-dot" title="存在未提交暂存变更" />}
+                  {tabs.map((tab, tabIndex) => {
+                    const isActive = activeTab?.id === tab.id;
+                    const isDirty = (dirtyTabs[tab.id] ?? 0) > 0;
+                    const tabConn = connectionsById[tab.connId];
+                    const tabConnState: ConnectionState =
+                      tabConn?.state ?? (isTauriRuntime ? 'closed' : 'ready');
+                    const isDisconnectedTab =
+                      tabConnState === 'closed' || tabConnState === 'degraded';
+                    const isProdTab = tabConn?.environment === 'PROD';
+                    const connDisplayName = tabConn?.name ?? tab.connId;
+                    const showConnTag =
+                      Boolean(tabConn) &&
+                      (hasMultiConnTabs || isProdTab) &&
+                      !tab.title.toLowerCase().includes(connDisplayName.toLowerCase());
+                    const tabTooltip = tabConn
+                      ? `${tab.title} · ${tabConn.name}${tabConn.database ? ` (${tabConn.database})` : ''} · ${tabConn.environment}${
+                          tabConnState === 'closed'
+                            ? ' · 未连接'
+                            : tabConnState === 'degraded'
+                              ? ' · 离线'
+                              : tabConnState === 'connecting'
+                                ? ' · 连接中'
+                                : ''
+                        }`
+                      : tab.title;
+                    const isDragBefore =
+                      dragOverTab?.id === tab.id && dragOverTab.edge === 'before';
+                    const isDragAfter =
+                      dragOverTab?.id === tab.id && dragOverTab.edge === 'after';
+
+                    return (
+                      <div
+                        key={tab.id}
+                        data-tab-id={tab.id}
+                        role="tab"
+                        aria-selected={isActive}
+                        title={tabTooltip}
+                        draggable
+                        className={[
+                          'rv-tab',
+                          isActive ? 'is-active' : '',
+                          isProdTab ? 'is-prod-tab' : '',
+                          isDirty ? 'is-dirty' : '',
+                          isDisconnectedTab ? 'is-disconnected' : '',
+                          draggingTabId === tab.id ? 'is-dragging' : '',
+                          isDragBefore ? 'is-drag-over-before' : '',
+                          isDragAfter ? 'is-drag-over-after' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' ')}
+                        onClick={() => setActiveTab(tab.id)}
+                        onMouseDown={(e) => {
+                          if (e.button === 1) {
+                            e.preventDefault();
+                            requestCloseTab(tab.id);
+                          }
+                        }}
+                        onDragStart={(e) => {
+                          setDraggingTabId(tab.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', tab.id);
+                        }}
+                        onDragOver={(e) => {
+                          if (!draggingTabId || draggingTabId === tab.id) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const edge: 'before' | 'after' =
+                            e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+                          setDragOverTab((prev) =>
+                            prev && prev.id === tab.id && prev.edge === edge
+                              ? prev
+                              : { id: tab.id, edge },
+                          );
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const srcId = draggingTabId || e.dataTransfer.getData('text/plain');
+                          if (srcId && srcId !== tab.id) {
+                            const fromIdx = tabs.findIndex((t) => t.id === srcId);
+                            const baseToIdx = tabs.findIndex((t) => t.id === tab.id);
+                            if (fromIdx !== -1 && baseToIdx !== -1) {
+                              let targetIdx =
+                                dragOverTab?.edge === 'after' ? baseToIdx + 1 : baseToIdx;
+                              if (fromIdx < targetIdx) targetIdx -= 1;
+                              reorderTab(fromIdx, Math.max(0, Math.min(targetIdx, tabs.length - 1)));
+                            }
+                          }
+                          setDraggingTabId(null);
+                          setDragOverTab(null);
+                        }}
+                        onDragEnd={() => {
+                          setDraggingTabId(null);
+                          setDragOverTab(null);
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const canCloseOthers = tabs.length > 1;
+                          const canCloseRight = tabIndex < tabs.length - 1;
+                          const canCloseLeft = tabIndex > 0;
+                          const canDuplicate = tab.kind === 'sql' || tab.kind === 'grid';
+                          setExplorerMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            items: [
+                              {
+                                id: 'tab-close-current',
+                                label: '关闭当前标签页',
+                                shortcut: isActive ? 'Ctrl+W' : undefined,
+                                onSelect: () => requestCloseTab(tab.id),
+                              },
+                              ...(canDuplicate
+                                ? [
+                                    {
+                                      id: 'tab-duplicate',
+                                      label: '复制标签页',
+                                      onSelect: () => {
+                                        openTab({
+                                          kind: tab.kind,
+                                          title: `${tab.title} (副本)`,
+                                          connId: tab.connId,
+                                          tableName: tab.tableName,
+                                          sqlText: tab.sqlText,
+                                        });
+                                      },
+                                    },
+                                  ]
+                                : []),
+                              { id: 'sep-tab-1', label: '', separator: true },
+                              {
+                                id: 'tab-close-others',
+                                label: '关闭其他标签页',
+                                disabled: !canCloseOthers,
+                                onSelect: () => void requestBatchCloseTabs(tab.id, 'other'),
+                              },
+                              {
+                                id: 'tab-close-right',
+                                label: '关闭右侧标签页',
+                                disabled: !canCloseRight,
+                                onSelect: () => void requestBatchCloseTabs(tab.id, 'right'),
+                              },
+                              {
+                                id: 'tab-close-left',
+                                label: '关闭左侧标签页',
+                                disabled: !canCloseLeft,
+                                onSelect: () => void requestBatchCloseTabs(tab.id, 'left'),
+                              },
+                              { id: 'sep-tab-2', label: '', separator: true },
+                              {
+                                id: 'tab-close-all',
+                                label: '关闭全部标签页',
+                                danger: true,
+                                disabled: tabs.length === 0,
+                                onSelect: () => void requestBatchCloseTabs(tab.id, 'all'),
+                              },
+                            ],
+                          });
+                        }}
+                      >
+                        <span className={`rv-tab-icon is-${tab.kind}`}>
+                          {renderTabIcon(tab.kind)}
+                        </span>
+                        <span className="rv-tab-title">{tab.title}</span>
+                        {showConnTag && (
+                          <span
+                            className={`rv-tab-conn-tag mono ${isProdTab ? 'is-prod' : ''}`}
+                          >
+                            {isProdTab ? 'PROD' : connDisplayName}
+                          </span>
+                        )}
+                        <span className="rv-tab-action-slot">
+                          {isDirty && (
+                            <span className="rv-tab-dirty-dot" title="存在未提交暂存变更" />
+                          )}
+                          <button
+                            type="button"
+                            className="rv-tab-close"
+                            aria-label={`关闭 ${tab.title}`}
+                            title="关闭标签页（中键也可关闭）"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              requestCloseTab(tab.id);
+                            }}
+                          >
+                            <IconX size={11} />
+                          </button>
+                        </span>
+                      </div>
+                    );
+                  })}
                   <button
                     type="button"
-                    className="rv-tab-close"
-                    aria-label={`关闭 ${tab.title}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      requestCloseTab(tab.id);
-                    }}
+                    className="rv-tab-add-btn"
+                    onClick={() => openNewSqlTab()}
+                    title="新建 SQL 查询标签页 (Ctrl+T)"
+                    aria-label="新建标签页"
                   >
-                    <IconX size={11} />
+                    <IconPlus size={13} />
                   </button>
                 </div>
-              );
-            })}
-            <button
-              type="button"
-              className="rv-tab-add-btn"
-              onClick={() => openNewSqlTab()}
-              title="新建 SQL 查询标签页 (Ctrl+T)"
-              aria-label="新建标签页"
-            >
-              <IconPlus size={13} />
-            </button>
-          </div>
+
+                {tabs.length > 0 && (
+                  <div className="rv-tabbar-end" ref={tabListPopoverRef}>
+                    <button
+                      type="button"
+                      className={`rv-tab-list-btn mono ${tabListOpen ? 'is-open' : ''}`}
+                      title="查看全部打开的标签页"
+                      aria-label="打开的标签页列表"
+                      aria-expanded={tabListOpen}
+                      onClick={() => setTabListOpen((v) => !v)}
+                    >
+                      <span>{tabs.length}</span>
+                      <IconChevronDown size={11} />
+                    </button>
+
+                    {tabListOpen && (
+                      <div className="rv-tab-popover" role="menu">
+                        <div className="rv-tab-popover-header">
+                          <span>已打开标签页</span>
+                          <span className="mono">{tabs.length}</span>
+                        </div>
+                        <div className="rv-tab-popover-list">
+                          {tabs.map((tab) => {
+                            const isActive = activeTab?.id === tab.id;
+                            const isDirty = (dirtyTabs[tab.id] ?? 0) > 0;
+                            const tabConn = connectionsById[tab.connId];
+                            const tabConnState: ConnectionState =
+                              tabConn?.state ?? (isTauriRuntime ? 'closed' : 'ready');
+                            return (
+                              <div
+                                key={`pop-${tab.id}`}
+                                role="menuitem"
+                                className={`rv-tab-popover-item ${isActive ? 'is-active' : ''}`}
+                                onClick={() => {
+                                  setActiveTab(tab.id);
+                                  setTabListOpen(false);
+                                }}
+                              >
+                                <span className={`rv-tab-icon is-${tab.kind}`}>
+                                  {renderTabIcon(tab.kind)}
+                                </span>
+                                <div className="rv-tab-popover-meta">
+                                  <span className="rv-truncate">{tab.title}</span>
+                                  <span className="rv-tab-popover-sub mono rv-truncate">
+                                    <span>{tabConn?.name ?? tab.connId}</span>
+                                    {tabConnState === 'closed' && <span>· 未连接</span>}
+                                    {tabConnState === 'degraded' && <span>· 离线</span>}
+                                    {isDirty && <span>· 未提交</span>}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="rv-tab-popover-close"
+                                  aria-label={`关闭 ${tab.title}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    requestCloseTab(tab.id);
+                                  }}
+                                >
+                                  <IconX size={11} />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <div className="rv-tab-popover-footer">
+                          <button
+                            type="button"
+                            className="rv-tab-popover-action"
+                            onClick={() => {
+                              openNewSqlTab();
+                              setTabListOpen(false);
+                            }}
+                          >
+                            + 新建 SQL
+                          </button>
+                          <div style={{ display: 'inline-flex', gap: 2 }}>
+                            {tabs.length > 1 && activeTab && (
+                              <button
+                                type="button"
+                                className="rv-tab-popover-action"
+                                onClick={() => {
+                                  void requestBatchCloseTabs(activeTab.id, 'other');
+                                  setTabListOpen(false);
+                                }}
+                              >
+                                关闭其他
+                              </button>
+                            )}
+                            {activeTab && (
+                              <button
+                                type="button"
+                                className="rv-tab-popover-action is-danger"
+                                onClick={() => {
+                                  void requestBatchCloseTabs(activeTab.id, 'all');
+                                  setTabListOpen(false);
+                                }}
+                              >
+                                全部关闭
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="rv-pane">
             {!activeTab ? (
@@ -5086,6 +5768,8 @@ function App() {
                 key={activeTab.id}
                 tab={activeTab}
                 engine={activeConn?.engine ?? 'sqlite'}
+                connName={activeConn?.name}
+                connectionState={activeConnState}
                 generation={activeGen}
                 readOnly={effectiveReadOnly}
                 tableMeta={schemasByConnId[activeTab.connId]?.tables.find(
@@ -5094,6 +5778,9 @@ function App() {
                 capability={activeCap}
                 commitSignal={commitSignal}
                 onDirtyCountChange={handleDirtyCountChange}
+                onConnectConnection={
+                  activeConn ? () => void handleReconnect(activeConn) : undefined
+                }
                 onFkJump={(targetTable, targetColumn, value) => {
                   const eng = activeConn?.engine ?? 'sqlite';
                   const raw = 'text' in value ? value.text : '';
@@ -5133,7 +5820,10 @@ function App() {
                 connections={Object.values(connectionsById)}
                 generation={activeGen}
                 readOnly={effectiveReadOnly}
-                connectionState={activeConn?.state ?? 'ready'}
+                connectionState={activeConnState}
+                onConnectConnection={
+                  activeConn ? () => void handleReconnect(activeConn) : undefined
+                }
                 schemaSnapshot={activeConn ? schemasByConnId[activeConn.id] ?? null : null}
                 capabilityToken={activeCap?.token ?? null}
                 executeSignal={executeSignal}
@@ -5220,7 +5910,10 @@ function App() {
                     toast.error(`保存失败: ${formatIpcError(err)}`);
                   }
                 }}
-                onOpenAiAssistant={() => openModal('ai')}
+                onOpenAiAssistant={(prompt) => {
+                  setAiInitialPrompt(prompt ?? '');
+                  openModal('ai');
+                }}
                 onSchemaChanged={() => {
                   if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, true);
                 }}
@@ -5395,8 +6088,43 @@ function App() {
 
         {/* Right Navicat-style Inspector & SQL Snippets Panel */}
         {rightInspectorOpen && (
-          <RightInspectorPanel
-            activeTabKind={rightInspectorTab}
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整右侧边栏宽度"
+              aria-valuemin={RIGHT_SIDEBAR_MIN}
+              aria-valuemax={SIDEBAR_MAX}
+              aria-valuenow={rightSidebarWidth}
+              tabIndex={0}
+              title="左右拖拽调整右侧栏宽度（双击恢复默认）"
+              className={`rv-pane-resizer ${resizingPane === 'right' ? 'is-dragging' : ''}`}
+              onMouseDown={(e) => startSidebarResize('right', e)}
+              onDoubleClick={() => resetSidebarWidth('right')}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  const delta = e.key === 'ArrowLeft' ? 12 : -12;
+                  setRightSidebarWidth((prev) => {
+                    const next = clampSidebarWidth(
+                      prev + delta,
+                      RIGHT_SIDEBAR_MIN,
+                      RIGHT_SIDEBAR_DEFAULT,
+                    );
+                    try {
+                      window.localStorage.setItem(RIGHT_SIDEBAR_STORAGE_KEY, String(next));
+                    } catch {}
+                    return next;
+                  });
+                } else if (e.key === 'Home') {
+                  e.preventDefault();
+                  resetSidebarWidth('right');
+                }
+              }}
+            />
+            <RightInspectorPanel
+              width={rightSidebarWidth}
+              activeTabKind={rightInspectorTab}
             onChangeTabKind={setRightInspectorTab}
             onClose={() => setRightInspectorOpen(false)}
             activeConn={activeConn}
@@ -5440,49 +6168,159 @@ function App() {
               })
             }
           />
+          </>
         )}
       </div>
 
-      {/* Navicat-style Bottom Status Bar */}
+      {/* Clean Bottom Status Bar (internal UUID / pool generation logs tucked in connection popover & tooltip) */}
       <footer className="rv-statusbar mono">
-        <span className="rv-truncate" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-          <span>
-            代码补全就绪
-            {activeConn && schemasByConnId[activeConn.id]
-              ? `（${schemasByConnId[activeConn.id]!.tables.length} 表元数据已加载）`
-              : ''}
-          </span>
-          {activeConn && (
-            <button
-              type="button"
-              className="rv-status-refresh-link"
-              onClick={() => void refreshSchemaForConn(activeConn.id, activeGen, false)}
-            >
-              刷新
-            </button>
+        <div className="rv-statusbar-left">
+          {activeConn ? (
+            <div className="rv-status-conn-wrap">
+              <button
+                type="button"
+                className="rv-status-conn-btn"
+                onClick={() => setStatusConnPopoverOpen((v) => !v)}
+                title={[
+                  `连接: ${activeConn.name} (${activeConn.engine.toUpperCase()})`,
+                  `状态: ${
+                    activeConnState === 'connecting'
+                      ? '正在连接'
+                      : activeConnState === 'closed'
+                        ? '未连接'
+                        : activeConnState === 'degraded'
+                          ? '连接离线'
+                          : '已连接'
+                  }`,
+                  `连接 ID: ${activeConn.id}`,
+                  `连接代次: #${activeGen}`,
+                  lastSecurityNotice ? `内部日志: ${lastSecurityNotice}` : null,
+                ]
+                  .filter(Boolean)
+                  .join('\n')}
+              >
+                <span className={`rv-env-dot ${envClass}`} />
+                <span className="rv-status-conn-name">{activeConn.name}</span>
+                <span className="rv-status-sep">·</span>
+                <span>
+                  {activeConn.engine === 'mysql'
+                    ? 'MySQL'
+                    : activeConn.engine === 'postgres'
+                      ? 'PostgreSQL'
+                      : 'SQLite'}
+                </span>
+                <span className="rv-status-sep">·</span>
+                <span>{effectiveReadOnly ? '只读' : '可读写'}</span>
+                <span className="rv-status-sep">·</span>
+                <span
+                  className={
+                    activeConnState === 'ready'
+                      ? 'rv-kpi-ok'
+                      : activeConnState === 'degraded'
+                        ? 'rv-kpi-danger'
+                        : ''
+                  }
+                >
+                  {activeConnState === 'connecting'
+                    ? '连接中...'
+                    : activeConnState === 'closed'
+                      ? '未连接'
+                      : activeConnState === 'degraded'
+                        ? '已断开'
+                        : '已连接'}
+                </span>
+              </button>
+
+              {statusConnPopoverOpen && (
+                <div
+                  className="rv-status-conn-popover"
+                  role="dialog"
+                  aria-label="连接状态详情"
+                >
+                  <div className="rv-status-conn-pop-head">
+                    <strong>连接诊断信息</strong>
+                    <button
+                      type="button"
+                      className="rv-icon-btn-xs"
+                      onClick={() => setStatusConnPopoverOpen(false)}
+                      aria-label="关闭"
+                    >
+                      <IconX size={11} />
+                    </button>
+                  </div>
+                  <div className="rv-status-conn-pop-row">
+                    <span className="rv-muted">连接名称</span>
+                    <span>{activeConn.name}</span>
+                  </div>
+                  <div className="rv-status-conn-pop-row">
+                    <span className="rv-muted">连接 ID</span>
+                    <span className="mono">{activeConn.id}</span>
+                  </div>
+                  <div className="rv-status-conn-pop-row">
+                    <span className="rv-muted">连接代次</span>
+                    <span className="mono">#{activeGen}</span>
+                  </div>
+                  {schemasByConnId[activeConn.id] && (
+                    <div className="rv-status-conn-pop-row">
+                      <span className="rv-muted">已加载表元数据</span>
+                      <span className="mono">
+                        {schemasByConnId[activeConn.id]!.tables.length} 张表
+                      </span>
+                    </div>
+                  )}
+                  {lastSecurityNotice && (
+                    <div className="rv-status-conn-pop-row">
+                      <span className="rv-muted">最近事件</span>
+                      <span>{lastSecurityNotice}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <span>未选择连接</span>
           )}
-          {activeConn && (
+
+          {activeConn && activeConnState === 'ready' && schemasByConnId[activeConn.id] && (
             <>
-              <span style={{ opacity: 0.35 }}>|</span>
-              <span className={`rv-env-dot ${envClass}`} />
-              <span>{activeConn.name}</span>
-              <span style={{ opacity: 0.45 }}>·</span>
-              <span>{activeConn.engine.toUpperCase()}</span>
-              <span style={{ opacity: 0.45 }}>·</span>
-              <span>{effectiveReadOnly ? '只读保护' : '可读写'}</span>
+              <span className="rv-status-divider">|</span>
+              <span className="rv-muted">
+                补全就绪 · {schemasByConnId[activeConn.id]!.tables.length} 张表
+              </span>
             </>
           )}
-          {lastSecurityNotice ? ` · ${lastSecurityNotice}` : ''}
-        </span>
-        <span style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+
+          {activeConn &&
+            (activeConnState === 'ready' ? (
+              <button
+                type="button"
+                className="rv-status-refresh-link"
+                onClick={() => void refreshSchemaForConn(activeConn.id, activeGen, false)}
+                title="刷新当前连接表/列元数据"
+              >
+                刷新
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="rv-status-refresh-link"
+                disabled={activeConnState === 'connecting'}
+                onClick={() => void handleReconnect(activeConn)}
+              >
+                {activeConnState === 'connecting' ? '连接中...' : '打开连接'}
+              </button>
+            ))}
+        </div>
+
+        <div className="rv-statusbar-right">
           {activeTab && activeTab.result.rows.length > 0 && (
             <span>{activeTab.result.rows.length.toLocaleString()} 行</span>
           )}
           {activeTab && activeTab.result.elapsedMs > 0 && (
-            <span>{activeTab.result.elapsedMs} ms</span>
+            <span>{formatElapsedMs(activeTab.result.elapsedMs)}</span>
           )}
-          <span>{activeTask?.status === 'Running' ? '查询执行中...' : '就绪'}</span>
-        </span>
+          <span>{activeTask?.status === 'Running' ? '执行中...' : '就绪'}</span>
+        </div>
       </footer>
 
       {pendingCloseTabId && (() => {
@@ -6172,8 +7010,21 @@ function App() {
         <AiAssistantModal
           connId={activeConn.id}
           connName={activeConn.name}
+          connectionState={activeConnState}
           generation={activeGen}
           availableTables={activeConnTables}
+          initialQuestion={aiInitialPrompt}
+          canInsertIntoActiveEditor={activeTab?.kind === 'sql'}
+          onConnectConnection={() => void handleReconnect(activeConn)}
+          onOpenAiSettings={() => openSettingsModal('ai')}
+          onInsertIntoActiveEditor={(sql) => {
+            if (activeTab?.kind === 'sql') {
+              const prev = activeTab.sqlText.trimEnd();
+              const nextSql = prev ? `${prev}\n\n${sql}` : sql;
+              updateTabSql(activeTab.id, nextSql);
+              toast.success('已插入到当前 SQL 编辑器');
+            }
+          }}
           onInsertSql={(sql) =>
             openTab({
               kind: 'sql',
@@ -6182,6 +7033,29 @@ function App() {
               sqlText: sql,
             })
           }
+          onClose={() => {
+            setAiInitialPrompt('');
+            closeTopModal();
+          }}
+        />
+      )}
+
+      {showSettingsModal && (
+        <SettingsModal
+          initialSection={settingsInitialSection}
+          onOpenOpsSubView={(subView) => {
+            setOpsInitialSubView(subView);
+            openTab({
+              kind: 'ops',
+              title: `运维中心 · ${activeConn?.name ?? 'SQLite'}`,
+              connId: activeConn?.id ?? 'sqlite-default',
+            });
+          }}
+          onResetUiLayout={() => {
+            resetSidebarWidth('left');
+            resetSidebarWidth('right');
+            setRightInspectorOpen(true);
+          }}
           onClose={closeTopModal}
         />
       )}
@@ -6217,12 +7091,16 @@ function App() {
           onSelectConnection={(connId) => {
             selectConnection(connId);
             const g = generationById[connId] ?? 1;
-            if (!schemasByConnId[connId]) void refreshSchemaForConn(connId, g, true);
+            const target = connectionsById[connId];
+            const targetState = target?.state ?? (isTauriRuntime ? 'closed' : 'ready');
+            if (!schemasByConnId[connId] && targetState === 'ready') {
+              void refreshSchemaForConn(connId, g, true);
+            }
           }}
           onNewSqlTab={() => openNewSqlTab()}
           onNewConnection={openCreateConnectionModal}
           onOpenTransfer={() => openModal('export')}
-          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onToggleTheme={handleToggleQuickTheme}
           onUnlockOrRelockProd={() => {
             if (isProdUnlocked) {
               handleRelockProd();
@@ -6231,7 +7109,11 @@ function App() {
             }
           }}
           onRefreshSchema={() => {
-            if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, false);
+            if (activeConn && activeConnState === 'ready') {
+              void refreshSchemaForConn(activeConn.id, activeGen, false);
+            } else if (activeConn) {
+              toast.info(`连接「${activeConn.name}」尚未打开，请先手动打开连接`);
+            }
           }}
           onOpenErDiagram={() =>
             openTab({
@@ -6262,6 +7144,8 @@ function App() {
               connId: activeConn?.id ?? 'sqlite-default',
             })
           }
+          onOpenSettings={() => openSettingsModal('appearance')}
+          onCheckUpdates={() => openSettingsModal('updates')}
           onOpenSpikePanel={() =>
             openTab({
               kind: 'spike1',

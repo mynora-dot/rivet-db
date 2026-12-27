@@ -1,5 +1,6 @@
 import React, { useEffect, useImperativeHandle, useRef } from 'react';
 import {
+  acceptCompletion,
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
@@ -43,14 +44,24 @@ import {
   rectangularSelection,
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
-import type { SchemaSnapshotDto, SqlDiagnosticDto } from '../ipc/query_v1';
-import { createSchemaCompletionSource, type SqlEngineKind } from './completion';
+import type {
+  AiInlineCompleteResponseDto,
+  AiInlineCompletionModeDto,
+  SchemaSnapshotDto,
+  SqlDiagnosticDto,
+} from '../ipc/query_v1';
+import { useSettingsStore } from '../store/settings';
+import { createSchemaCompletionSource, extractTableAliases, type SqlEngineKind } from './completion';
 import {
   findCurrentStatementRange,
   toggleSqlLineComments,
   transformSqlTextCase,
   type SqlStatementRange,
 } from './editor';
+import {
+  createInlineGhostTextExtension,
+  setGhostTextEffect,
+} from './inlineGhostText';
 
 export interface SqlEditorHandle {
   openFindReplace: () => void;
@@ -59,6 +70,7 @@ export interface SqlEditorHandle {
   getCurrentStatement: () => SqlStatementRange | null;
   selectCurrentStatement: () => boolean;
   triggerCompletion: () => void;
+  triggerAiCompletion: () => void;
   hasSelection: () => boolean;
   canUndo: () => boolean;
   canRedo: () => boolean;
@@ -79,6 +91,12 @@ export interface SqlEditorProps {
   schemaSnapshot?: SchemaSnapshotDto | null;
   diagnostics?: SqlDiagnosticDto[];
   placeholder?: string;
+  aiInlineMode?: AiInlineCompletionModeDto;
+  onRequestAiInlineComplete?: (input: {
+    prefixSql: string;
+    suffixSql: string;
+    activeTables: string[];
+  }) => Promise<AiInlineCompleteResponseDto | null>;
   onChange: (nextValue: string) => void;
   onSelectionChange?: (selectedText: string) => void;
   onRunShortcut?: () => void;
@@ -220,7 +238,9 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
       engine,
       schemaSnapshot = null,
       diagnostics = [],
-      placeholder = '输入 SQL（支持多语句只读执行、Schema 自动补全、Ctrl+F 查找替换、Ctrl+Enter 执行）...',
+      placeholder = '输入 SQL（支持多条查询或批量写入、Schema 智能补全、Alt+\\ AI 幽灵续写、Ctrl+Enter 执行）...',
+      aiInlineMode = 'manual',
+      onRequestAiInlineComplete,
       onChange,
       onSelectionChange,
       onRunShortcut,
@@ -232,6 +252,14 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
     const viewRef = useRef<EditorView | null>(null);
     const langCompartmentRef = useRef(new Compartment());
     const lintCompartmentRef = useRef(new Compartment());
+    const prefsCompartmentRef = useRef(new Compartment());
+    const completionCompartmentRef = useRef(new Compartment());
+
+    const editorFontSize = useSettingsStore((s) => s.settings.editorFontSize);
+    const editorLineHeight = useSettingsStore((s) => s.settings.editorLineHeight);
+    const editorTabSize = useSettingsStore((s) => s.settings.editorTabSize);
+    const editorWordWrap = useSettingsStore((s) => s.settings.editorWordWrap);
+    const editorAutocomplete = useSettingsStore((s) => s.settings.editorAutocomplete);
 
     const snapshotRef = useRef<SchemaSnapshotDto | null | undefined>(schemaSnapshot);
     const engineRef = useRef<SqlEngineKind>(engine);
@@ -239,6 +267,10 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
     const onChangeRef = useRef(onChange);
     const onSelectionRef = useRef(onSelectionChange);
     const onRunRef = useRef(onRunShortcut);
+    const aiInlineModeRef = useRef<AiInlineCompletionModeDto>(aiInlineMode);
+    const onAiInlineRef = useRef(onRequestAiInlineComplete);
+    const aiSeqRef = useRef(0);
+    const aiDebounceTimerRef = useRef<number | null>(null);
 
     snapshotRef.current = schemaSnapshot;
     engineRef.current = engine;
@@ -246,6 +278,49 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
     onChangeRef.current = onChange;
     onSelectionRef.current = onSelectionChange;
     onRunRef.current = onRunShortcut;
+    aiInlineModeRef.current = aiInlineMode;
+    onAiInlineRef.current = onRequestAiInlineComplete;
+
+    const requestGhostCompletion = () => {
+      const view = viewRef.current;
+      const fetcher = onAiInlineRef.current;
+      if (!view || !fetcher) return;
+      const sel = view.state.selection.main;
+      if (!sel.empty) return;
+
+      const docText = view.state.doc.toString();
+      const cursorPos = sel.head;
+      const range = findCurrentStatementRange(docText, cursorPos);
+      const stmtFrom = range && cursorPos >= range.from && cursorPos <= range.to ? range.from : Math.max(0, docText.slice(0, cursorPos).lastIndexOf(';') + 1);
+      const stmtTo = range && cursorPos >= range.from && cursorPos <= range.to ? range.to : docText.length;
+
+      const prefixSql = docText.slice(stmtFrom, cursorPos);
+      const suffixSql = docText.slice(cursorPos, stmtTo);
+      if (prefixSql.trim().length < 2) return;
+
+      const aliases = extractTableAliases(docText.slice(stmtFrom, stmtTo));
+      const activeTables = Array.from(new Set(Object.values(aliases)));
+
+      const seq = ++aiSeqRef.current;
+      void fetcher({ prefixSql, suffixSql, activeTables })
+        .then((res) => {
+          if (seq !== aiSeqRef.current) return;
+          const liveView = viewRef.current;
+          if (!liveView) return;
+          if (liveView.state.selection.main.head !== cursorPos) return;
+          if (!res || !res.completionText) return;
+          liveView.dispatch({
+            effects: setGhostTextEffect.of({
+              pos: cursorPos,
+              text: res.completionText,
+              label: res.modelUsed || 'AI',
+            }),
+          });
+        })
+        .catch(() => {
+          // Errors are surfaced by caller toast on manual trigger; stay quiet on auto
+        });
+    };
 
     useImperativeHandle(ref, () => ({
       openFindReplace: () => {
@@ -290,6 +365,12 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
         if (!view) return;
         view.focus();
         startCompletion(view);
+      },
+      triggerAiCompletion: () => {
+        const view = viewRef.current;
+        if (!view) return;
+        view.focus();
+        requestGhostCompletion();
       },
       hasSelection: () => {
         const view = viewRef.current;
@@ -445,6 +526,20 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
       return diagnosticsRef.current.length > 0 ? [lintGutter(), lintPlugin] : [lintPlugin];
     };
 
+    const buildEditorPrefsExtension = (
+      fontSize: number,
+      lineHeight: number,
+      tabSize: number,
+      wordWrap: boolean,
+    ) => [
+      EditorState.tabSize.of(tabSize),
+      EditorView.theme({
+        '&': { fontSize: `${fontSize}px` },
+        '.cm-scroller': { lineHeight: String(lineHeight) },
+      }),
+      ...(wordWrap ? [EditorView.lineWrapping] : []),
+    ];
+
     useEffect(() => {
       const host = hostRef.current;
       if (!host) return;
@@ -473,14 +568,29 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
           search({ top: true }),
           lintCompartmentRef.current.of(buildLintExtension()),
           langCompartmentRef.current.of(sqlLang({ dialect: dialectForEngine(engine) })),
-          autocompletion({
-            override: [completionSource],
-            activateOnTyping: true,
-            maxRenderedOptions: 40,
-          }),
+          completionCompartmentRef.current.of(
+            autocompletion({
+              override: [completionSource],
+              activateOnTyping: editorAutocomplete,
+              maxRenderedOptions: 40,
+            }),
+          ),
           syntaxHighlighting(rivetHighlightStyle),
           syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
           rivetEditorTheme,
+          createInlineGhostTextExtension(() => {
+            if (aiInlineModeRef.current !== 'off') {
+              requestGhostCompletion();
+            }
+          }),
+          prefsCompartmentRef.current.of(
+            buildEditorPrefsExtension(
+              editorFontSize,
+              editorLineHeight,
+              editorTabSize,
+              editorWordWrap,
+            ),
+          ),
           cmPlaceholder(placeholder),
           EditorView.contentAttributes.of({
             'data-rivet-sql-editor': 'true',
@@ -504,11 +614,22 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
             ...historyKeymap,
             ...foldKeymap,
             ...completionKeymap,
+            { key: 'Tab', run: acceptCompletion },
             indentWithTab,
           ]),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
-              onChangeRef.current(update.state.doc.toString());
+              const nextDoc = update.state.doc.toString();
+              onChangeRef.current(nextDoc);
+              if (aiDebounceTimerRef.current !== null) {
+                window.clearTimeout(aiDebounceTimerRef.current);
+                aiDebounceTimerRef.current = null;
+              }
+              if (aiInlineModeRef.current === 'auto' && onAiInlineRef.current) {
+                aiDebounceTimerRef.current = window.setTimeout(() => {
+                  requestGhostCompletion();
+                }, 750);
+              }
             }
             if (update.selectionSet || update.docChanged) {
               const sel = update.state.selection.main;
@@ -525,6 +646,10 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
       viewRef.current = view;
 
       return () => {
+        if (aiDebounceTimerRef.current !== null) {
+          window.clearTimeout(aiDebounceTimerRef.current);
+          aiDebounceTimerRef.current = null;
+        }
         view.destroy();
         viewRef.current = null;
       };
@@ -563,6 +688,40 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
         effects: lintCompartmentRef.current.reconfigure(buildLintExtension()),
       });
     }, [diagnostics]);
+
+    // Apply live editor preferences from SettingsModal without recreating the editor
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: prefsCompartmentRef.current.reconfigure(
+          buildEditorPrefsExtension(
+            editorFontSize,
+            editorLineHeight,
+            editorTabSize,
+            editorWordWrap,
+          ),
+        ),
+      });
+    }, [editorFontSize, editorLineHeight, editorTabSize, editorWordWrap]);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      const completionSource = createSchemaCompletionSource(
+        () => snapshotRef.current,
+        () => engineRef.current,
+      );
+      view.dispatch({
+        effects: completionCompartmentRef.current.reconfigure(
+          autocompletion({
+            override: [completionSource],
+            activateOnTyping: editorAutocomplete,
+            maxRenderedOptions: 40,
+          }),
+        ),
+      });
+    }, [editorAutocomplete]);
 
     return <div ref={hostRef} className="rv-cm-host" onContextMenu={onContextMenu} />;
   },

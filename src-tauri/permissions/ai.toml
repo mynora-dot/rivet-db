@@ -14,3 +14,28 @@ commands.allow = ["ai_config_save"]
 identifier = "allow-ai-generate-sql"
 description = "Allow generating SQL via Schema-Only prompt allowlist with mandatory Rust SQL Guard verification"
 commands.allow = ["ai_generate_sql"]
+
+[[permission]]
+identifier = "allow-ai-profile-select"
+description = "Allow switching the active AI model profile stored in rivet_meta.db"
+commands.allow = ["ai_profile_select"]
+
+[[permission]]
+identifier = "allow-ai-profile-delete"
+description = "Allow deleting a non-active or secondary AI model profile and removing its OS Keyring credential"
+commands.allow = ["ai_profile_delete"]
+
+[[permission]]
+identifier = "allow-ai-test-connection"
+description = "Allow probing an AI provider endpoint from Rust to verify connectivity, auth, and TLS"
+commands.allow = ["ai_test_connection"]
+
+[[permission]]
+identifier = "allow-ai-list-models"
+description = "Allow fetching available model IDs from the configured OpenAI-compatible or Ollama endpoint"
+commands.allow = ["ai_list_models"]
+
+[[permission]]
+identifier = "allow-ai-inline-complete"
+description = "Allow requesting Schema-Only inline SQL ghost-text completions with Rust SQL Guard checking"
+commands.allow = ["ai_inline_complete"]

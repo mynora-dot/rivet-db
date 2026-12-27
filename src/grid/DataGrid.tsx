@@ -48,7 +48,8 @@ import {
   type PageSize,
   type SortDirection,
 } from './keyset';
-import { formatEnvelopeForGrid } from './masking';
+import { buildInlineBlobResponse, formatEnvelopeForGrid } from './masking';
+import { useSettingsStore } from '../store/settings';
 import { buildRowPkIdentity, type StagedInsertRow, type StagedRowSnapshot } from './staging';
 import {
   classifyColumnEditorKind,
@@ -79,6 +80,7 @@ export interface DataGridProps {
   pageState: KeysetPageState;
   isLoading: boolean;
   chromeMode?: 'table' | 'result';
+  externalFilterText?: string;
   emptyStateHint?: string;
   editable?: boolean;
   readOnlyColumns?: ReadonlySet<string>;
@@ -105,27 +107,63 @@ export interface DataGridProps {
 }
 
 const ROW_HEIGHT = 31;
-const COL_MIN_WIDTH = 152;
-const ROWNUM_WIDTH = 62;
+const COL_MIN_WIDTH = 104;
+const COL_MAX_AUTO_WIDTH = 320;
+const ROWNUM_WIDTH = 48;
 
 function compactTypeName(dataType: string): string {
   const up = dataType.trim().toUpperCase();
   if (!up) return '';
   if (up === 'INTEGER' || up === 'INT') return 'INT';
   if (up.startsWith('BIGINT')) return 'BIGINT';
-  if (up.startsWith('SMALLINT') || up.startsWith('TINYINT')) return up.slice(0, 5);
-  if (up.startsWith('CHARACTER VARYING') || up.startsWith('VARCHAR')) return 'VARCHAR';
-  if (up.startsWith('TIMESTAMP')) return 'TIMESTMP';
-  if (up.startsWith('NUMERIC') || up.startsWith('DECIMAL')) return 'DECIMAL';
-  return up.slice(0, 8);
+  if (up.startsWith('SMALLINT')) return 'SMALLINT';
+  if (up.startsWith('TINYINT')) return 'TINYINT';
+  if (up.startsWith('CHARACTER VARYING')) return 'VARCHAR';
+  if (up.startsWith('VARCHAR')) return 'VARCHAR';
+  if (up.startsWith('TIMESTAMP WITH TIME ZONE') || up.startsWith('TIMESTAMPTZ')) {
+    return 'TIMESTAMPTZ';
+  }
+  if (up.startsWith('TIMESTAMP')) return 'TIMESTAMP';
+  if (up.startsWith('DATETIME')) return 'DATETIME';
+  if (up.startsWith('NUMERIC')) return 'NUMERIC';
+  if (up.startsWith('DECIMAL')) return 'DECIMAL';
+  return up;
 }
 
-function defaultColumnWidth(colName: string): number {
+function visualTextUnits(text: string): number {
+  let units = 0;
+  for (const ch of text) {
+    units += ch.charCodeAt(0) > 0x7f ? 1.85 : 1;
+  }
+  return units;
+}
+
+function estimateAutoColumnWidth(
+  colName: string,
+  meta: SchemaColumnDto | undefined,
+  sampleTexts: string[],
+  hasIcon: boolean,
+): number {
+  const nameUnits = visualTextUnits(colName) + (hasIcon ? 2.5 : 0);
+  const typeStr = meta?.dataType ? compactTypeName(meta.dataType) : '';
+  const typeUnits = Math.min(visualTextUnits(typeStr), 18);
+  let maxSampleUnits = 0;
+  for (const s of sampleTexts) {
+    const u = visualTextUnits(s);
+    if (u > maxSampleUnits) maxSampleUnits = u;
+  }
+
+  const headerPx = Math.ceil(Math.max(nameUnits * 8.2, typeUnits * 6.8) + 28);
+  const dataPx = maxSampleUnits > 0 ? Math.ceil(maxSampleUnits * 7.8 + 26) : 0;
   const lower = colName.toLowerCase();
-  if (lower === 'id' || lower === 'version' || lower === 'qty' || lower === 'stock') return 118;
-  if (lower.includes('snowflake') || lower.includes('metadata') || lower.includes('specs')) return 196;
-  if (lower.includes('created_at') || lower.includes('email') || lower.includes('order_no')) return 168;
-  return COL_MIN_WIDTH;
+  const minForCol =
+    lower === 'id' || lower === 'qty' || lower === 'version' || lower === 'stock'
+      ? 88
+      : lower.includes('created_at') || lower.includes('updated_at') || lower.includes('time')
+        ? 182
+        : COL_MIN_WIDTH;
+
+  return Math.max(minForCol, Math.min(COL_MAX_AUTO_WIDTH, Math.max(headerPx, dataPx)));
 }
 
 export const DataGrid: React.FC<DataGridProps> = ({
@@ -147,6 +185,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
   pageState,
   isLoading,
   chromeMode = 'table',
+  externalFilterText,
   emptyStateHint,
   editable = false,
   readOnlyColumns,
@@ -172,7 +211,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
   onRefresh,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const defaultCopyFormat = useSettingsStore((s) => s.settings.gridDefaultCopyFormat);
+  const gridNullDisplay = useSettingsStore((s) => s.settings.gridNullDisplay);
+  const gridDatetimeFormat = useSettingsStore((s) => s.settings.gridDatetimeFormat);
+  const cellFormatOptions = useMemo(
+    () => ({ nullDisplay: gridNullDisplay, datetimeFormat: gridDatetimeFormat }),
+    [gridNullDisplay, gridDatetimeFormat],
+  );
   const [filterText, setFilterText] = useState('');
+  const [scrolledX, setScrolledX] = useState(false);
+  const effectiveFilterText = externalFilterText !== undefined ? externalFilterText : filterText;
   const [editingCell, setEditingCell] = useState<{
     rowIndex: number;
     colIndex: number;
@@ -218,6 +266,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     colName: string;
     data: ReadBlobResponseDto | null;
     error: string | null;
+    note?: string | null;
     mode: 'hex' | 'utf8' | 'image';
   } | null>(null);
 
@@ -289,6 +338,31 @@ export const DataGrid: React.FC<DataGridProps> = ({
     return [...pinned, ...rest];
   }, [hiddenCols, orderedAllCols, pinnedCols]);
 
+  // Auto-computed column widths from header name, type, and first 30 rows
+  const autoColWidths = useMemo(() => {
+    const map: Record<string, number> = {};
+    const sampleLimit = Math.min(rows.length, 30);
+    for (const colName of visibleCols) {
+      const colIdx = colIndexByName.get(colName) ?? -1;
+      const samples: string[] = [];
+      if (colIdx >= 0) {
+        for (let r = 0; r < sampleLimit; r += 1) {
+          const cell = rows[r]?.[colIdx];
+          if (cell) {
+            const fmt = formatEnvelopeForGrid(cell, cellFormatOptions);
+            if (!fmt.isNull && fmt.text) {
+              samples.push(fmt.text);
+            }
+          }
+        }
+      }
+      const meta = metaByName.get(colName);
+      const hasIcon = Boolean(meta?.isPrimaryKey || fkByColumn.has(colName));
+      map[colName] = estimateAutoColumnWidth(colName, meta, samples, hasIcon);
+    }
+    return map;
+  }, [cellFormatOptions, colIndexByName, fkByColumn, metaByName, rows, visibleCols]);
+
   // Sticky left offsets for pinned columns
   const stickyLeftByCol = useMemo(() => {
     const map: Record<string, number> = {};
@@ -296,13 +370,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
     for (const colName of visibleCols) {
       if (!pinnedCols[colName]) break;
       map[colName] = acc;
-      acc += colWidths[colName] ?? defaultColumnWidth(colName);
+      acc += colWidths[colName] ?? autoColWidths[colName] ?? COL_MIN_WIDTH;
     }
     return map;
-  }, [colWidths, pinnedCols, visibleCols]);
+  }, [autoColWidths, colWidths, pinnedCols, visibleCols]);
 
   const records = useMemo<GridRowRecord[]>(() => {
-    const q = filterText.trim().toLowerCase();
+    const q = effectiveFilterText.trim().toLowerCase();
     const out: GridRowRecord[] = [];
     for (let i = 0; i < rows.length; i++) {
       const cells = rows[i]!;
@@ -315,15 +389,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
       const matched = cells.some((cell, cIdx) => {
         const colName = columns[cIdx] ?? '';
         const effective = snap?.edits[colName] ?? cell;
-        const formatted = formatEnvelopeForGrid(effective);
-        return formatted.text.toLowerCase().includes(q);
+        const formatted = formatEnvelopeForGrid(effective, cellFormatOptions);
+        return (
+          formatted.text.toLowerCase().includes(q) ||
+          (formatted.rawText?.toLowerCase().includes(q) ?? false)
+        );
       });
       if (matched) {
         out.push({ rowIndex: i, cells });
       }
     }
     return out;
-  }, [columns, filterText, pkCols, rows, stagedRowsByKey]);
+  }, [cellFormatOptions, columns, effectiveFilterText, pkCols, rows, stagedRowsByKey]);
 
   const columnDefs = useMemo(() => buildGridColumns(visibleCols), [visibleCols]);
 
@@ -352,11 +429,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
         totalMinWidth: ROWNUM_WIDTH + COL_MIN_WIDTH,
       };
     }
-    const widths = visibleCols.map((c) => colWidths[c] ?? defaultColumnWidth(c));
+    const widths = visibleCols.map((c) => colWidths[c] ?? autoColWidths[c] ?? COL_MIN_WIDTH);
     const tracks = widths.map((w) => `${w}px`).join(' ');
     const sum = widths.reduce((acc, w) => acc + w, ROWNUM_WIDTH);
     return { gridTemplateColumns: `${ROWNUM_WIDTH}px ${tracks}`, totalMinWidth: sum };
-  }, [colWidths, visibleCols]);
+  }, [autoColWidths, colWidths, visibleCols]);
 
   const handleHeaderClick = (colName: string) => {
     if (!onSortChange) return;
@@ -369,7 +446,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
-    const startW = colWidths[colName] ?? defaultColumnWidth(colName);
+    const startW = colWidths[colName] ?? autoColWidths[colName] ?? COL_MIN_WIDTH;
     const onMove = (ev: MouseEvent) => {
       const next = Math.max(72, Math.min(640, startW + (ev.clientX - startX)));
       setColWidths((prev) => ({ ...prev, [colName]: next }));
@@ -575,37 +652,85 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [connId, generation, ownerId, tableSchema],
   );
 
-  // Trigger real Rust `grid_read_blob`
+  // Open BLOB inspector: use inline bytes directly when complete or when result lacks a table PK,
+  // and fetch full BLOB via Rust `grid_read_blob` when truncated on a keyed table view.
   const openBlobViewer = useCallback(
     async (rowIndex: number, colName: string) => {
       const rowCells = rows[rowIndex];
-      if (!rowCells || !connId || !tableName || !isTauriRuntime) {
-        toast.info('完整 BLOB 按需加载仅在连接表视图下可用');
+      if (!rowCells) return;
+      const colIdx = columns.indexOf(colName);
+      const cell = colIdx >= 0 ? rowCells[colIdx] : undefined;
+      const inlineBlob = cell?.kind === 'blob' ? buildInlineBlobResponse(colName, cell) : null;
+      const pickDefaultMode = (res: ReadBlobResponseDto): 'hex' | 'utf8' | 'image' =>
+        res.mimeHint?.startsWith('image/') && !res.truncated
+          ? 'image'
+          : res.utf8Preview != null
+            ? 'utf8'
+            : 'hex';
+
+      // Fast path: full BLOB bytes are already present inline (e.g. <= 32 B)
+      if (inlineBlob && !inlineBlob.truncated) {
+        setBlobViewer({
+          loading: false,
+          colName,
+          data: inlineBlob,
+          error: null,
+          note: null,
+          mode: pickDefaultMode(inlineBlob),
+        });
         return;
       }
-      const pkId = buildRowPkIdentity(rowCells, columns, pkCols);
-      if (!pkId) {
-        toast.warn('当前表缺少主键，无法精确定位 BLOB 单元格');
+
+      const canFetchFull =
+        Boolean(connId) &&
+        Boolean(tableName) &&
+        tableName !== 'query_result' &&
+        isTauriRuntime;
+      const pkId = canFetchFull ? buildRowPkIdentity(rowCells, columns, pkCols) : null;
+
+      if (!canFetchFull || !pkId) {
+        if (inlineBlob) {
+          setBlobViewer({
+            loading: false,
+            colName,
+            data: inlineBlob,
+            error: null,
+            note: `当前结果集缺少主键或来源表，仅展示前 ${inlineBlob.returnedBytes} B 预览内容`,
+            mode: pickDefaultMode(inlineBlob),
+          });
+          return;
+        }
+        toast.info('当前结果集缺少主键，无法按需加载完整 BLOB');
         return;
       }
-      setBlobViewer({ loading: true, colName, data: null, error: null, mode: 'hex' });
+
+      setBlobViewer({ loading: true, colName, data: null, error: null, note: null, mode: 'hex' });
       try {
         const res = await readGridBlobCell({
-          connId,
+          connId: connId!,
           generation,
           ownerId,
-          table: { schema: tableSchema, name: tableName },
+          table: { schema: tableSchema, name: tableName! },
           primaryKey: pkId.primaryKey,
           column: colName,
         });
-        const defaultMode = res.mimeHint?.startsWith('image/')
-          ? 'image'
-          : res.utf8Preview
-            ? 'utf8'
-            : 'hex';
-        setBlobViewer({ loading: false, colName, data: res, error: null, mode: defaultMode });
+        setBlobViewer({
+          loading: false,
+          colName,
+          data: res,
+          error: null,
+          note: null,
+          mode: pickDefaultMode(res),
+        });
       } catch (err) {
-        setBlobViewer({ loading: false, colName, data: null, error: formatIpcError(err), mode: 'hex' });
+        setBlobViewer({
+          loading: false,
+          colName,
+          data: inlineBlob,
+          error: inlineBlob ? null : formatIpcError(err),
+          note: inlineBlob ? `按需读取完整 BLOB 失败（${formatIpcError(err)}），已回退显示内联预览` : null,
+          mode: inlineBlob ? pickDefaultMode(inlineBlob) : 'hex',
+        });
       }
     },
     [columns, connId, generation, ownerId, pkCols, rows, tableName, tableSchema],
@@ -738,7 +863,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         const mod = e.ctrlKey || e.metaKey;
         if (mod && e.key.toLowerCase() === 'c' && selection) {
           e.preventDefault();
-          copySelectionWithFormat('tsv');
+          copySelectionWithFormat(defaultCopyFormat);
         }
       }}
       onPaste={(e) => {
@@ -802,8 +927,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 已选 {selectionSummary.rCount}×{selectionSummary.cCount}
                 <button
                   type="button"
-                  title="复制选区 (TSV)"
-                  onClick={() => copySelectionWithFormat('tsv')}
+                  title={`复制选区 (${defaultCopyFormat.toUpperCase()})`}
+                  onClick={() => copySelectionWithFormat(defaultCopyFormat)}
                 >
                   复制
                 </button>
@@ -900,7 +1025,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
       )}
 
       {/* Horizontal and vertical scrolling stays strictly inside .rv-grid-viewport */}
-      <div ref={scrollRef} className="rv-grid-viewport" role="grid" aria-rowcount={tableRows.length}>
+      <div
+        ref={scrollRef}
+        className={`rv-grid-viewport ${scrolledX ? 'is-scrolled-x' : ''}`}
+        onScroll={(e) => {
+          const next = e.currentTarget.scrollLeft > 0;
+          if (next !== scrolledX) setScrolledX(next);
+        }}
+        role="grid"
+        aria-rowcount={tableRows.length}
+      >
         {columns.length === 0 ? (
           <div className="rv-grid-empty rv-grid-empty-centered">
             <span>
@@ -934,17 +1068,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 >
                   <button
                     type="button"
-                    className="rv-grid-th-btn"
+                    className="rv-grid-th-btn rv-grid-th-stacked"
                     onClick={() => handleHeaderClick(colName)}
                     title={`${colName}${meta?.dataType ? ` (${meta.dataType})` : ''}${meta?.isPrimaryKey ? ' · PRIMARY KEY' : ''}${fk ? ` · FK → ${fk.toTable}(${fk.toColumn})` : ''}`}
                   >
-                    <span className="rv-th-left">
-                      {meta?.isPrimaryKey && <IconKey size={11} className="rv-th-pk-icon" />}
-                      {fk && <IconLink size={11} className="rv-th-fk-icon" />}
-                      <span className="rv-truncate">{colName}</span>
-                    </span>
-                    <span className="rv-th-left" style={{ gap: 4 }}>
-                      {shortType && <span className="rv-th-type mono">{shortType}</span>}
+                    <span className="rv-th-top-row">
+                      <span className="rv-th-left">
+                        {meta?.isPrimaryKey && <IconKey size={11} className="rv-th-pk-icon" />}
+                        {fk && <IconLink size={11} className="rv-th-fk-icon" />}
+                        <span className="rv-th-name rv-truncate">{colName}</span>
+                      </span>
                       {isSorted && (
                         <span className="rv-sort-indicator">
                           {pageState.sortDirection === 'asc' ? (
@@ -955,6 +1088,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         </span>
                       )}
                     </span>
+                    {shortType && (
+                      <span className="rv-th-type-line mono rv-truncate" title={meta?.dataType}>
+                        {shortType}
+                      </span>
+                    )}
                   </button>
                   <span
                     className="rv-col-resizer"
@@ -978,19 +1116,19 @@ export const DataGrid: React.FC<DataGridProps> = ({
               }}
             >
               <div
-                className="rv-grid-td rv-grid-rownum mono is-sticky-col"
+                className={`rv-grid-td rv-grid-rownum mono is-sticky-col ${onRemoveInsertRow ? 'has-action' : ''}`}
                 style={{ left: 0 }}
                 role="gridcell"
               >
-                <span className="ok">+{dIdx + 1}</span>
+                <span className="rv-rownum-label ok">+{dIdx + 1}</span>
                 {onRemoveInsertRow && (
                   <button
                     type="button"
-                    className="rv-icon-btn-xs"
+                    className="rv-rownum-action-btn"
                     title="移除该新增行"
                     onClick={() => onRemoveInsertRow(draftRow.tempId)}
                   >
-                    <IconX size={11} />
+                    <IconX size={12} />
                   </button>
                 )}
               </div>
@@ -999,7 +1137,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 const isEditing =
                   editingInsertCell?.tempId === draftRow.tempId &&
                   editingInsertCell?.colName === colName;
-                const formatted = cellVal ? formatEnvelopeForGrid(cellVal) : null;
+                const formatted = cellVal ? formatEnvelopeForGrid(cellVal, cellFormatOptions) : null;
                 const stickyLeft = stickyLeftByCol[colName];
                 return (
                   <div
@@ -1054,7 +1192,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         DEFAULT
                       </span>
                     ) : formatted.isNull ? (
-                      <span className="rv-val-null">NULL</span>
+                      <span className="rv-val-null">{formatted.text}</span>
                     ) : formatted.isEmptyString ? (
                       <span className="rv-val-empty">""</span>
                     ) : (
@@ -1101,22 +1239,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     }}
                   >
                     <div
-                      className="rv-grid-td rv-grid-rownum mono is-sticky-col"
+                      className={`rv-grid-td rv-grid-rownum mono is-sticky-col ${
+                        editable && onToggleStageDelete ? 'has-action' : ''
+                      } ${isDeleted ? 'is-deleted' : ''}`}
                       style={{ left: 0 }}
                       role="gridcell"
                     >
-                      <span>{origRowIdx + 1}</span>
+                      <span className="rv-rownum-label">{origRowIdx + 1}</span>
                       {editable && onToggleStageDelete && (
                         <button
                           type="button"
-                          className="rv-icon-btn-xs"
+                          className="rv-rownum-action-btn"
                           title={isDeleted ? '撤销删除标记' : '标记删除此行'}
                           onClick={(e) => {
                             e.stopPropagation();
                             onToggleStageDelete(origRowIdx);
                           }}
                         >
-                          <IconTrash size={11} />
+                          <IconTrash size={12} />
                         </button>
                       )}
                     </div>
@@ -1131,7 +1271,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       const stagedVal = stagedSnap?.edits[colName];
                       const effectiveVal = stagedVal ?? rawVal;
                       const isDirty = Boolean(stagedVal);
-                      const formatted = formatEnvelopeForGrid(effectiveVal);
+                      const formatted = formatEnvelopeForGrid(effectiveVal, cellFormatOptions);
                       const editorKind = classifyColumnEditorKind(meta, effectiveVal, colName);
                       const isReadOnlyCol = Boolean(readOnlyColumns?.has(colName));
                       const cellEditable =
@@ -1157,7 +1297,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         }
                         if (!cellEditable || !onStageCellEdit) return;
                         const initDraft =
-                          formatted.isNull || formatted.isEmptyString ? '' : formatted.text;
+                          formatted.isNull || formatted.isEmptyString
+                            ? ''
+                            : (formatted.rawText ?? formatted.text);
                         if (editorKind === 'json') {
                           let pretty = initDraft;
                           try {
@@ -1197,9 +1339,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                           title={
                             editorKind === 'blob'
                               ? '双击查看完整 BLOB 内容（按需从 Rust 读取）'
-                              : cellEditable
-                                ? `${formatted.text}（双击编辑，Shift+点击多选，右键多格式复制）`
-                                : `${formatted.text}（Shift+点击多选，右键多格式复制）`
+                              : formatted.rawText && formatted.rawText !== formatted.text
+                                ? `${formatted.text}（原始值: ${formatted.rawText}）`
+                                : cellEditable
+                                  ? `${formatted.text}（双击编辑，Shift+点击多选，右键多格式复制）`
+                                  : `${formatted.text}（Shift+点击多选，右键多格式复制）`
                           }
                           role="gridcell"
                           onMouseDown={(e) => {
@@ -1512,7 +1656,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                               return (
                                 <>
                                   {formatted.isNull ? (
-                                    <span className="rv-val-null">NULL</span>
+                                    <span className="rv-val-null">{formatted.text}</span>
                                   ) : formatted.isEmptyString ? (
                                     <span className="rv-val-empty">""</span>
                                   ) : statusClass ? (
@@ -1626,8 +1770,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 已选 {selectionSummary.rCount}×{selectionSummary.cCount}
                 <button
                   type="button"
-                  title="复制选区 (TSV)"
-                  onClick={() => copySelectionWithFormat('tsv')}
+                  title={`复制选区 (${defaultCopyFormat.toUpperCase()})`}
+                  onClick={() => copySelectionWithFormat(defaultCopyFormat)}
                 >
                   复制
                 </button>
@@ -1936,6 +2080,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     </span>
                     <span>{blobViewer.data.mimeHint ?? 'application/octet-stream'}</span>
                   </div>
+                  {blobViewer.note && (
+                    <div className="rv-info-banner" style={{ fontSize: 11.5 }}>
+                      {blobViewer.note}
+                    </div>
+                  )}
                   <div className="rv-segmented">
                     <button
                       type="button"
@@ -1988,6 +2137,20 @@ export const DataGrid: React.FC<DataGridProps> = ({
               ) : null}
             </div>
             <div className="rv-modal-footer">
+              {blobViewer.data?.utf8Preview != null && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() =>
+                    void navigator.clipboard
+                      ?.writeText(blobViewer.data!.utf8Preview!)
+                      .then(() => toast.success('已复制 UTF-8 文本'))
+                  }
+                >
+                  <IconCopy size={12} />
+                  <span>复制文本</span>
+                </button>
+              )}
               {blobViewer.data && (
                 <button
                   type="button"

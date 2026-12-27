@@ -5,27 +5,31 @@ pub mod drivers;
 pub mod protocol;
 pub mod schema;
 pub mod security;
+pub mod settings;
 pub mod sqlite;
 pub mod storage;
 pub mod tasks;
+pub mod updater;
 
 use crate::ai::AiConfigStore;
 use crate::commands::schema::DdlPlanStore;
+use crate::commands::settings::RuntimeDataRoot;
 use crate::commands::transaction::SqlTransactionManager;
 use crate::commands::transfer::{RuntimeExportRoot, TransferTaskRegistry};
 use crate::drivers::lease::ConnectionRegistry;
 use crate::drivers::redis::RedisWorkbenchRegistry;
-use crate::drivers::sqlite::SqliteDriver;
-use crate::drivers::{DriverConnectionConfig, EngineDriver, EngineKind};
+use crate::drivers::{DriverConnectionConfig, EngineKind};
 use crate::protocol::SPIKE_DATASET_ROWS;
 use crate::security::capability::{CapabilityStore, InMemoryCapabilityStore};
 use crate::security::keyring::{CredentialStore, OsKeyringStore};
 use crate::security::masking::DefaultMaskingPolicy;
+use crate::settings::AppSettingsStore;
 use crate::sqlite::{ensure_sample_ecommerce_tables, ensure_spike_dataset};
 use crate::storage::audit_store::SqliteAuditStore;
 use crate::storage::meta::{Environment, MetaStore, NewConnectionRecord};
 use crate::storage::paths::ScopedFileRegistry;
 use crate::tasks::{AclPolicy, TaskManager};
+use crate::updater::UpdaterRuntimeState;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Manager, WindowEvent};
@@ -48,6 +52,8 @@ pub fn run() {
             let meta_db_path = base_dir.join("rivet_meta.db");
             let meta_store =
                 Arc::new(MetaStore::open(&meta_db_path).expect("failed to open rivet_meta.db"));
+            let settings_store = Arc::new(AppSettingsStore::load_or_init(Arc::clone(&meta_store)));
+            let initial_settings = settings_store.get();
             let credentials: Arc<dyn CredentialStore> = Arc::new(OsKeyringStore::default());
 
             // R2-03: Load persistent versioned audit master key from OS Keyring so historical
@@ -55,13 +61,15 @@ pub fn run() {
             let audit_store = Arc::new(
                 SqliteAuditStore::open_with_credential_store(
                     &meta_db_path,
-                    30,
+                    i64::from(initial_settings.audit_retention_days),
                     credentials.as_ref(),
                 )
                 .expect("failed to initialize persistent keyring-backed SqliteAuditStore"),
             );
+            let data_root = Arc::new(RuntimeDataRoot(base_dir.clone()));
             let export_root = Arc::new(RuntimeExportRoot(base_dir.join("exports")));
             let _ = std::fs::create_dir_all(&export_root.0);
+            let updater_state = Arc::new(UpdaterRuntimeState::new(base_dir.join("updates")));
 
             let manager = Arc::new(TaskManager::new(db_path.clone(), AclPolicy::default()));
             let registry = Arc::new(ConnectionRegistry::new());
@@ -72,7 +80,7 @@ pub fn run() {
             let ddl_plans = Arc::new(DdlPlanStore::new());
             let transfers = Arc::new(TransferTaskRegistry::new());
             let tx_manager = Arc::new(SqlTransactionManager::new());
-            let ai_store = Arc::new(AiConfigStore::new());
+            let ai_store = Arc::new(AiConfigStore::new_persistent(Arc::clone(&meta_store)));
             let redis_registry = Arc::new(RedisWorkbenchRegistry::new());
 
             // R2-17: Idempotently persist built-in `sqlite-default` in `rivet_meta.db::connections`
@@ -99,11 +107,13 @@ pub fn run() {
                 },
             );
 
-            // Register the real default local SQLite connection (`sqlite-default`) with explicit DEV environment
-            let default_sqlite_driver = SqliteDriver::new();
-            default_sqlite_driver.register_local_path("sqlite-default", db_path.clone());
+            // Register the built-in local SQLite connection (`sqlite-default`) in `Closed` state;
+            // all connections stay disconnected on startup and only open when manually connected.
+            use crate::api::connection::{ProxyConfig, SshConfig, TlsConfig};
+            use crate::drivers::lease::{ConnectionOrgMetadata, ConnectionState};
+
             registry
-                .register_with_environment(
+                .register_with_metadata(
                     DriverConnectionConfig {
                         conn_id: "sqlite-default".into(),
                         engine: EngineKind::Sqlite,
@@ -113,23 +123,19 @@ pub fn run() {
                         ..Default::default()
                     },
                     Environment::Dev,
-                    Arc::new(EngineDriver::Sqlite(default_sqlite_driver)),
+                    Some("sample_ecommerce.db".into()),
+                    ConnectionOrgMetadata::default(),
+                    ConnectionState::Closed,
+                    None,
+                    None,
                 )
                 .expect("failed to register default sqlite connection");
-            registry.set_display_name("sqlite-default", "sample_ecommerce.db".into());
 
-            // R2-06 / P0-A: Hydrate ALL persisted connections immediately into `ConnectionRegistry`
-            // (preserving group, favorite, sort_order, default_schema, TLS/SSH/Proxy configs).
-            // Local SQLite missing files are registered as `Degraded` with actionable `FileNotFound`
-            // diagnostics instead of disappearing silently; remote PG/MySQL start as `Connecting`
-            // and transition to `Ready` or `Degraded` asynchronously using OS Keyring credentials.
-            let mut remote_to_restore = Vec::new();
+            // R2-06 / P0-A: Hydrate ALL persisted connections into `ConnectionRegistry` in `Closed`
+            // state (preserving group, favorite, sort_order, default_schema, TLS/SSH/Proxy configs).
+            // Connections are never opened automatically on app startup; they connect only on explicit
+            // user action (`connection_reconnect`).
             if let Ok(saved_conns) = meta_store.list_connections() {
-                use crate::api::connection::{
-                    classify_connection_error, ProxyConfig, SshConfig, TlsConfig,
-                };
-                use crate::drivers::lease::{ConnectionOrgMetadata, ConnectionState};
-
                 for rec in saved_conns {
                     if rec.id == "sqlite-default" {
                         let _ = registry.update_org_metadata(
@@ -172,67 +178,16 @@ pub fn run() {
                         resolved_secrets: Default::default(),
                     };
 
-                    if rec.engine == EngineKind::Sqlite {
-                        let path = PathBuf::from(&rec.database_name);
-                        if path.exists() {
-                            let drv = SqliteDriver::new();
-                            drv.register_local_path(&rec.id, path);
-                            let _ = registry.register_with_metadata(
-                                base_cfg,
-                                rec.environment,
-                                Some(rec.name),
-                                org,
-                                ConnectionState::Ready,
-                                None,
-                                Some(Arc::new(EngineDriver::Sqlite(drv))),
-                            );
-                        } else {
-                            let diag = classify_connection_error(
-                                "startup",
-                                &format!("SQLite file not found: {}", rec.database_name),
-                                EngineKind::Sqlite,
-                            );
-                            let _ = registry.register_with_metadata(
-                                base_cfg,
-                                rec.environment,
-                                Some(rec.name),
-                                org,
-                                ConnectionState::Degraded,
-                                Some(diag),
-                                None,
-                            );
-                        }
-                    } else {
-                        let _ = registry.register_with_metadata(
-                            base_cfg,
-                            rec.environment,
-                            Some(rec.name.clone()),
-                            org,
-                            ConnectionState::Connecting,
-                            None,
-                            None,
-                        );
-                        remote_to_restore.push(rec);
-                    }
+                    let _ = registry.register_with_metadata(
+                        base_cfg,
+                        rec.environment,
+                        Some(rec.name),
+                        org,
+                        ConnectionState::Closed,
+                        None,
+                        None,
+                    );
                 }
-            }
-
-            if !remote_to_restore.is_empty() {
-                let reg_clone = Arc::clone(&registry);
-                let cred_clone = Arc::clone(&credentials);
-                let meta_clone = Arc::clone(&meta_store);
-                tauri::async_runtime::spawn(async move {
-                    use crate::commands::connection::reconnect_connection_with_stores;
-                    for rec in remote_to_restore {
-                        let _ = reconnect_connection_with_stores(
-                            &reg_clone,
-                            &meta_clone,
-                            cred_clone.as_ref(),
-                            &rec.id,
-                        )
-                        .await;
-                    }
-                });
             }
 
             // Wire cascading revocation across TaskManager, CapabilityStore, DefaultMaskingPolicy, DdlPlanStore, and SqlTransactionManager
@@ -258,12 +213,15 @@ pub fn run() {
             app.manage(manager);
             app.manage(registry);
             app.manage(meta_store);
+            app.manage(settings_store);
             app.manage(credentials);
             app.manage(capabilities);
             app.manage(masking);
             app.manage(audit_store);
             app.manage(scoped_files);
+            app.manage(data_root);
             app.manage(export_root);
+            app.manage(updater_state);
             app.manage(ddl_plans);
             app.manage(transfers);
             app.manage(tx_manager);
@@ -287,6 +245,9 @@ pub fn run() {
                 }
                 if let Some(tx_mgr) = window.try_state::<Arc<SqlTransactionManager>>() {
                     let _ = tx_mgr.rollback_window(window.label());
+                }
+                if let Some(updater) = window.try_state::<Arc<UpdaterRuntimeState>>() {
+                    let _ = updater.cancel_download(None);
                 }
             }
         })
@@ -354,7 +315,12 @@ pub fn run() {
             // BYOK / Ollama Schema-Only AI SQL Assistant (T4-03)
             commands::ai::ai_config_get,
             commands::ai::ai_config_save,
+            commands::ai::ai_profile_select,
+            commands::ai::ai_profile_delete,
+            commands::ai::ai_test_connection,
+            commands::ai::ai_list_models,
             commands::ai::ai_generate_sql,
+            commands::ai::ai_inline_complete,
             // Redis Workbench (T4-04: cursor SCAN + command allowlist + WriteCapability)
             commands::redis::redis_session_list,
             commands::redis::redis_session_connect,
@@ -375,6 +341,18 @@ pub fn run() {
             // P1-Pro: Cross-table & cross-connection lossless Data Diff & atomic Data Sync
             commands::data_sync::data_diff_preview,
             commands::data_sync::data_sync_execute,
+            // Application Settings, Storage Diagnostics & ShipHub Updater
+            commands::settings::settings_get,
+            commands::settings::settings_save,
+            commands::settings::settings_reset,
+            commands::settings::diagnostics_get,
+            commands::settings::storage_open_dir,
+            commands::settings::storage_clear_query_history,
+            commands::settings::update_check,
+            commands::settings::update_download,
+            commands::settings::update_download_cancel,
+            commands::settings::update_open_installer,
+            commands::settings::update_open_download_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rivet Tauri application");
