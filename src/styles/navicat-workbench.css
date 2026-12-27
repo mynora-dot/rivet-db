@@ -1,0 +1,517 @@
+/* ============================================================================
+ * Navicat 17 Workbench Surface Unification
+ * - Classic Navicat Spreadsheet Grid (Gradient Headers, Full Gridlines, Zebra, Bottom Record Bar)
+ * - SQL Console, Modals, Settings & Native Desktop Control Consistency
+ * ============================================================================ */
+
+/* ---- Unified Native Desktop Buttons & Inputs ---- */
+.btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--shadow-sm);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.rv-input {
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border-color: var(--border-default);
+}
+
+.rv-input:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+/* ---- DataGrid: Authentic Navicat 17 Dense Spreadsheet ---- */
+.rv-grid-toolbar.is-table-bar {
+  height: 35px;
+  min-height: 35px;
+  background: var(--bg-header-grad);
+  border-bottom: 1px solid var(--border-default);
+}
+
+.rv-grid-header {
+  background: var(--bg-header-grad);
+  border-bottom: 1px solid var(--border-default);
+}
+
+.rv-grid-th {
+  font-family: var(--font-sans);
+  border-right: 1px solid var(--border-default);
+}
+
+.rv-grid-th.rv-grid-th-stacked,
+.rv-grid-th-wrap .rv-grid-th-btn.rv-grid-th-stacked {
+  min-height: 34px;
+  padding: 2px 9px;
+  gap: 1px;
+}
+
+.rv-grid-th.rv-grid-rownum {
+  min-height: 34px;
+  background: var(--bg-header-grad);
+  border-right: 1px solid var(--border-default);
+}
+
+.rv-grid-row {
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.rv-grid-row:nth-child(even) {
+  background: var(--bg-zebra);
+}
+
+.rv-grid-row:hover {
+  background: var(--bg-hover);
+}
+
+.rv-grid-row.is-selected {
+  background: var(--bg-selected-row);
+}
+
+.rv-grid-row.is-selected .rv-grid-rownum {
+  background: var(--nv-select-bg);
+  color: var(--nv-select-fg);
+  font-weight: 700;
+}
+
+.rv-grid-td {
+  font-variant-numeric: tabular-nums;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.rv-grid-td.is-cell-selected {
+  box-shadow: inset 0 0 0 2px var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+}
+
+/* Classic Navicat Bottom Table Navigation & Editing Strip */
+.rv-grid-result-footer {
+  height: 30px;
+  min-height: 30px;
+  background: var(--bg-header-grad);
+  border-top: 1px solid var(--border-default);
+  padding: 0 8px;
+  gap: 8px;
+  container-type: inline-size;
+  container-name: grid-footer;
+}
+
+.rv-grid-result-footer-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.rv-grid-result-footer-group.is-footer-right {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.rv-grid-footer-count,
+.rv-grid-footer-size,
+.rv-grid-footer-size-label {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rv-grid-footer-search {
+  flex: 0 1 112px;
+  min-width: 68px;
+  width: 112px;
+  height: 22px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+}
+
+.rv-grid-footer-input {
+  width: 100%;
+  min-width: 0;
+}
+
+/* Crisp Single-Line Navicat Multi-Cell Selection Pill */
+.rv-grid-sel-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 3px 0 7px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rv-grid-sel-count {
+  white-space: nowrap;
+  margin-right: 2px;
+}
+
+.rv-grid-sel-badge button {
+  height: 17px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.rv-grid-sel-badge button:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+@container grid-footer (max-width: 720px) {
+  .rv-grid-footer-search {
+    width: 86px;
+    flex-basis: 86px;
+  }
+  .rv-nv-result-edit-chip {
+    max-width: 84px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+@container grid-footer (max-width: 620px) {
+  .rv-grid-footer-size-label,
+  .rv-grid-footer-btn.is-export-btn span {
+    display: none;
+  }
+  .rv-grid-footer-search {
+    width: 74px;
+    flex-basis: 74px;
+  }
+}
+
+.rv-grid-nv-crud {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.rv-grid-nv-crud-btn {
+  width: 23px;
+  height: 21px;
+  padding: 0;
+  border: 0;
+  border-right: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.rv-grid-nv-crud-btn:last-child {
+  border-right: 0;
+}
+
+.rv-grid-nv-crud-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.rv-grid-nv-crud-btn.is-commit {
+  color: var(--ok-text);
+}
+
+.rv-grid-nv-crud-btn.is-commit:hover:not(:disabled) {
+  background: var(--ok-soft);
+}
+
+.rv-grid-nv-crud-btn.is-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.rv-grid-nv-crud-btn:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+
+/* ---- SQL Console: Authentic Navicat 17 Two-Tier macOS Query Window ---- */
+.rv-nv-bar-primary {
+  background: var(--bg-header-grad);
+  border-bottom: 1px solid var(--border-default);
+  height: 36px;
+  min-height: 36px;
+  padding: 0 10px;
+}
+
+.rv-nv-bar-secondary {
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-default);
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+}
+
+/* Native macOS Navicat Run Split Button (Clean Chrome + Vibrant Emerald Play Triangle) */
+.rv-nv-run-split {
+  height: 25px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.rv-nv-run-main {
+  color: var(--text-primary);
+  font-weight: 600;
+  padding: 0 9px 0 8px;
+}
+
+.rv-nv-run-main svg {
+  color: var(--ok);
+}
+
+.rv-nv-run-main:hover:not(:disabled) {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.rv-nv-run-caret {
+  border-left: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.rv-nv-run-caret:hover:not(:disabled),
+.rv-nv-run-caret.is-open {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* Boxed Native macOS Connection & Database Selectors in Query Toolbar */
+.rv-nv-ctx-group {
+  gap: 5px;
+}
+
+.rv-nv-ctx-select .rv-cselect-trigger {
+  height: 25px;
+  padding: 0 7px 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.rv-nv-ctx-select .rv-cselect-trigger:hover:not(:disabled) {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+}
+
+.rv-nv-ctx-sep {
+  display: none;
+}
+
+/* Clean Navicat Result Tab Bar & Contextual Strip */
+.rv-sql-result-bar {
+  height: 31px;
+  min-height: 31px;
+  background: var(--bg-tabbar);
+  border-bottom: 1px solid var(--border-default);
+  padding: 0 10px 0 8px;
+}
+
+.rv-result-tab {
+  height: 27px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.rv-result-tab.is-active {
+  height: 28px;
+  background: var(--bg-canvas);
+  border-color: var(--border-default);
+}
+
+.rv-result-tab-count {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border: 0;
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  color: var(--text-secondary);
+}
+
+.rv-sql-result-context-strip {
+  height: 30px;
+  padding: 0 10px;
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--warn-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.rv-nv-result-edit-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* ---- Modals, Command Palette & Settings Desktop Precision ---- */
+.rv-modal-backdrop {
+  background: var(--bg-backdrop);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
+
+.rv-modal,
+.rv-settings-modal,
+.rv-conn-modal {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-float);
+}
+
+.rv-modal-header,
+.rv-modal-footer,
+.rv-conn-header,
+.rv-settings-footer {
+  background: var(--bg-header-grad);
+}
+
+.rv-settings-nav {
+  background: var(--bg-sidebar);
+}
+
+.rv-command-palette {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-float);
+}
+
+/* ---- Global Single-Border Seamless Segmented Controls (Zero Double-Ring) ---- */
+.rv-segmented,
+.rv-rp-segmented {
+  display: inline-flex;
+  align-items: stretch;
+  padding: 0;
+  gap: 0;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  overflow: hidden;
+}
+
+.rv-segmented .rv-seg-btn,
+.rv-rp-segmented .rv-seg-btn {
+  height: 25px;
+  padding: 0 10px;
+  border: 0;
+  border-right: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  box-shadow: none;
+  white-space: nowrap;
+}
+
+.rv-rp-segmented .rv-seg-btn {
+  height: 23px;
+  padding: 0 9px;
+}
+
+.rv-segmented .rv-seg-btn:last-child,
+.rv-rp-segmented .rv-seg-btn:last-child {
+  border-right: 0;
+}
+
+.rv-segmented .rv-seg-btn:hover,
+.rv-rp-segmented .rv-seg-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rv-segmented .rv-seg-btn.is-active,
+.rv-rp-segmented .rv-seg-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--border-subtle);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+/* ---- Inspector PK Icon ---- */
+.rv-info-pk-icon {
+  color: var(--warn-text);
+  display: inline-flex;
+  align-items: center;
+  margin-right: 4px;
+  flex-shrink: 0;
+}
+
+.rv-info-col-name {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}

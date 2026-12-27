@@ -1,0 +1,314 @@
+/* ============================================================================
+ * Rivet DB — Navicat 17 Authentic Desktop Dual-Theme Design Tokens
+ * Light: macOS Sonoma / Navicat 17 Native Chrome (#ECEEF2 chrome / #E9ECF1 sidebar / #FFFFFF canvas)
+ * Dark:  Navicat 17 Rich Neutral Graphite (#2B2D33 chrome / #222429 sidebar / #1C1E22 canvas)
+ * ============================================================================ */
+
+:root {
+  color-scheme: dark;
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace;
+
+  /* Radii & Spacing Scale */
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 10px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+
+  /* Motion */
+  --ease-ui: cubic-bezier(0.2, 0, 0, 1);
+  --dur-fast: 90ms;
+  --dur-base: 140ms;
+
+  /* Dark Theme: Navicat 17 Authentic Graphite */
+  --bg-canvas: #1C1E22;
+  --bg-surface: #25272C;
+  --bg-chrome: #2B2E34;
+  --bg-chrome-grad: linear-gradient(180deg, #32353D 0%, #272930 100%);
+  --bg-header-grad: linear-gradient(180deg, #2D3037 0%, #25282E 100%);
+  --bg-sidebar: #222429;
+  --bg-panel: #25282E;
+  --bg-tabbar: #191B1F;
+  --bg-tab-hover: rgba(255, 255, 255, 0.07);
+  --bg-elevated: #2E3139;
+  --bg-hover: rgba(255, 255, 255, 0.068);
+  --bg-active: rgba(45, 127, 249, 0.24);
+  --bg-input: #191B1F;
+  --bg-zebra: #202227;
+  --bg-selected-row: rgba(45, 127, 249, 0.24);
+  --bg-floating: rgba(37, 39, 44, 0.96);
+  --bg-backdrop: rgba(10, 11, 14, 0.58);
+
+  /* Navicat Solid Selection Bar (Tree & Objects) */
+  --nv-select-bg: #2675E8;
+  --nv-select-bg-hover: #2E7EF0;
+  --nv-select-fg: #FFFFFF;
+  --nv-select-fg-muted: rgba(255, 255, 255, 0.80);
+
+  /* Crisp Native Borders */
+  --border-subtle: #2F323B;
+  --border-default: #3C404B;
+  --border-strong: #525766;
+  --border-chrome-bottom: #141518;
+  --chrome-specular: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+
+  /* Text Hierarchy (WCAG AA >= 4.5:1) */
+  --text-primary: #EEF0F4;
+  --text-secondary: #B4BCC9;
+  --text-muted: #868F9E;
+
+  /* Navicat Accents */
+  --accent: #3282F6;
+  --accent-primary: #3282F6;
+  --accent-hover: #4C94FA;
+  --accent-soft: rgba(50, 130, 246, 0.18);
+  --accent-border: rgba(50, 130, 246, 0.48);
+  --accent-text: #72B0FF;
+  --focus-ring: 0 0 0 2px rgba(50, 130, 246, 0.36);
+
+  /* Navicat Connected Green & Run Emerald */
+  --ok: #26B868;
+  --ok-soft: rgba(38, 184, 104, 0.16);
+  --ok-border: rgba(38, 184, 104, 0.42);
+  --ok-text: #42DD8D;
+
+  /* Safety Amber */
+  --warn: #F59E0B;
+  --warn-soft: rgba(245, 158, 11, 0.15);
+  --warn-border: rgba(245, 158, 11, 0.44);
+  --warn-text: #FBBF24;
+
+  --stage-edit-bg: rgba(245, 158, 11, 0.13);
+  --stage-edit-border: rgba(245, 158, 11, 0.62);
+
+  /* Destructive Red */
+  --danger: #EF4444;
+  --danger-soft: rgba(239, 68, 68, 0.15);
+  --danger-border: rgba(239, 68, 68, 0.42);
+  --danger-text: #F87171;
+
+  /* Info */
+  --info: #3282F6;
+  --info-soft: rgba(50, 130, 246, 0.16);
+  --info-text: #72B0FF;
+
+  /* Navicat Duotone Icon Palette (Dark) */
+  --nv-duotone-conn-fill: rgba(46, 194, 126, 0.22);
+  --nv-duotone-conn-top: rgba(46, 194, 126, 0.38);
+  --nv-duotone-conn-stroke: #3DD68C;
+  --nv-duotone-conn-badge: #22B063;
+
+  --nv-duotone-query-fill: rgba(45, 212, 191, 0.18);
+  --nv-duotone-query-stroke: #2DD4BF;
+
+  --nv-duotone-table-fill: rgba(59, 138, 247, 0.16);
+  --nv-duotone-table-header: #3B8AF7;
+  --nv-duotone-table-stroke: #6AA9FF;
+
+  --nv-duotone-view-fill: rgba(129, 140, 248, 0.16);
+  --nv-duotone-view-header: #818CF8;
+  --nv-duotone-view-stroke: #A5B4FC;
+
+  --nv-duotone-fn-fill: rgba(251, 146, 60, 0.18);
+  --nv-duotone-fn-stroke: #FB923C;
+
+  --nv-duotone-saved-fill: rgba(251, 191, 36, 0.18);
+  --nv-duotone-saved-stroke: #FBBF24;
+
+  --nv-duotone-model-fill: rgba(167, 139, 250, 0.18);
+  --nv-duotone-model-stroke: #A78BFA;
+
+  --nv-duotone-backup-fill: rgba(52, 211, 153, 0.18);
+  --nv-duotone-backup-top: rgba(52, 211, 153, 0.34);
+  --nv-duotone-backup-stroke: #34D399;
+
+  --nv-duotone-sync-fill: rgba(56, 189, 248, 0.18);
+  --nv-duotone-sync-stroke: #38BDF8;
+
+  --nv-duotone-neutral-fill: rgba(148, 163, 184, 0.16);
+  --nv-duotone-neutral-stroke: #A8B2C2;
+
+  --nv-icon-ai: #B794F4;
+
+  /* SQL Syntax Tokens */
+  --sql-keyword: #6AA9FF;
+  --sql-string: #4ADE80;
+  --sql-number: #FBBF24;
+  --sql-comment: #6E7685;
+  --tok-kw: #6AA9FF;
+  --tok-str: #4ADE80;
+  --tok-num: #FBBF24;
+  --tok-com: #6E7685;
+  --syn-key: #93C5FD;
+  --syn-bool: #F472B6;
+  --syn-fn: #60A5FA;
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.52), 0 0 0 1px var(--border-default);
+  --shadow-bar: 0 10px 28px rgba(0, 0, 0, 0.46), 0 0 0 1px var(--border-strong);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+  --cursor-text: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='20' viewBox='0 0 15 20' shape-rendering='crispEdges'%3E%3Cpath fill='%231C1E22' d='M4 1h3v1h1V1h3v1h1v1h-1v1H9v12h2v1h1v1h-1v1H8v-1H7v1H4v-1H3v-1h1v-1h2V4H4V3H3V2h1z'/%3E%3Cpath fill='%23F8FAFC' d='M4 2h3v1H4zM8 2h3v1H8zM7 3h1v14H7zM4 17h3v1H4zM8 17h3v1H8z'/%3E%3C/svg%3E") 7 10, text;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  /* Light Theme: Navicat 17 Authentic macOS Native Depth */
+  --bg-canvas: #FFFFFF;
+  --bg-surface: #FFFFFF;
+  --bg-chrome: #ECEEF2;
+  --bg-chrome-grad: linear-gradient(180deg, #F9FAFC 0%, #E7EAF0 100%);
+  --bg-header-grad: linear-gradient(180deg, #F8F9FB 0%, #ECEFF4 100%);
+  --bg-sidebar: #EAECEF;
+  --bg-panel: #F3F5F8;
+  --bg-tabbar: #DCE0E8;
+  --bg-tab-hover: rgba(15, 23, 42, 0.065);
+  --bg-elevated: #ECEFF4;
+  --bg-hover: rgba(15, 23, 42, 0.06);
+  --bg-active: #D5E6FA;
+  --bg-input: #FFFFFF;
+  --bg-zebra: #F7F9FC;
+  --bg-selected-row: #DCEBFC;
+  --bg-floating: rgba(255, 255, 255, 0.97);
+  --bg-backdrop: rgba(15, 23, 42, 0.28);
+
+  /* Navicat Iconic Solid macOS Blue Selection Bar (Tree & Objects) */
+  --nv-select-bg: #1B73E8;
+  --nv-select-bg-hover: #1565D0;
+  --nv-select-fg: #FFFFFF;
+  --nv-select-fg-muted: rgba(255, 255, 255, 0.84);
+
+  /* Crisp Native Borders */
+  --border-subtle: #E2E5EC;
+  --border-default: #C9CFD9;
+  --border-strong: #AEB6C5;
+  --border-chrome-bottom: #BFC6D2;
+  --chrome-specular: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+
+  /* Text Hierarchy (WCAG AA >= 4.5:1) */
+  --text-primary: #1A1D24;
+  --text-secondary: #485060;
+  --text-muted: #656E7F;
+
+  /* Navicat Accents */
+  --accent: #1B73E8;
+  --accent-primary: #1B73E8;
+  --accent-hover: #1462CA;
+  --accent-soft: #E2EEFC;
+  --accent-border: #99C2F5;
+  --accent-text: #135EC2;
+  --focus-ring: 0 0 0 2px rgba(27, 115, 232, 0.28);
+
+  /* Navicat Signature Emerald Green */
+  --ok: #1D9B56;
+  --ok-soft: rgba(29, 155, 86, 0.11);
+  --ok-border: rgba(29, 155, 86, 0.36);
+  --ok-text: #157D43;
+
+  /* Safety Amber */
+  --warn: #D97706;
+  --warn-soft: rgba(217, 119, 6, 0.11);
+  --warn-border: rgba(217, 119, 6, 0.42);
+  --warn-text: #B45309;
+
+  --stage-edit-bg: rgba(217, 119, 6, 0.09);
+  --stage-edit-border: rgba(217, 119, 6, 0.62);
+
+  /* Destructive Red */
+  --danger: #DC2626;
+  --danger-soft: rgba(220, 38, 38, 0.09);
+  --danger-border: rgba(220, 38, 38, 0.36);
+  --danger-text: #C51C1C;
+
+  /* Info */
+  --info: #1B73E8;
+  --info-soft: #E2EEFC;
+  --info-text: #135EC2;
+
+  /* Navicat Duotone Icon Palette (Light — Rich, Vibrant, Tactile) */
+  --nv-duotone-conn-fill: #D5F3E3;
+  --nv-duotone-conn-top: #A8E7C5;
+  --nv-duotone-conn-stroke: #188B4D;
+  --nv-duotone-conn-badge: #1D9B56;
+
+  --nv-duotone-query-fill: #D7F4F0;
+  --nv-duotone-query-stroke: #0D8477;
+
+  --nv-duotone-table-fill: #FFFFFF;
+  --nv-duotone-table-header: #1F78E5;
+  --nv-duotone-table-stroke: #1864C4;
+
+  --nv-duotone-view-fill: #EEF0FE;
+  --nv-duotone-view-header: #5B63E8;
+  --nv-duotone-view-stroke: #4950CC;
+
+  --nv-duotone-fn-fill: #FFECD8;
+  --nv-duotone-fn-stroke: #D96412;
+
+  --nv-duotone-saved-fill: #FEF3C7;
+  --nv-duotone-saved-stroke: #C67808;
+
+  --nv-duotone-model-fill: #EDE9FE;
+  --nv-duotone-model-stroke: #6D48DC;
+
+  --nv-duotone-backup-fill: #D7F5E9;
+  --nv-duotone-backup-top: #A8E7CF;
+  --nv-duotone-backup-stroke: #0F845D;
+
+  --nv-duotone-sync-fill: #DBF2FE;
+  --nv-duotone-sync-stroke: #087EA4;
+
+  --nv-duotone-neutral-fill: #E3E7EF;
+  --nv-duotone-neutral-stroke: #505A6E;
+
+  --nv-icon-ai: #7C3AED;
+
+  /* SQL Syntax Tokens */
+  --sql-keyword: #145EC9;
+  --sql-string: #15803D;
+  --sql-number: #B45309;
+  --sql-comment: #768092;
+  --tok-kw: #145EC9;
+  --tok-str: #15803D;
+  --tok-num: #B45309;
+  --tok-com: #768092;
+  --syn-key: #1D4ED8;
+  --syn-bool: #BE185D;
+  --syn-fn: #145EC9;
+
+  /* Shadows */
+  --shadow-sm: 0 1px 1px rgba(15, 23, 42, 0.08);
+  --shadow-float: 0 12px 32px rgba(15, 23, 42, 0.16), 0 0 0 1px var(--border-default);
+  --shadow-bar: 0 8px 22px rgba(15, 23, 42, 0.14), 0 0 0 1px var(--border-strong);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.18);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.30);
+  --cursor-text: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='20' viewBox='0 0 15 20' shape-rendering='crispEdges'%3E%3Cpath fill='%23FFFFFF' d='M4 1h3v1h1V1h3v1h1v1h-1v1H9v12h2v1h1v1h-1v1H8v-1H7v1H4v-1H3v-1h1v-1h2V4H4V3H3V2h1z'/%3E%3Cpath fill='%23111827' d='M4 2h3v1H4zM8 2h3v1H8zM7 3h1v14H7zM4 17h3v1H4zM8 17h3v1H8z'/%3E%3C/svg%3E") 7 10, text;
+}
+
+/* Global Keyboard Focus & Reduced Motion Compliance */
+:where(button, [role='button'], [role='tab'], input, select, textarea, a):focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

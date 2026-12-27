@@ -1,0 +1,965 @@
+/* ============================================================================
+ * Navicat 17 Native Desktop Ops Workbench — Strict Visual Alignment System
+ * - Single shared 16px horizontal rail (--ops-gutter) across ALL bars, panels,
+ *   tables, and footers.
+ * - Single underline tab level (top module bar only); sub-modes use seamless
+ *   single-border joined switchers (ZERO double rings / ZERO stacked underlines).
+ * - Uniform 28px control baseline across inputs, selects, buttons & switchers.
+ * - Symmetric 50/50 vertical axis locking Source -> Target directly onto the
+ *   Field Mapping table arrow column below.
+ * ============================================================================ */
+
+.rv-ops-workbench {
+  --ops-gutter: 16px;
+  --ops-ctrl-h: 28px;
+  --ops-radius: 6px;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: ops-workbench;
+}
+
+/* ---- Top 36px Module Tab Bar (The ONLY Underline Tab Bar) ---- */
+.rv-nv-ops-bar {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 var(--ops-gutter);
+  background: var(--bg-header-grad);
+  border-bottom: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.rv-nv-ops-bar .rv-nv-ops-seg {
+  display: inline-flex;
+  align-items: stretch;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  gap: 18px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.rv-nv-ops-bar .rv-nv-ops-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0 2px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: none;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-nv-ops-bar .rv-nv-ops-seg-btn:hover {
+  color: var(--text-primary);
+  background: transparent;
+}
+
+.rv-nv-ops-bar .rv-nv-ops-seg-btn.is-active {
+  background: transparent;
+  border-bottom-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.rv-nv-ops-ctx {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ---- Single-Border Seamless Joined Option Switcher (ZERO Double Ring) ---- */
+.rv-nv-ops-seg {
+  display: inline-flex;
+  align-items: stretch;
+  padding: 0;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  gap: 0;
+  overflow: hidden;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.rv-nv-ops-seg::-webkit-scrollbar {
+  display: none;
+}
+
+.rv-nv-ops-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-right: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.rv-nv-ops-seg-md .rv-nv-ops-seg-btn {
+  height: calc(var(--ops-ctrl-h) - 2px);
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.rv-nv-ops-seg-btn:last-child {
+  border-right: 0;
+}
+
+.rv-nv-ops-seg-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rv-nv-ops-seg-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+/* ---- Uniform 28px Control Button Helper ---- */
+.rv-nv-ctrl-btn {
+  height: var(--ops-ctrl-h);
+  padding: 0 11px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* ---- Full-Height Pane & Shared 16px Rail Workspace ---- */
+.rv-nv-ops-pane {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+/* Calm Mode Strip for Backup/Restore (no competing blue underline) */
+.rv-nv-ops-modebar {
+  height: 44px;
+  min-height: 44px;
+  padding: 0 var(--ops-gutter);
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.rv-nv-ops-subbar-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rv-nv-ops-workspace {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  padding: 14px var(--ops-gutter) 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.rv-nv-ops-workspace.is-scrollable {
+  overflow-y: auto;
+}
+
+/* ---- Flat Desktop Config Panel (Locked to 16px Left & Right Rails) ---- */
+.rv-nv-config-panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-default);
+  border-radius: var(--ops-radius);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.rv-nv-config-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 0;
+}
+
+/* Left-Aligned 2-Column Native Form Grid (Flush to Left Rail) */
+.rv-nv-form-grid {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: center;
+  row-gap: 10px;
+  column-gap: 14px;
+}
+
+.rv-nv-form-label {
+  text-align: left;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  line-height: var(--ops-ctrl-h);
+  white-space: nowrap;
+}
+
+.rv-nv-form-field {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rv-nv-path-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rv-nv-path-box {
+  flex: 1;
+  min-width: 0;
+  height: var(--ops-ctrl-h);
+  display: flex;
+  align-items: center;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.rv-nv-path-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.rv-nv-path-prefix {
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 9px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.rv-nv-path-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  padding: 0 9px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.rv-nv-check-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  min-height: var(--ops-ctrl-h);
+}
+
+.rv-nv-check-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--ops-ctrl-h);
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.rv-nv-check-item input {
+  margin: 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.rv-nv-inline-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: var(--ops-ctrl-h);
+}
+
+.rv-nv-inline-caption {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+/* ---- Shared Bordered Desktop Sheet Container (Backup Objects & Sync Mapping) ---- */
+.rv-nv-sheet-section {
+  flex: 1;
+  min-height: 160px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-default);
+  border-radius: var(--ops-radius);
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.rv-nv-sheet-head {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.rv-nv-sheet-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rv-nv-sheet-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.rv-nv-sheet-count {
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+
+.rv-nv-sheet-quick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rv-nv-sep-dot {
+  color: var(--text-muted);
+  opacity: 0.5;
+  font-size: 11px;
+}
+
+.rv-nv-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--accent-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rv-nv-link-btn:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.rv-nv-link-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.rv-nv-sheet-search {
+  width: 204px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rv-nv-sheet-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.rv-nv-sheet-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+
+.rv-nv-sheet-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rv-nv-sheet-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.rv-nv-sheet-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-canvas);
+}
+
+/* ---- Backup Objects Crisp Navicat Table ---- */
+.rv-nv-sheet-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+}
+
+.rv-nv-sheet-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 28px;
+  padding: 0 10px;
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-header-grad);
+  border-bottom: 1px solid var(--border-default);
+  border-right: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
+.rv-nv-sheet-table thead th:last-child {
+  border-right: 0;
+}
+
+.rv-nv-sheet-table tbody tr {
+  height: 30px;
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: pointer;
+  transition: background var(--dur-fast) ease;
+}
+
+.rv-nv-sheet-table tbody tr:nth-child(even) {
+  background: var(--bg-zebra);
+}
+
+.rv-nv-sheet-table tbody tr:hover {
+  background: var(--bg-hover);
+}
+
+.rv-nv-sheet-table tbody tr.is-unchecked-row {
+  opacity: 0.56;
+}
+
+.rv-nv-sheet-table tbody td {
+  padding: 0 10px;
+  border-right: 1px solid var(--border-subtle);
+  vertical-align: middle;
+  color: var(--text-primary);
+}
+
+.rv-nv-sheet-table tbody td:last-child {
+  border-right: 0;
+}
+
+.rv-nv-sheet-table input[type='checkbox'] {
+  margin: 0;
+  accent-color: var(--accent);
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.rv-nv-table-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.rv-nv-num-cell {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Restore View Components ---- */
+.rv-nv-dropstrip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--ops-radius);
+  border: 1.5px dashed var(--border-strong);
+  background: var(--bg-panel);
+  cursor: pointer;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.rv-nv-dropstrip:hover,
+.rv-nv-dropstrip.is-drag-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.rv-nv-dropstrip-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.rv-nv-dropstrip-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--accent-text);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.rv-nv-dropstrip-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rv-nv-dropstrip-text strong {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.rv-nv-dropstrip-text span {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.rv-nv-pipeline-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 9px 14px;
+  border-radius: var(--ops-radius);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-default);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.rv-nv-pipeline-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.rv-nv-pipeline-num {
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-grid;
+  place-items: center;
+}
+
+.rv-nv-pipeline-arrow {
+  color: var(--text-muted);
+  opacity: 0.6;
+}
+
+/* ---- Data Sync: Mathematically Symmetric Source -> Target & Aligned Options ---- */
+.rv-nv-sync-panel {
+  padding: 12px 14px;
+  gap: 10px;
+}
+
+.rv-nv-sync-endpoints {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 36px minmax(0, 1fr);
+  align-items: center;
+  gap: 0;
+}
+
+.rv-nv-sync-side {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.rv-nv-sync-tag {
+  width: 38px;
+  min-width: 38px;
+  height: 22px;
+  padding: 0;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rv-nv-sync-tag.is-target {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.rv-nv-sync-select,
+.rv-nv-sync-input {
+  height: var(--ops-ctrl-h);
+  min-width: 0;
+  flex: 1;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rv-nv-sync-conn {
+  flex: 1.35;
+}
+
+.rv-nv-sync-tbl {
+  flex: 0.65;
+}
+
+.rv-nv-sync-select:focus,
+.rv-nv-sync-input:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.rv-nv-sync-arrow {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  display: inline-grid;
+  place-items: center;
+  font-size: 12px;
+  justify-self: center;
+}
+
+/* Row 2-3: Exact Symmetric 2-Column Options Grid (Shares 36px Center Alley with Row 1 & Table) */
+.rv-nv-sync-opts-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  row-gap: 10px;
+  column-gap: 36px;
+}
+
+.rv-nv-sync-opt-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  height: var(--ops-ctrl-h);
+}
+
+.rv-nv-sync-opt-item.is-stretch {
+  width: 100%;
+}
+
+.rv-nv-sync-opt-label {
+  width: 38px;
+  min-width: 38px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rv-nv-sync-strategy-seg {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* ---- Data Sync Mapping Table (Zero Box-In-Box Clutter, Exact Center Axis) ---- */
+.rv-nv-map-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+}
+
+.rv-nv-map-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 28px;
+  padding: 0 10px;
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-header-grad);
+  border-bottom: 1px solid var(--border-default);
+  border-right: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rv-nv-map-table thead th:last-child {
+  border-right: 0;
+}
+
+.rv-nv-map-table tbody tr {
+  height: 32px;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background var(--dur-fast) ease, opacity var(--dur-fast) ease;
+}
+
+.rv-nv-map-table tbody tr:nth-child(even) {
+  background: var(--bg-zebra);
+}
+
+.rv-nv-map-table tbody tr:hover {
+  background: var(--bg-hover);
+}
+
+.rv-nv-map-table tbody tr.is-disabled-row {
+  opacity: 0.45;
+}
+
+.rv-nv-map-table tbody td {
+  padding: 0 10px;
+  border-right: 1px solid var(--border-subtle);
+  vertical-align: middle;
+}
+
+.rv-nv-map-table tbody td:last-child {
+  border-right: 0;
+}
+
+.rv-nv-map-table input[type='checkbox'] {
+  margin: 0;
+  accent-color: var(--accent);
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.rv-nv-map-select-cell {
+  padding: 2px 4px !important;
+}
+
+/* Borderless native spreadsheet cell selector (reveals crisp outline only on hover/focus) */
+.rv-nv-map-select {
+  width: 100%;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.rv-nv-map-select:hover {
+  border-color: var(--border-default);
+  background: var(--bg-surface);
+}
+
+.rv-nv-map-select:focus {
+  border-color: var(--accent);
+  background: var(--bg-input);
+  box-shadow: var(--focus-ring);
+}
+
+.rv-nv-map-arrow-cell {
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 0 !important;
+  user-select: none;
+}
+
+/* Diff Preview Summary Strip */
+.rv-nv-diff-summary-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 9px 14px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-default);
+  font-size: 12px;
+}
+
+.rv-nv-diff-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.rv-nv-diff-stat strong {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rv-nv-diff-stat.is-ok strong { color: var(--ok-text); }
+.rv-nv-diff-stat.is-accent strong { color: var(--accent-text); }
+.rv-nv-diff-stat.is-danger strong { color: var(--danger-text); }
+
+/* ---- Sticky 44px Native Action Footer (Aligned to 16px Rails) ---- */
+.rv-nv-ops-footer {
+  height: 44px;
+  min-height: 44px;
+  padding: 0 var(--ops-gutter);
+  background: var(--bg-header-grad);
+  border-top: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.rv-nv-ops-footer-msg {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rv-nv-ops-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* ---- Container-Query Responsive Discipline ---- */
+@container ops-workbench (max-width: 860px) {
+  .rv-nv-ops-ctx {
+    display: none;
+  }
+}
+
+@container ops-workbench (max-width: 640px) {
+  .rv-nv-sync-endpoints {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .rv-nv-sync-arrow {
+    display: none;
+  }
+  .rv-nv-sync-opts-grid {
+    grid-template-columns: minmax(0, 1fr);
+    column-gap: 0;
+  }
+  .rv-nv-sheet-search {
+    width: 148px;
+  }
+}

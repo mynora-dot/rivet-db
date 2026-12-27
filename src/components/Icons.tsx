@@ -95,14 +95,28 @@ export const IconRefresh: React.FC<IconProps> = ({ size = 13, className }) => (
   </svg>
 );
 
-export const IconPlay: React.FC<IconProps> = ({ size = 13, className }) => (
-  <svg {...baseProps(size, className)}>
+export const IconPlay: React.FC<IconProps & { filled?: boolean }> = ({
+  size = 13,
+  className,
+  filled = false,
+}) => (
+  <svg
+    {...baseProps(size, className)}
+    fill={filled ? 'currentColor' : 'none'}
+  >
     <polygon points="6 3 20 12 6 21 6 3" />
   </svg>
 );
 
-export const IconSquare: React.FC<IconProps> = ({ size = 12, className }) => (
-  <svg {...baseProps(size, className)}>
+export const IconSquare: React.FC<IconProps & { filled?: boolean }> = ({
+  size = 12,
+  className,
+  filled = false,
+}) => (
+  <svg
+    {...baseProps(size, className)}
+    fill={filled ? 'currentColor' : 'none'}
+  >
     <rect x="4" y="4" width="16" height="16" rx="2" />
   </svg>
 );
@@ -473,5 +487,96 @@ export const IconInfo: React.FC<IconProps> = ({ size = 14, className }) => (
     <circle cx="12" cy="12" r="10" />
     <line x1="12" y1="16" x2="12" y2="12" />
     <line x1="12" y1="8" x2="12.01" y2="8" />
+  </svg>
+);
+
+export const IconEyeOff: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+    <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
+    <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
+    <line x1="2" y1="2" x2="22" y2="22" />
+  </svg>
+);
+
+export const IconList: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <line x1="8" y1="6" x2="21" y2="6" />
+    <line x1="8" y1="12" x2="21" y2="12" />
+    <line x1="8" y1="18" x2="21" y2="18" />
+    <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
+    <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
+    <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconLayoutGrid: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="3" y="3" width="7" height="7" rx="1" />
+    <rect x="14" y="3" width="7" height="7" rx="1" />
+    <rect x="14" y="14" width="7" height="7" rx="1" />
+    <rect x="3" y="14" width="7" height="7" rx="1" />
+  </svg>
+);
+
+export const IconEnginePostgres: React.FC<IconProps> = ({ size = 24, className }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.65"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M7.5 14.5c-2.2-.3-3.8-2.1-3.8-4.8 0-3.2 2.2-5.7 5.5-5.7 1.1 0 2 .3 2.8.9.8-.6 1.7-.9 2.8-.9 3.3 0 5.5 2.5 5.5 5.7 0 2.8-1.5 4.9-3.6 5.3" />
+    <path d="M9.5 10.2c0 2.9-.2 5.9 1.6 7.4 1.1.9 2.5 1.1 3.4.3.7-.6.8-1.7.8-3.1v-4.6" />
+    <path d="M15.3 15.8c0 2 .8 3.7 2.3 3.7 1.1 0 1.9-.8 1.9-2" />
+    <circle cx="9.6" cy="9.2" r="0.85" fill="currentColor" stroke="none" />
+    <circle cx="14.4" cy="9.2" r="0.85" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconEngineMysql: React.FC<IconProps> = ({ size = 24, className }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.65"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M4 17.5c2.5-6.2 6.8-11 12.2-11.5 1.8-.2 3.3.5 4.3 1.8-.9.9-2.2 1.4-3.7 1.5 1.1 1.6 1.5 3.6 1.2 5.7" />
+    <path d="M7.5 12.2c2.2-.8 4.6-.5 6.4 1.1 1.1 1 1.8 2.4 2.1 4.2" />
+    <path d="M3.5 19.5c2.2-1.2 4.6-1.2 6.8 0 2.2 1.2 4.6 1.2 6.8 0 1.2-.6 2.3-.9 3.4-.9" />
+    <circle cx="15.8" cy="8.4" r="0.85" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconEngineSqlite: React.FC<IconProps> = ({ size = 24, className }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.65"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M14.5 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5L14.5 3z" />
+    <polyline points="14 3 14 8 19 8" />
+    <ellipse cx="12" cy="12.2" rx="3.8" ry="1.35" />
+    <path d="M8.2 12.2v4.6c0 .75 1.7 1.35 3.8 1.35s3.8-.6 3.8-1.35v-4.6" />
+    <path d="M8.2 14.5c0 .75 1.7 1.35 3.8 1.35s3.8-.6 3.8-1.35" />
   </svg>
 );

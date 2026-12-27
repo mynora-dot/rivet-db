@@ -837,15 +837,49 @@ async fn collect_mysql_views(pool: &MySqlPool) -> Result<Vec<ViewMeta>, DriverEr
     .await
     .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
 
+    let col_rows = sqlx::query(
+        "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE,
+                (c.IS_NULLABLE = 'YES') AS is_nullable
+         FROM information_schema.COLUMNS c
+         INNER JOIN information_schema.VIEWS v
+           ON v.TABLE_SCHEMA = c.TABLE_SCHEMA AND v.TABLE_NAME = c.TABLE_NAME
+         WHERE c.TABLE_SCHEMA = DATABASE()
+         ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut cols_by_view: HashMap<(String, String), Vec<ColumnMeta>> = HashMap::new();
+    for crow in col_rows {
+        let Ok(schema) = mysql_text(&crow, 0) else { continue };
+        let Ok(table) = mysql_text(&crow, 1) else { continue };
+        let Ok(col_name) = mysql_text(&crow, 2) else { continue };
+        let Ok(data_type) = mysql_text(&crow, 3) else { continue };
+        let nullable: bool = crow.try_get::<i64, _>(4).map(|n| n != 0).unwrap_or(true);
+        cols_by_view
+            .entry((schema, table))
+            .or_default()
+            .push(ColumnMeta {
+                name: col_name,
+                data_type,
+                nullable,
+                is_primary_key: false,
+            });
+    }
+
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let schema = mysql_text(&row, 0)?;
         let name = mysql_text(&row, 1)?;
         let definition_sql = mysql_optional_text(&row, 2);
+        let columns = cols_by_view
+            .remove(&(schema.clone(), name.clone()))
+            .unwrap_or_default();
         out.push(ViewMeta {
             schema: Some(schema),
             name,
-            columns: Vec::new(),
+            columns,
             definition_sql,
             is_materialized: false,
         });
@@ -934,6 +968,44 @@ async fn collect_mysql_routines(pool: &MySqlPool) -> Result<Vec<RoutineMeta>, Dr
     .await
     .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
 
+    let param_rows = sqlx::query(
+        "SELECT SPECIFIC_SCHEMA, SPECIFIC_NAME, ROUTINE_TYPE, PARAMETER_MODE, PARAMETER_NAME, DTD_IDENTIFIER
+         FROM information_schema.PARAMETERS
+         WHERE SPECIFIC_SCHEMA = DATABASE()
+           AND ORDINAL_POSITION > 0
+         ORDER BY SPECIFIC_NAME, ORDINAL_POSITION",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut params_by_routine: HashMap<(String, String, String), Vec<String>> = HashMap::new();
+    for prow in param_rows {
+        let Ok(schema) = mysql_text(&prow, 0) else { continue };
+        let Ok(name) = mysql_text(&prow, 1) else { continue };
+        let rtype = mysql_optional_text(&prow, 2).unwrap_or_default().to_uppercase();
+        let mode = mysql_optional_text(&prow, 3).unwrap_or_default();
+        let pname = mysql_optional_text(&prow, 4).unwrap_or_default();
+        let dtype = mysql_optional_text(&prow, 5).unwrap_or_default();
+        let mut piece = String::new();
+        if !mode.is_empty() && !(rtype == "FUNCTION" && mode.eq_ignore_ascii_case("IN")) {
+            piece.push_str(&mode);
+            piece.push(' ');
+        }
+        if !pname.is_empty() {
+            piece.push_str(&pname);
+            piece.push(' ');
+        }
+        piece.push_str(&dtype);
+        let trimmed = piece.trim().to_string();
+        if !trimmed.is_empty() {
+            params_by_routine
+                .entry((schema, name, rtype))
+                .or_default()
+                .push(trimmed);
+        }
+    }
+
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let schema = mysql_text(&row, 0)?;
@@ -941,6 +1013,10 @@ async fn collect_mysql_routines(pool: &MySqlPool) -> Result<Vec<RoutineMeta>, Dr
         let rtype = mysql_optional_text(&row, 2).unwrap_or_default();
         let return_type = mysql_optional_text(&row, 3);
         let definition_sql = mysql_optional_text(&row, 4);
+        let arguments = params_by_routine
+            .remove(&(schema.clone(), name.clone(), rtype.to_uppercase()))
+            .filter(|list| !list.is_empty())
+            .map(|list| list.join(", "));
         out.push(RoutineMeta {
             schema: Some(schema),
             name,
@@ -951,7 +1027,7 @@ async fn collect_mysql_routines(pool: &MySqlPool) -> Result<Vec<RoutineMeta>, Dr
             },
             language: Some("SQL".into()),
             return_type,
-            arguments: None,
+            arguments,
             definition_sql,
         });
     }

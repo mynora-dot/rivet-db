@@ -1,0 +1,560 @@
+/* ============================================================================
+ * Navicat 17 Signature "对象 (Objects)" Main Browser View
+ * - Authentic macOS/Navicat Solid Blue Selection (#1B73E8 + White Text)
+ * - Duotone Icons, Details Table, List & Icon Tile Views
+ * ============================================================================ */
+
+.rv-objects-pane {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: objects-pane;
+}
+
+/* Top Action Bar */
+.rv-objects-toolbar {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 10px;
+  background: var(--bg-header-grad);
+  border-bottom: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.rv-objects-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.rv-objects-tb-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.rv-objects-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-fast) ease,
+              border-color var(--dur-fast) ease,
+              color var(--dur-fast) ease;
+}
+
+.rv-objects-act-btn:hover:not(:disabled) {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-sm);
+}
+
+.rv-objects-act-btn.is-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.rv-objects-act-btn.is-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #ffffff;
+}
+
+.rv-objects-act-btn.is-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+  box-shadow: none;
+}
+
+.rv-objects-act-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.rv-objects-act-btn.is-primary:disabled {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+/* Secondary Strip: Object Category Tabs */
+.rv-objects-catbar {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.rv-objects-cats {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.rv-objects-cats::-webkit-scrollbar {
+  display: none;
+}
+
+.rv-objects-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 23px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-objects-cat-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rv-objects-cat-pill.is-active {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.rv-objects-cat-count {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.rv-objects-cat-pill.is-active .rv-objects-cat-count {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.rv-objects-scope-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Search & View Mode Switcher */
+.rv-objects-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  width: 184px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  color: var(--text-muted);
+  transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.rv-objects-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.rv-objects-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+
+.rv-objects-search input::placeholder {
+  color: var(--text-muted);
+}
+
+.rv-objects-view-switch {
+  display: inline-flex;
+  align-items: stretch;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  gap: 0;
+  overflow: hidden;
+}
+
+.rv-objects-view-btn {
+  width: 26px;
+  height: 23px;
+  border: 0;
+  border-right: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.rv-objects-view-btn:last-child {
+  border-right: 0;
+}
+
+.rv-objects-view-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rv-objects-view-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: none;
+}
+
+/* Main Content Body */
+.rv-objects-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-canvas);
+}
+
+/* ---- Details Table View (Navicat Classic Native Table) ---- */
+.rv-objects-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12.5px;
+}
+
+.rv-objects-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 28px;
+  padding: 0 11px;
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-header-grad);
+  border-bottom: 1px solid var(--border-default);
+  border-right: 1px solid var(--border-default);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.rv-objects-table thead th:last-child {
+  border-right: 0;
+}
+
+.rv-objects-table thead th.is-num,
+.rv-objects-table tbody td.is-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.rv-objects-table tbody tr {
+  height: 28px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background var(--dur-fast) ease;
+}
+
+.rv-objects-table tbody tr:nth-child(even) {
+  background: var(--bg-zebra);
+}
+
+.rv-objects-table tbody tr:hover {
+  background: var(--bg-hover);
+}
+
+/* Iconic Navicat Solid Blue Selected Table Row */
+.rv-objects-table tbody tr.is-selected {
+  background: var(--nv-select-bg);
+}
+
+.rv-objects-table tbody tr.is-selected td,
+.rv-objects-table tbody tr.is-selected .rv-muted {
+  color: var(--nv-select-fg);
+}
+
+.rv-objects-table tbody tr.is-selected td:not(:first-child) {
+  color: var(--nv-select-fg-muted);
+}
+
+.rv-objects-table tbody tr.is-selected .rv-icon-btn-xs {
+  color: var(--nv-select-fg);
+}
+
+.rv-objects-table tbody tr.is-selected .rv-icon-btn-xs:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.rv-objects-table tbody td {
+  padding: 0 11px;
+  color: var(--text-primary);
+  border-right: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rv-objects-table tbody td:last-child {
+  border-right: 0;
+}
+
+.rv-objects-name-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  font-weight: 500;
+}
+
+.rv-objects-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity var(--dur-fast) ease;
+}
+
+.rv-objects-table tbody tr:hover .rv-objects-row-actions,
+.rv-objects-table tbody tr.is-selected .rv-objects-row-actions {
+  opacity: 1;
+}
+
+/* ---- Compact Multi-Column List View ---- */
+.rv-objects-list-grid {
+  padding: 10px 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 4px 10px;
+  align-content: start;
+}
+
+.rv-objects-list-item {
+  height: 29px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--dur-fast) ease;
+}
+
+.rv-objects-list-item:hover {
+  background: var(--bg-hover);
+}
+
+.rv-objects-list-item.is-selected {
+  background: var(--nv-select-bg);
+  color: var(--nv-select-fg);
+  font-weight: 500;
+}
+
+.rv-objects-list-item.is-selected .rv-muted {
+  color: var(--nv-select-fg-muted);
+}
+
+/* ---- Icon Grid View (Classic Navicat Duotone Tile View) ---- */
+.rv-objects-tile-grid {
+  padding: 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  gap: 12px;
+  align-content: start;
+}
+
+.rv-objects-tile {
+  padding: 14px 10px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-align: center;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-objects-tile:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.rv-objects-tile.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.rv-objects-tile-icon {
+  width: 46px;
+  height: 46px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  display: inline-grid;
+  place-items: center;
+  box-shadow: var(--shadow-sm);
+}
+
+.rv-objects-tile.is-selected .rv-objects-tile-icon {
+  background: var(--bg-surface);
+  border-color: var(--accent-border);
+}
+
+.rv-objects-tile-name {
+  width: 100%;
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+}
+
+.rv-objects-tile.is-selected .rv-objects-tile-name {
+  background: var(--nv-select-bg);
+  color: var(--nv-select-fg);
+}
+
+.rv-objects-tile-meta {
+  max-width: 100%;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Container-Responsive Compacting */
+@container objects-pane (max-width: 780px) {
+  .rv-objects-act-btn.is-compact-label span {
+    display: none;
+  }
+  .rv-objects-act-btn.is-compact-label {
+    padding: 0 6px;
+  }
+  .rv-objects-search {
+    width: 128px;
+  }
+  .rv-objects-scope-meta {
+    display: none;
+  }
+}
+
+@container objects-pane (max-width: 580px) {
+  .rv-objects-act-btn span {
+    display: none;
+  }
+  .rv-objects-act-btn {
+    padding: 0 6px;
+  }
+  .rv-objects-search {
+    width: 104px;
+  }
+}
+
+/* Bottom Objects Summary Bar */
+.rv-objects-footer {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 12px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.rv-objects-empty {
+  height: 100%;
+  min-height: 240px;
+  padding: 32px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.rv-objects-empty-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.rv-objects-empty-desc {
+  max-width: 420px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}

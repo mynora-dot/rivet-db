@@ -9,6 +9,13 @@ import {
 import { isCapabilityActiveForDisplay } from '../store/security';
 import { selectActiveTabConnection } from '../store/selectors';
 import { createWorkspaceStore } from '../store/workspace';
+import {
+  buildConnectionUri,
+  countEnginesInCategory,
+  DATABASE_ENGINES,
+  filterEngines,
+  getEngineSpec,
+} from './engineRegistry';
 import { groupConnections, sortConnections } from './organization';
 
 describe('PostgreSQL Frontend Security, Unlock Display & Masking (T2-09)', () => {
@@ -164,5 +171,82 @@ describe('PostgreSQL Frontend Security, Unlock Display & Masking (T2-09)', () =>
     expect(Object.keys(base[1]!)).not.toContain('password');
     expect(base[1]?.state).toBe('degraded');
     expect(base[1]?.lastError?.retryable).toBe(true);
+  });
+});
+
+describe('Database Engine Registry & URI Builder', () => {
+  it('registers all currently supported engines with accurate capabilities and default ports', () => {
+    expect(DATABASE_ENGINES.map((e) => e.id)).toEqual(['postgres', 'mysql', 'sqlite']);
+    expect(countEnginesInCategory('all')).toBe(3);
+    expect(countEnginesInCategory('relational')).toBe(3);
+    expect(countEnginesInCategory('nosql')).toBe(0);
+    expect(countEnginesInCategory('domestic')).toBe(0);
+
+    const pg = getEngineSpec('postgres');
+    expect(pg.defaultPort).toBe('5432');
+    expect(pg.supportsNetwork).toBe(true);
+    expect(pg.supportsSchema).toBe(true);
+
+    const mysql = getEngineSpec('mysql');
+    expect(mysql.defaultPort).toBe('3306');
+    expect(mysql.supportsNetwork).toBe(true);
+    expect(mysql.supportsSchema).toBe(false);
+
+    const sqlite = getEngineSpec('sqlite');
+    expect(sqlite.defaultPort).toBe('');
+    expect(sqlite.supportsNetwork).toBe(false);
+    expect(sqlite.supportsSchema).toBe(false);
+  });
+
+  it('filters engines by category and live search keyword (name, alias, port)', () => {
+    expect(filterEngines('all', 'pg').map((e) => e.id)).toEqual(['postgres']);
+    expect(filterEngines('all', '3306').map((e) => e.id)).toEqual(['mysql']);
+    expect(filterEngines('relational', '本地').map((e) => e.id)).toEqual(['sqlite']);
+    expect(filterEngines('nosql', '').map((e) => e.id)).toEqual([]);
+  });
+
+  it('builds password-free connection URIs compatible with Rust URI parser', () => {
+    expect(
+      buildConnectionUri({
+        engine: 'postgres',
+        host: 'db.internal',
+        port: '5432',
+        database: 'orders',
+        username: 'admin',
+        tlsMode: 'verifyFull',
+      }),
+    ).toBe('postgres://admin@db.internal:5432/orders?sslmode=verify-full');
+
+    expect(
+      buildConnectionUri({
+        engine: 'mysql',
+        host: '127.0.0.1',
+        port: '3306',
+        database: 'shop',
+        username: 'root',
+        tlsMode: 'disable',
+      }),
+    ).toBe('mysql://root@127.0.0.1:3306/shop');
+
+    expect(
+      buildConnectionUri({
+        engine: 'sqlite',
+        database: '/var/data/app.db',
+      }),
+    ).toBe('sqlite:///var/data/app.db');
+
+    expect(
+      buildConnectionUri({
+        engine: 'sqlite',
+        database: 'C:\\data\\app.db',
+      }),
+    ).toBe('sqlite:///C:/data/app.db');
+
+    expect(
+      buildConnectionUri({
+        engine: 'sqlite',
+        database: ':memory:',
+      }),
+    ).toBe('sqlite::memory:');
   });
 });

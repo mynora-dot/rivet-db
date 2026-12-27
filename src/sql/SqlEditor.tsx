@@ -91,6 +91,7 @@ export interface SqlEditorProps {
   schemaSnapshot?: SchemaSnapshotDto | null;
   diagnostics?: SqlDiagnosticDto[];
   placeholder?: string;
+  readOnly?: boolean;
   aiInlineMode?: AiInlineCompletionModeDto;
   onRequestAiInlineComplete?: (input: {
     prefixSql: string;
@@ -135,7 +136,7 @@ const rivetEditorTheme = EditorView.theme({
     padding: '0 14px 0 10px',
   },
   '.cm-gutters': {
-    backgroundColor: 'var(--bg-canvas)',
+    backgroundColor: 'var(--bg-panel)',
     color: 'var(--text-muted)',
     borderRight: '1px solid var(--border-subtle)',
     fontSize: '11.5px',
@@ -164,11 +165,12 @@ const rivetEditorTheme = EditorView.theme({
     width: '10px',
   },
   '.cm-activeLine': {
-    backgroundColor: 'rgba(38, 128, 235, 0.045)',
+    backgroundColor: 'rgba(27, 115, 232, 0.04)',
   },
   '.cm-activeLineGutter': {
-    backgroundColor: 'rgba(38, 128, 235, 0.075)',
+    backgroundColor: 'rgba(27, 115, 232, 0.08)',
     color: 'var(--text-primary)',
+    fontWeight: '600',
   },
   '.cm-cursor, .cm-dropCursor': {
     borderLeftColor: 'var(--accent)',
@@ -239,6 +241,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
       schemaSnapshot = null,
       diagnostics = [],
       placeholder = '输入 SQL（支持多条查询或批量写入、Schema 智能补全、Alt+\\ AI 幽灵续写、Ctrl+Enter 执行）...',
+      readOnly = false,
       aiInlineMode = 'manual',
       onRequestAiInlineComplete,
       onChange,
@@ -254,6 +257,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
     const lintCompartmentRef = useRef(new Compartment());
     const prefsCompartmentRef = useRef(new Compartment());
     const completionCompartmentRef = useRef(new Compartment());
+    const readOnlyCompartmentRef = useRef(new Compartment());
 
     const editorFontSize = useSettingsStore((s) => s.settings.editorFontSize);
     const editorLineHeight = useSettingsStore((s) => s.settings.editorLineHeight);
@@ -591,6 +595,10 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
               editorWordWrap,
             ),
           ),
+          readOnlyCompartmentRef.current.of([
+            EditorState.readOnly.of(readOnly),
+            EditorView.editable.of(!readOnly),
+          ]),
           cmPlaceholder(placeholder),
           EditorView.contentAttributes.of({
             'data-rivet-sql-editor': 'true',
@@ -722,6 +730,17 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
         ),
       });
     }, [editorAutocomplete]);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: readOnlyCompartmentRef.current.reconfigure([
+          EditorState.readOnly.of(readOnly),
+          EditorView.editable.of(!readOnly),
+        ]),
+      });
+    }, [readOnly]);
 
     return <div ref={hostRef} className="rv-cm-host" onContextMenu={onContextMenu} />;
   },

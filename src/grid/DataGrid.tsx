@@ -5,10 +5,12 @@ import { ContextMenu, type ContextMenuState } from '../components/ContextMenu';
 import {
   IconArrowDown,
   IconArrowUp,
+  IconCheck,
   IconChevronLeft,
   IconChevronRight,
   IconColumns,
   IconCopy,
+  IconDownload,
   IconEdit,
   IconEye,
   IconFilter,
@@ -17,6 +19,7 @@ import {
   IconPanelRight,
   IconPlus,
   IconRefresh,
+  IconRotateCcw,
   IconSearch,
   IconTrash,
   IconX,
@@ -104,9 +107,22 @@ export interface DataGridProps {
   onPrevPage?: () => void;
   onNextPage?: () => void;
   onRefresh?: () => void;
+  hasServerFilter?: boolean;
+  serverFilterOpen?: boolean;
+  serverFilterActiveCount?: number;
+  serverFilterSummary?: string | null;
+  onToggleServerFilter?: () => void;
+  onClearServerFilter?: () => void;
+  serverFilterPanel?: React.ReactNode;
+  stagedChangeCount?: number;
+  committing?: boolean;
+  onCommitStaged?: () => void;
+  onDiscardStaged?: () => void;
+  onExport?: () => void;
+  resultStatusBadge?: React.ReactNode;
 }
 
-const ROW_HEIGHT = 31;
+const ROW_HEIGHT = 27;
 const COL_MIN_WIDTH = 104;
 const COL_MAX_AUTO_WIDTH = 320;
 const ROWNUM_WIDTH = 48;
@@ -209,6 +225,19 @@ export const DataGrid: React.FC<DataGridProps> = ({
   onPrevPage,
   onNextPage,
   onRefresh,
+  hasServerFilter = false,
+  serverFilterOpen = false,
+  serverFilterActiveCount = 0,
+  serverFilterSummary = null,
+  onToggleServerFilter,
+  onClearServerFilter,
+  serverFilterPanel,
+  stagedChangeCount = 0,
+  committing = false,
+  onCommitStaged,
+  onDiscardStaged,
+  onExport,
+  resultStatusBadge,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const defaultCopyFormat = useSettingsStore((s) => s.settings.gridDefaultCopyFormat);
@@ -324,6 +353,55 @@ export const DataGrid: React.FC<DataGridProps> = ({
     }
     return map;
   }, [foreignKeys]);
+
+  // Detect columns containing PII-masked values so we show one clean badge in the header
+  // instead of repeating [PII] boxes inside every cell.
+  const piiColumns = useMemo(() => {
+    const set = new Set<string>();
+    const sampleLimit = Math.min(rows.length, 60);
+    for (let c = 0; c < columns.length; c += 1) {
+      const colName = columns[c]!;
+      for (let r = 0; r < sampleLimit; r += 1) {
+        const cell = rows[r]?.[c];
+        if (!cell || cell.kind === 'null') continue;
+        if (formatEnvelopeForGrid(cell, cellFormatOptions).badge === 'PII') {
+          set.add(colName);
+          break;
+        }
+      }
+    }
+    return set;
+  }, [cellFormatOptions, columns, rows]);
+
+  // Detect numeric columns so column headers align cleanly with right-aligned numeric values.
+  const numericColumns = useMemo(() => {
+    const set = new Set<string>();
+    const sampleLimit = Math.min(rows.length, 30);
+    for (let c = 0; c < columns.length; c += 1) {
+      const colName = columns[c]!;
+      const meta = metaByName.get(colName);
+      if (meta?.dataType) {
+        const dt = meta.dataType.trim().toUpperCase();
+        if (
+          /(^|\b)(BIGINT|INT|INTEGER|SMALLINT|TINYINT|MEDIUMINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|SERIAL|BIGSERIAL|SMALLSERIAL|NUMBER|MONEY)\b/.test(
+            dt,
+          )
+        ) {
+          set.add(colName);
+          continue;
+        }
+      }
+      for (let r = 0; r < sampleLimit; r += 1) {
+        const cell = rows[r]?.[c];
+        if (!cell || cell.kind === 'null') continue;
+        if (formatEnvelopeForGrid(cell, cellFormatOptions).isNumeric) {
+          set.add(colName);
+        }
+        break;
+      }
+    }
+    return set;
+  }, [cellFormatOptions, columns, metaByName, rows]);
 
   // Visible ordered columns: pinned columns first, then unpinned columns in user order
   const orderedAllCols = useMemo(
@@ -761,20 +839,20 @@ export const DataGrid: React.FC<DataGridProps> = ({
     });
   };
 
-  const renderColumnConfigControl = (openUpward: boolean, compact: boolean) => (
+  const renderColumnConfigControl = (openUpward: boolean, variant: 'toolbar' | 'footer') => (
     <div style={{ position: 'relative' }}>
       <button
         type="button"
         className={
-          compact
+          variant === 'footer'
             ? `rv-grid-footer-btn ${showColConfig ? 'is-active' : ''}`
-            : `btn ${showColConfig ? 'btn-active' : ''}`
+            : `rv-grid-tb-btn ${showColConfig ? 'is-active' : ''}`
         }
         onClick={() => setShowColConfig((v) => !v)}
         title="列显示 / 隐藏 / 重排 / 冻结配置"
       >
         <IconColumns size={12} />
-        <span>列 ({visibleCols.length}/{columns.length})</span>
+        <span>列 {visibleCols.length}/{columns.length}</span>
       </button>
       {showColConfig && (
         <div
@@ -890,38 +968,49 @@ export const DataGrid: React.FC<DataGridProps> = ({
       )}
 
       {chromeMode === 'table' && (
-        <div className="rv-grid-toolbar">
-          <div className="rv-grid-toolbar-group">
-            <div className="rv-search-box" style={{ width: 160 }}>
+        <div className="rv-grid-toolbar is-table-bar">
+          <div className="rv-grid-tb-group">
+            <div className="rv-grid-tb-search">
               <IconSearch size={12} />
               <input
-                className="rv-search-input"
-                placeholder="页内快速过滤..."
+                className="rv-grid-tb-search-input"
+                placeholder="搜索当前页..."
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
               />
+              {filterText && (
+                <button
+                  type="button"
+                  className="rv-icon-btn-xs"
+                  onClick={() => setFilterText('')}
+                  title="清除页内搜索"
+                  aria-label="清除页内搜索"
+                >
+                  <IconX size={10} />
+                </button>
+              )}
             </div>
-            <span className="rv-muted mono">
-              {filterText.trim()
-                ? `${records.length} / ${rows.length} 行`
-                : exactTotalRows != null
-                  ? `共 ${exactTotalRows.toLocaleString()} 行 · 第 ${pageIndex + 1}/${totalPages} 页`
-                  : `${rows.length.toLocaleString()} / ${totalRows.toLocaleString()} 行`}
-            </span>
-            <label className="rv-inline-label">
-              <span>页大小</span>
-              <CustomSelect
-                className="mono"
-                style={{ width: 74 }}
-                ariaLabel="页大小"
-                value={String(pageState.limit)}
-                options={ALLOWED_PAGE_SIZES.map((sz) => ({
-                  value: String(sz),
-                  label: String(sz),
-                }))}
-                onChange={(v) => onChangePageSize(Number(v) as PageSize)}
-              />
-            </label>
+
+            {hasServerFilter && onToggleServerFilter && (
+              <button
+                type="button"
+                className={`rv-grid-tb-btn ${
+                  serverFilterOpen || serverFilterActiveCount > 0 ? 'is-active' : ''
+                }`}
+                onClick={onToggleServerFilter}
+                title={
+                  serverFilterSummary
+                    ? `服务端 WHERE 筛选已生效：${serverFilterSummary}`
+                    : '展开或收起服务端 WHERE 条件筛选'
+                }
+              >
+                <IconFilter size={12} />
+                <span>
+                  {serverFilterActiveCount > 0 ? `筛选 (${serverFilterActiveCount})` : '筛选'}
+                </span>
+              </button>
+            )}
+
             {selectionSummary && selectionSummary.total > 1 && (
               <span className="rv-grid-sel-badge mono">
                 已选 {selectionSummary.rCount}×{selectionSummary.cCount}
@@ -945,13 +1034,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
             )}
           </div>
 
-          <div className="rv-grid-toolbar-group">
-            {renderColumnConfigControl(false, false)}
-
+          <div className="rv-grid-tb-group">
             {editable && onAddInsertRow && (
               <button
                 type="button"
-                className="btn btn-primary"
+                className="rv-grid-tb-btn is-primary"
                 disabled={isLoading || columns.length === 0}
                 onClick={onAddInsertRow}
                 title="新增一行数据（暂存后按 Ctrl+S 原子提交）"
@@ -960,69 +1047,36 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 <span>新增行</span>
               </button>
             )}
-            <button
-              type="button"
-              className="btn"
-              disabled={isLoading || pageState.prevCursors.length === 0}
-              onClick={onPrevPage}
-              title="上一页"
-            >
-              <IconChevronLeft size={13} />
-              <span>上一页</span>
-            </button>
-            {onJumpToPage && totalPages != null && totalPages > 1 && (
-              <form
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const parsed = Number.parseInt(pageJumpDraft, 10);
-                  if (!Number.isFinite(parsed) || parsed < 1 || parsed > totalPages) {
-                    toast.warn(`请输入 1 ~ ${totalPages} 之间的页码`);
-                    return;
-                  }
-                  setPageJumpDraft('');
-                  onJumpToPage(parsed - 1);
-                }}
-              >
-                <input
-                  className="rv-input mono"
-                  style={{ width: 46, height: 24, fontSize: 11, textAlign: 'center' }}
-                  placeholder={`${pageIndex + 1}`}
-                  title={`输入页码 (1-${totalPages}) 后回车跳转`}
-                  value={pageJumpDraft}
-                  onChange={(e) => setPageJumpDraft(e.target.value)}
-                />
-              </form>
-            )}
-            <button
-              type="button"
-              className="btn"
-              disabled={isLoading || !pageState.nextCursor}
-              onClick={onNextPage}
-              title="下一页"
-            >
-              <span>下一页</span>
-              <IconChevronRight size={13} />
-            </button>
             {onRefresh && (
-              <button type="button" className="btn" disabled={isLoading} onClick={onRefresh}>
+              <button
+                type="button"
+                className="rv-grid-tb-btn"
+                disabled={isLoading}
+                onClick={onRefresh}
+                title="刷新当前页数据"
+              >
                 <IconRefresh size={12} />
                 <span>{isLoading ? '加载中' : '刷新'}</span>
               </button>
             )}
+            <span className="rv-grid-tb-sep" aria-hidden="true" />
+            {renderColumnConfigControl(false, 'toolbar')}
             {onToggleInspector && (
               <button
                 type="button"
-                className={`rv-icon-btn ${inspectorOpen ? 'is-active' : ''}`}
+                className={`rv-grid-tb-btn is-icon-only ${inspectorOpen ? 'is-active' : ''}`}
                 onClick={onToggleInspector}
                 title={inspectorOpen ? '收起表单/行详情抽屉' : '展开表单/行详情抽屉'}
+                aria-label="切换表单/行详情抽屉"
               >
-                <IconPanelRight size={14} />
+                <IconPanelRight size={13} />
               </button>
             )}
           </div>
         </div>
       )}
+
+      {chromeMode === 'table' && serverFilterOpen && serverFilterPanel}
 
       {/* Horizontal and vertical scrolling stays strictly inside .rv-grid-viewport */}
       <div
@@ -1059,6 +1113,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
               const fk = fkByColumn.get(colName);
               const shortType = meta?.dataType ? compactTypeName(meta.dataType) : '';
               const stickyLeft = stickyLeftByCol[colName];
+              const isNumCol = numericColumns.has(colName);
+              const isPiiCol = piiColumns.has(colName);
               return (
                 <div
                   key={colName}
@@ -1068,9 +1124,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 >
                   <button
                     type="button"
-                    className="rv-grid-th-btn rv-grid-th-stacked"
+                    className={`rv-grid-th-btn rv-grid-th-stacked ${isNumCol ? 'is-col-num' : ''}`}
                     onClick={() => handleHeaderClick(colName)}
-                    title={`${colName}${meta?.dataType ? ` (${meta.dataType})` : ''}${meta?.isPrimaryKey ? ' · PRIMARY KEY' : ''}${fk ? ` · FK → ${fk.toTable}(${fk.toColumn})` : ''}`}
+                    title={`${colName}${meta?.dataType ? ` (${meta.dataType})` : ''}${meta?.isPrimaryKey ? ' · PRIMARY KEY' : ''}${fk ? ` · FK → ${fk.toTable}(${fk.toColumn})` : ''}${isPiiCol ? ' · 已按 PII 安全策略脱敏' : ''}`}
                   >
                     <span className="rv-th-top-row">
                       <span className="rv-th-left">
@@ -1088,9 +1144,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         </span>
                       )}
                     </span>
-                    {shortType && (
-                      <span className="rv-th-type-line mono rv-truncate" title={meta?.dataType}>
-                        {shortType}
+                    {(shortType || isPiiCol) && (
+                      <span className="rv-th-sub-row">
+                        {shortType && (
+                          <span className="rv-th-type-line mono rv-truncate" title={meta?.dataType}>
+                            {shortType}
+                          </span>
+                        )}
+                        {isPiiCol && (
+                          <span className="rv-th-pii-badge mono" title="已按 PII 安全策略脱敏">
+                            PII
+                          </span>
+                        )}
                       </span>
                     )}
                   </button>
@@ -1339,11 +1404,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
                           title={
                             editorKind === 'blob'
                               ? '双击查看完整 BLOB 内容（按需从 Rust 读取）'
-                              : formatted.rawText && formatted.rawText !== formatted.text
-                                ? `${formatted.text}（原始值: ${formatted.rawText}）`
-                                : cellEditable
-                                  ? `${formatted.text}（双击编辑，Shift+点击多选，右键多格式复制）`
-                                  : `${formatted.text}（Shift+点击多选，右键多格式复制）`
+                              : formatted.badge === 'PII'
+                                ? `${formatted.text}（已按 PII 安全策略脱敏）`
+                                : formatted.rawText && formatted.rawText !== formatted.text
+                                  ? `${formatted.text}（原始值: ${formatted.rawText}）`
+                                  : cellEditable
+                                    ? `${formatted.text}（双击编辑，Shift+点击多选，右键多格式复制）`
+                                    : `${formatted.text}（Shift+点击多选，右键多格式复制）`
                           }
                           role="gridcell"
                           onMouseDown={(e) => {
@@ -1668,9 +1735,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                       {formatted.text}
                                     </span>
                                   )}
-                                  {formatted.badge && (
-                                    <span className="rv-cell-badge">{formatted.badge}</span>
-                                  )}
+                                  {formatted.badge &&
+                                    !(formatted.badge === 'PII' && piiColumns.has(colName)) && (
+                                      <span className="rv-cell-badge">{formatted.badge}</span>
+                                    )}
                                   {fk && !formatted.isNull && (
                                     <button
                                       type="button"
@@ -1715,35 +1783,236 @@ export const DataGrid: React.FC<DataGridProps> = ({
         )}
       </div>
 
-      {/* Navicat-style Compact Bottom Footer for SQL Console Results */}
+      {/* Navicat 17 Bottom Control Bar (CRUD + Record Count + Pagination) for Table Data View */}
+      {chromeMode === 'table' && (
+        <div className="rv-grid-result-footer is-table-footer">
+          <div className="rv-grid-result-footer-group mono">
+            <div className="rv-grid-nv-crud" role="group" aria-label="记录快捷操作">
+              <button
+                type="button"
+                className="rv-grid-nv-crud-btn"
+                disabled={!editable || !onAddInsertRow || isLoading || columns.length === 0}
+                onClick={() => onAddInsertRow?.()}
+                title={editable ? '新增记录 (+)' : '新增记录（当前连接为只读）'}
+                aria-label="新增记录"
+              >
+                <IconPlus size={12} />
+              </button>
+              <button
+                type="button"
+                className="rv-grid-nv-crud-btn is-danger"
+                disabled={!editable || !onToggleStageDelete || isLoading || selectedRowIndex == null}
+                onClick={() => selectedRowIndex != null && onToggleStageDelete?.(selectedRowIndex)}
+                title={editable ? '标记删除选中记录 (-)' : '删除记录（当前连接为只读）'}
+                aria-label="标记删除选中记录"
+              >
+                <IconTrash size={11} />
+              </button>
+              <button
+                type="button"
+                className="rv-grid-nv-crud-btn is-commit"
+                disabled={!editable || !onCommitStaged || committing || stagedChangeCount === 0}
+                onClick={() => onCommitStaged?.()}
+                title="应用全部暂存变更 (Ctrl+S)"
+                aria-label="应用全部暂存变更"
+              >
+                <IconCheck size={12} />
+              </button>
+              <button
+                type="button"
+                className="rv-grid-nv-crud-btn is-danger"
+                disabled={!editable || !onDiscardStaged || committing || stagedChangeCount === 0}
+                onClick={() => onDiscardStaged?.()}
+                title="放弃全部暂存变更"
+                aria-label="放弃全部暂存变更"
+              >
+                <IconRotateCcw size={11} />
+              </button>
+              {onRefresh && (
+                <button
+                  type="button"
+                  className="rv-grid-nv-crud-btn"
+                  disabled={isLoading}
+                  onClick={onRefresh}
+                  title="刷新当前页"
+                  aria-label="刷新当前页"
+                >
+                  <IconRefresh size={11} />
+                </button>
+              )}
+            </div>
+            <span className="rv-grid-tb-sep" aria-hidden="true" />
+            <span className="rv-muted">
+              {filterText.trim()
+                ? `匹配 ${records.length} / ${rows.length} 行`
+                : exactTotalRows != null
+                  ? `共 ${exactTotalRows.toLocaleString()} 行`
+                  : `${rows.length.toLocaleString()} / ${totalRows.toLocaleString()} 行`}
+            </span>
+            {serverFilterSummary && (
+              <span className="rv-grid-footer-where" title={`WHERE ${serverFilterSummary}`}>
+                <IconFilter size={10} />
+                <span className="rv-truncate">{serverFilterSummary}</span>
+                {onClearServerFilter && (
+                  <button
+                    type="button"
+                    className="rv-icon-btn-xs"
+                    title="清除 WHERE 筛选"
+                    aria-label="清除 WHERE 筛选"
+                    onClick={onClearServerFilter}
+                  >
+                    <IconX size={10} />
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
+
+          <div className="rv-grid-result-footer-group mono">
+            <label className="rv-grid-footer-size">
+              <span className="rv-muted">每页</span>
+              <CustomSelect
+                size="xs"
+                placement="up"
+                className="mono"
+                style={{ width: 64 }}
+                menuMinWidth={80}
+                ariaLabel="页大小"
+                value={String(pageState.limit)}
+                options={ALLOWED_PAGE_SIZES.map((sz) => ({
+                  value: String(sz),
+                  label: String(sz),
+                }))}
+                onChange={(v) => onChangePageSize(Number(v) as PageSize)}
+              />
+            </label>
+            <span className="rv-grid-tb-sep" aria-hidden="true" />
+            <div className="rv-grid-footer-pager">
+              <button
+                type="button"
+                className="rv-grid-footer-btn is-icon-only"
+                disabled={isLoading || pageState.prevCursors.length === 0}
+                onClick={onPrevPage}
+                title="上一页"
+                aria-label="上一页"
+              >
+                <IconChevronLeft size={12} />
+              </button>
+              {onJumpToPage && totalPages != null && totalPages > 1 ? (
+                <form
+                  className="rv-grid-footer-jump"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const parsed = Number.parseInt(pageJumpDraft, 10);
+                    if (!Number.isFinite(parsed) || parsed < 1 || parsed > totalPages) {
+                      toast.warn(`请输入 1 ~ ${totalPages} 之间的页码`);
+                      return;
+                    }
+                    setPageJumpDraft('');
+                    onJumpToPage(parsed - 1);
+                  }}
+                >
+                  <input
+                    className="rv-grid-footer-jump-input mono"
+                    placeholder={`${pageIndex + 1}`}
+                    title={`输入页码 (1-${totalPages}) 后回车跳转`}
+                    value={pageJumpDraft}
+                    onChange={(e) => setPageJumpDraft(e.target.value)}
+                  />
+                  <span className="rv-muted">/ {totalPages}</span>
+                </form>
+              ) : (
+                <span className="rv-grid-footer-page-label">
+                  {pageIndex + 1} / {totalPages ?? 1}
+                </span>
+              )}
+              <button
+                type="button"
+                className="rv-grid-footer-btn is-icon-only"
+                disabled={isLoading || !pageState.nextCursor}
+                onClick={onNextPage}
+                title="下一页"
+                aria-label="下一页"
+              >
+                <IconChevronRight size={12} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Navicat 17 Unified Bottom Result Control Bar (CRUD + Columns + Export + Filter + Count) */}
       {chromeMode === 'result' && (columns.length > 0 || isLoading) && (
         <div className="rv-grid-result-footer">
           <div className="rv-grid-result-footer-group">
-            {editable && onAddInsertRow && (
+            <div className="rv-grid-nv-crud" role="group" aria-label="结果集记录操作">
               <button
                 type="button"
-                className="rv-grid-footer-btn is-primary"
-                disabled={isLoading || columns.length === 0}
-                onClick={onAddInsertRow}
-                title="新增一行数据（暂存后按 Ctrl+S 原子提交）"
+                className="rv-grid-nv-crud-btn"
+                disabled={!editable || !onAddInsertRow || isLoading || columns.length === 0}
+                onClick={() => onAddInsertRow?.()}
+                title={editable ? '新增记录 (+)' : '当前结果集只读'}
+                aria-label="新增记录"
               >
                 <IconPlus size={12} />
-                <span>新增行</span>
               </button>
-            )}
-            {onRefresh && (
               <button
                 type="button"
-                className="rv-grid-footer-btn"
-                disabled={isLoading}
-                onClick={onRefresh}
-                title="重新执行刷新当前结果"
+                className="rv-grid-nv-crud-btn is-danger"
+                disabled={!editable || !onToggleStageDelete || isLoading || selectedRowIndex == null}
+                onClick={() => selectedRowIndex != null && onToggleStageDelete?.(selectedRowIndex)}
+                title={editable ? '标记删除选中记录 (-)' : '当前结果集只读'}
+                aria-label="标记删除选中记录"
               >
-                <IconRefresh size={11} />
-                <span>{isLoading ? '运行中' : '刷新'}</span>
+                <IconTrash size={11} />
+              </button>
+              <button
+                type="button"
+                className="rv-grid-nv-crud-btn is-commit"
+                disabled={!editable || !onCommitStaged || committing || stagedChangeCount === 0}
+                onClick={() => onCommitStaged?.()}
+                title="应用暂存变更 (Ctrl+S)"
+                aria-label="应用暂存变更"
+              >
+                <IconCheck size={12} />
+              </button>
+              <button
+                type="button"
+                className="rv-grid-nv-crud-btn is-danger"
+                disabled={!editable || !onDiscardStaged || committing || stagedChangeCount === 0}
+                onClick={() => onDiscardStaged?.()}
+                title="放弃暂存变更"
+                aria-label="放弃暂存变更"
+              >
+                <IconRotateCcw size={11} />
+              </button>
+              {onRefresh && (
+                <button
+                  type="button"
+                  className="rv-grid-nv-crud-btn"
+                  disabled={isLoading}
+                  onClick={onRefresh}
+                  title="重新执行并刷新当前结果"
+                  aria-label="刷新当前结果"
+                >
+                  <IconRefresh size={11} />
+                </button>
+              )}
+            </div>
+            {!(selectionSummary && selectionSummary.total > 1) && resultStatusBadge}
+            {columns.length > 0 && renderColumnConfigControl(true, 'footer')}
+            {onExport && (
+              <button
+                type="button"
+                className="rv-grid-footer-btn is-export-btn"
+                disabled={isLoading}
+                onClick={onExport}
+                title="导出当前结果集 (CSV / JSON / SQL)"
+              >
+                <IconDownload size={11} />
+                <span>导出</span>
               </button>
             )}
-            {columns.length > 0 && renderColumnConfigControl(true, true)}
             {columns.length > 0 && (
               <div className="rv-grid-footer-search">
                 <IconSearch size={11} />
@@ -1767,7 +2036,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
             )}
             {selectionSummary && selectionSummary.total > 1 && (
               <span className="rv-grid-sel-badge mono">
-                已选 {selectionSummary.rCount}×{selectionSummary.cCount}
+                <span className="rv-grid-sel-count">
+                  已选 {selectionSummary.rCount}×{selectionSummary.cCount}
+                </span>
                 <button
                   type="button"
                   title={`复制选区 (${defaultCopyFormat.toUpperCase()})`}
@@ -1788,20 +2059,20 @@ export const DataGrid: React.FC<DataGridProps> = ({
             )}
           </div>
 
-          <div className="rv-grid-result-footer-group mono">
-            <span className="rv-muted">
+          <div className="rv-grid-result-footer-group is-footer-right mono">
+            <span className="rv-muted rv-grid-footer-count">
               {filterText.trim()
                 ? `${records.length} / ${rows.length} 行`
                 : `共 ${rows.length.toLocaleString()} 行`}
             </span>
-            <label className="rv-grid-footer-size">
-              <span className="rv-muted">上限</span>
+            <label className="rv-grid-footer-size" title="每页显示上限">
+              <span className="rv-muted rv-grid-footer-size-label">上限</span>
               <CustomSelect
                 size="xs"
                 placement="up"
                 className="mono"
-                style={{ width: 64 }}
-                menuMinWidth={80}
+                style={{ width: 58 }}
+                menuMinWidth={76}
                 ariaLabel="页大小"
                 value={String(pageState.limit)}
                 options={ALLOWED_PAGE_SIZES.map((sz) => ({

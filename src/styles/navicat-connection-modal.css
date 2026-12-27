@@ -1,0 +1,456 @@
+/* ============================================================================
+ * Navicat 17 Native macOS Connection Dialog (Step 1 Engine Picker & Step 2 Properties)
+ * Clean compact native desktop proportions, vibrant brand emblems, macOS segmented tabs
+ * ============================================================================ */
+
+.rv-conn-backdrop {
+  align-items: center;
+  padding: 20px;
+}
+
+.rv-conn-modal {
+  --cm-chrome: var(--bg-chrome);
+  --cm-surface: var(--bg-surface);
+  --cm-input: var(--bg-input);
+  --cm-pad-x: 18px;
+  --cm-ctrl-h: 27px;
+  --cm-trail-w: 136px;
+  width: min(650px, calc(100vw - 40px));
+  height: auto;
+  max-height: calc(100vh - 56px);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+  color: var(--text-primary);
+}
+
+.rv-conn-modal.is-step-picker {
+  width: min(640px, calc(100vw - 40px));
+  height: min(440px, calc(100vh - 64px));
+}
+
+.rv-conn-modal.is-step-config {
+  width: min(588px, calc(100vw - 40px));
+  height: auto;
+  max-height: min(610px, calc(100vh - 56px));
+}
+
+/* Native macOS Sheet Window Header */
+.rv-conn-header {
+  height: 38px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 14px;
+  background: var(--bg-chrome-grad);
+  border-bottom: 1px solid var(--border-default);
+  box-shadow: var(--chrome-specular);
+  user-select: none;
+}
+
+.rv-conn-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.rv-conn-step-indicator {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
+/* Native macOS Controls inside Connection Modal */
+.rv-conn-input {
+  height: var(--cm-ctrl-h);
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  box-shadow: inset 0 1px 1px rgba(15, 23, 42, 0.04);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  outline: none;
+  min-width: 0;
+  transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.rv-conn-input:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.rv-conn-btn {
+  height: 27px;
+  padding: 0 12px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.rv-conn-btn-field {
+  height: var(--cm-ctrl-h);
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+.rv-conn-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFFFFF;
+  box-shadow: none;
+}
+
+.rv-conn-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.rv-conn-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-secondary);
+}
+
+/* ---- Step 1: Compact Navicat 17 Engine Picker ---- */
+.rv-conn-cat-nav {
+  width: 146px;
+  flex-shrink: 0;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border-default);
+  padding: 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rv-conn-cat-item {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.rv-conn-cat-item.is-empty-cat {
+  color: var(--text-muted);
+}
+
+.rv-conn-cat-item.is-active {
+  background: var(--nv-select-bg);
+  color: var(--nv-select-fg);
+  font-weight: 600;
+}
+
+.rv-conn-cat-item.is-active .rv-conn-cat-count {
+  color: var(--nv-select-fg-muted);
+  opacity: 1;
+}
+
+.rv-conn-picker-search-bar {
+  padding: 10px 16px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.rv-conn-search-input {
+  height: 27px;
+  padding-left: 28px;
+  padding-right: 26px;
+  font-size: 12px;
+}
+
+.rv-conn-engine-grid-wrap {
+  padding: 16px;
+  background: var(--bg-canvas);
+}
+
+.rv-conn-engine-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.rv-conn-engine-tile {
+  position: relative;
+  min-height: 122px;
+  padding: 16px 10px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  gap: 8px;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.rv-conn-engine-tile:hover {
+  background: var(--bg-panel);
+  border-color: var(--border-strong);
+}
+
+.rv-conn-engine-tile.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent), var(--shadow-sm);
+}
+
+.rv-conn-engine-check {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #FFFFFF;
+  display: inline-grid;
+  place-items: center;
+}
+
+.rv-conn-engine-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.rv-conn-engine-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rv-conn-picker-hint {
+  margin-top: 14px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* ---- Step 2: Navicat 17 Native macOS Connection Properties ---- */
+.rv-conn-nv-topstrip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px var(--cm-pad-x);
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+.rv-conn-nv-brand-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rv-conn-nv-brand-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.rv-conn-nv-brand-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.2;
+}
+
+.rv-conn-nv-brand-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
+
+/* Single-Border Seamless Joined Tab Strip (常规 | SSL | SSH | 代理 — zero double ring) */
+.rv-conn-nv-seg-tabs {
+  display: inline-flex;
+  align-items: stretch;
+  padding: 0;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  gap: 0;
+  overflow: hidden;
+}
+
+.rv-conn-nv-seg-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 11px;
+  border: 0;
+  border-right: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.rv-conn-nv-seg-tab:last-child {
+  border-right: 0;
+}
+
+.rv-conn-nv-seg-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rv-conn-nv-seg-tab.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+/* Compact Navicat Preferences Form Body */
+.rv-conn-form-body {
+  padding: 14px var(--cm-pad-x);
+  background: var(--bg-surface);
+  gap: 10px;
+}
+
+.rv-conn-hform {
+  gap: 9px;
+}
+
+.rv-hrow {
+  grid-template-columns: 82px minmax(0, 1fr);
+  column-gap: 12px;
+}
+
+.rv-hlabel {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  line-height: var(--cm-ctrl-h);
+}
+
+.rv-hcontrol {
+  min-height: var(--cm-ctrl-h);
+}
+
+.rv-conn-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 3px 0;
+}
+
+/* Single-Border Seamless Joined Environment Selector (zero double ring) */
+.rv-env-radio-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rv-env-seg-wrap {
+  display: inline-flex;
+  align-items: stretch;
+  padding: 0;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  gap: 0;
+  overflow: hidden;
+}
+
+.rv-env-radio-btn {
+  height: 25px;
+  padding: 0 12px;
+  border-radius: 0;
+  border: 0;
+  border-right: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.rv-env-radio-btn:last-child {
+  border-right: 0;
+}
+
+.rv-env-radio-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rv-env-radio-btn.is-selected {
+  box-shadow: none;
+}
+
+.rv-env-radio-btn.is-env-dev.is-selected {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.rv-env-radio-btn.is-env-staging.is-selected {
+  background: var(--info-soft);
+  color: var(--info-text);
+}
+
+.rv-env-radio-btn.is-env-prod.is-selected {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.rv-field-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rv-conn-footer {
+  height: 46px;
+  padding: 0 16px;
+  background: var(--bg-header-grad);
+  border-top: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.rv-conn-footer-left,
+.rv-conn-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}

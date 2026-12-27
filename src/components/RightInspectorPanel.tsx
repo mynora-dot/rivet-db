@@ -1,18 +1,21 @@
 import React, { useMemo, useState } from 'react';
-import type { SchemaSnapshotDto } from '../ipc/query_v1';
+import type { SchemaSnapshotDto, SchemaTableDto } from '../ipc/query_v1';
 import type { ConnectionView } from '../store/connection';
 import type { TabView } from '../store/workspace';
 import {
   IconCode,
   IconColumns,
   IconCopy,
-  IconDatabase,
+  IconEdit,
+  IconKey,
+  IconPlay,
   IconRefresh,
   IconSearch,
-  IconTable,
   IconX,
 } from './Icons';
+import { NvIconConnection, NvIconTable, NvMiniTable } from './NavicatIcons';
 import { CustomSelect } from './Select';
+import { toast } from './Toast';
 
 export type RightInspectorTab = 'info' | 'snippets' | 'columns';
 
@@ -104,6 +107,24 @@ export const BUILTIN_SQL_SNIPPETS: SqlSnippetItem[] = [
   },
 ];
 
+function buildQuickTableDdl(engine: string, table: SchemaTableDto): string {
+  const q = (id: string) =>
+    engine === 'mysql' ? `\`${id.replace(/`/g, '``')}\`` : `"${id.replace(/"/g, '""')}"`;
+  const pkCols = table.columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
+  const lines = table.columns.map(
+    (c) => `  ${q(c.name)} ${c.dataType || 'TEXT'}${c.nullable ? '' : ' NOT NULL'}`,
+  );
+  if (pkCols.length > 0) {
+    lines.push(`  PRIMARY KEY (${pkCols.map(q).join(', ')})`);
+  }
+  for (const fk of table.foreignKeys ?? []) {
+    lines.push(
+      `  FOREIGN KEY (${q(fk.fromColumn)}) REFERENCES ${q(fk.toTable)}(${q(fk.toColumn)})`,
+    );
+  }
+  return `CREATE TABLE ${q(table.name)} (\n${lines.join(',\n')}\n);`;
+}
+
 export interface RightInspectorPanelProps {
   activeTabKind: RightInspectorTab;
   onChangeTabKind: (next: RightInspectorTab) => void;
@@ -111,6 +132,7 @@ export interface RightInspectorPanelProps {
   activeConn: ConnectionView | null;
   generation: number;
   activeWorkspaceTab: TabView | null;
+  selectedObjectTableName?: string | null;
   schemaSnapshot: SchemaSnapshotDto | null;
   onInsertSnippet: (sql: string, label: string) => void;
   onRefreshSchema: () => void;
@@ -126,6 +148,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   activeConn,
   generation,
   activeWorkspaceTab,
+  selectedObjectTableName,
   schemaSnapshot,
   onInsertSnippet,
   onRefreshSchema,
@@ -160,6 +183,10 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
 
   const focusedTable = useMemo(() => {
     if (!schemaSnapshot) return null;
+    if (selectedObjectTableName) {
+      const matched = schemaSnapshot.tables.find((t) => t.name === selectedObjectTableName);
+      if (matched) return matched;
+    }
     if (activeWorkspaceTab?.tableName) {
       return (
         schemaSnapshot.tables.find((t) => t.name === activeWorkspaceTab.tableName) ??
@@ -168,7 +195,12 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
       );
     }
     return schemaSnapshot.tables[0] ?? null;
-  }, [activeWorkspaceTab?.tableName, schemaSnapshot]);
+  }, [activeWorkspaceTab?.tableName, schemaSnapshot, selectedObjectTableName]);
+
+  const focusedTableDdl = useMemo(() => {
+    if (!focusedTable) return '';
+    return buildQuickTableDdl(activeConn?.engine ?? 'sqlite', focusedTable);
+  }, [activeConn?.engine, focusedTable]);
 
   const filteredTables = useMemo(() => {
     const tables = schemaSnapshot?.tables ?? [];
@@ -187,7 +219,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
       aria-label="右侧辅助检查器"
       style={width ? { width } : undefined}
     >
-      {/* Navicat-style top 3-icon switcher + close */}
+      {/* Navicat 17 Top 3-Segment Switcher + Close */}
       <div className="rv-inspector-header">
         <div className="rv-inspector-tabs" role="tablist">
           <button
@@ -196,7 +228,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             aria-selected={activeTabKind === 'info'}
             className={`rv-inspector-tab-btn ${activeTabKind === 'info' ? 'is-active' : ''}`}
             onClick={() => onChangeTabKind('info')}
-            title="连接与对象信息 (Info)"
+            title="对象与连接信息 (Info)"
           >
             <span className="rv-inspector-info-glyph">i</span>
           </button>
@@ -232,7 +264,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
         </button>
       </div>
 
-      {/* Tab 1: SQL Snippets (matching Navicat right panel) */}
+      {/* Tab 1: SQL Snippets */}
       {activeTabKind === 'snippets' && (
         <>
           <div className="rv-inspector-filter-bar">
@@ -281,7 +313,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             <input
               type="text"
               className="rv-search-input"
-              placeholder="搜索"
+              placeholder="搜索代码段"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -289,100 +321,142 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
         </>
       )}
 
-      {/* Tab 2: Connection & Focused Object Info */}
+      {/* Tab 2: Navicat 17 Native Edge-to-Edge Object & Connection Inspector */}
       {activeTabKind === 'info' && (
         <div className="rv-inspector-scroll rv-inspector-info-body">
           {!activeConn ? (
-            <div className="rv-muted" style={{ fontSize: 12 }}>
+            <div className="rv-muted" style={{ padding: 16, fontSize: 12, textAlign: 'center' }}>
               未选择活动连接
             </div>
           ) : (
             <>
-              <div className="rv-info-section">
-                <div className="rv-info-section-head">
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <IconDatabase size={13} />
-                    <strong>连接摘要</strong>
-                  </span>
+              {/* Hero Object / Connection Identity */}
+              <div className="rv-nv-inspector-hero">
+                <span className="rv-nv-inspector-hero-icon">
+                  {focusedTable ? <NvIconTable size={24} /> : <NvIconConnection size={24} />}
+                </span>
+                <div className="rv-nv-inspector-hero-meta">
+                  <div className="rv-nv-inspector-hero-title mono rv-truncate" title={focusedTable?.name ?? activeConn.name}>
+                    {focusedTable ? focusedTable.name : activeConn.name}
+                  </div>
+                  <div className="rv-nv-inspector-hero-sub mono rv-truncate">
+                    {focusedTable
+                      ? `${activeConn.engine.toUpperCase()} · ${focusedTable.schema || 'main'} · ${focusedTable.columns.length} 列${focusedTable.rowCountEstimate != null ? ` · ${focusedTable.rowCountEstimate.toLocaleString()} 行` : ''}`
+                      : `${activeConn.engine.toUpperCase()} · ${activeConn.environment} · #${generation}`}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="rv-icon-btn-xs"
+                  title="刷新元数据"
+                  aria-label="刷新元数据"
+                  onClick={onRefreshSchema}
+                >
+                  <IconRefresh size={12} />
+                </button>
+              </div>
+
+              {/* Quick Navicat Action Bar */}
+              {focusedTable && (
+                <div className="rv-nv-inspector-actions">
                   <button
                     type="button"
-                    className="rv-icon-btn-xs"
-                    title="刷新 Schema"
-                    onClick={onRefreshSchema}
+                    className="btn btn-primary"
+                    onClick={() => onOpenTable(focusedTable.name)}
                   >
-                    <IconRefresh size={12} />
+                    <IconPlay size={11} />
+                    <span>打开表</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => onOpenTableSchema(focusedTable.name)}
+                  >
+                    <IconEdit size={11} />
+                    <span>设计表</span>
                   </button>
                 </div>
-                <dl className="rv-info-kv mono">
-                  <dt>名称</dt>
-                  <dd>{activeConn.name}</dd>
-                  <dt>引擎</dt>
-                  <dd>{activeConn.engine.toUpperCase()}</dd>
-                  <dt>环境</dt>
-                  <dd>{activeConn.environment}</dd>
-                  <dt>Generation</dt>
-                  <dd>#{generation}</dd>
-                  <dt>数据库</dt>
-                  <dd className="rv-truncate" title={activeConn.database}>
-                    {activeConn.database}
-                  </dd>
+              )}
+
+              {/* Section 1: General Metadata (Flat Key-Value) */}
+              <div className="rv-nv-inspector-section">
+                <div className="rv-nv-inspector-sec-head">
+                  <span>连接概览</span>
+                  <span className="mono rv-muted">{activeConn.environment}</span>
+                </div>
+                <dl className="rv-nv-inspector-kv mono">
+                  <div className="rv-nv-inspector-kv-row">
+                    <dt>连接名称</dt>
+                    <dd className="rv-truncate" title={activeConn.name}>{activeConn.name}</dd>
+                  </div>
+                  <div className="rv-nv-inspector-kv-row">
+                    <dt>数据库</dt>
+                    <dd className="rv-truncate" title={activeConn.database}>{activeConn.database}</dd>
+                  </div>
                   {activeConn.defaultSchema && (
-                    <>
+                    <div className="rv-nv-inspector-kv-row">
                       <dt>Schema</dt>
-                      <dd>{activeConn.defaultSchema}</dd>
-                    </>
+                      <dd className="rv-truncate">{activeConn.defaultSchema}</dd>
+                    </div>
                   )}
                   {schemaSnapshot && (
-                    <>
+                    <div className="rv-nv-inspector-kv-row">
                       <dt>对象统计</dt>
-                      <dd>
-                        {schemaSnapshot.tables.length} 表 · {schemaSnapshot.views?.length ?? 0} 视图 ·{' '}
-                        {schemaSnapshot.indexes?.length ?? 0} 索引
+                      <dd className="rv-truncate">
+                        {schemaSnapshot.tables.length}表 / {schemaSnapshot.views?.length ?? 0}视图 / {schemaSnapshot.indexes?.length ?? 0}索引
                       </dd>
-                      <dt>Schema Hash</dt>
-                      <dd className="rv-truncate" title={schemaSnapshot.schemaHash}>
-                        {schemaSnapshot.schemaHash.slice(0, 14)}…
-                      </dd>
-                    </>
+                    </div>
                   )}
                 </dl>
               </div>
 
+              {/* Section 2: Columns Breakdown */}
               {focusedTable && (
-                <div className="rv-info-section">
-                  <div className="rv-info-section-head">
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <IconTable size={13} />
-                      <strong className="mono">{focusedTable.name}</strong>
-                    </span>
-                    <div style={{ display: 'inline-flex', gap: 4 }}>
-                      <button
-                        type="button"
-                        className="btn rv-btn-xs"
-                        onClick={() => onOpenTable(focusedTable.name)}
-                      >
-                        数据
-                      </button>
-                      <button
-                        type="button"
-                        className="btn rv-btn-xs"
-                        onClick={() => onOpenTableSchema(focusedTable.name)}
-                      >
-                        设计
-                      </button>
-                    </div>
+                <div className="rv-nv-inspector-section">
+                  <div className="rv-nv-inspector-sec-head">
+                    <span>列结构 ({focusedTable.columns.length})</span>
+                    {focusedTable.foreignKeys && focusedTable.foreignKeys.length > 0 && (
+                      <span className="mono rv-muted">{focusedTable.foreignKeys.length} FK</span>
+                    )}
                   </div>
-                  <div className="rv-info-col-list mono">
+                  <div className="rv-nv-inspector-cols mono">
                     {focusedTable.columns.map((c) => (
-                      <div key={c.name} className="rv-info-col-row">
-                        <span className="rv-truncate">
-                          {c.isPrimaryKey ? '🔑 ' : ''}
-                          {c.name}
+                      <div key={c.name} className="rv-nv-inspector-col-row">
+                        <span className="rv-info-col-name rv-truncate" title={`${c.name} ${c.dataType}${c.nullable ? '' : ' NOT NULL'}`}>
+                          {c.isPrimaryKey && (
+                            <span className="rv-info-pk-icon" title="主键">
+                              <IconKey size={11} />
+                            </span>
+                          )}
+                          <span className="rv-truncate">{c.name}</span>
                         </span>
-                        <span className="rv-muted">{c.dataType}</span>
+                        <span className="rv-nv-inspector-type">{c.dataType}</span>
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {/* Section 3: Native Navicat DDL Preview */}
+              {focusedTable && focusedTableDdl && (
+                <div className="rv-nv-inspector-section">
+                  <div className="rv-nv-inspector-sec-head">
+                    <span>DDL 预览</span>
+                    <button
+                      type="button"
+                      className="rv-icon-btn-xs"
+                      title="复制 DDL"
+                      aria-label="复制 DDL"
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(focusedTableDdl)
+                          .then(() => toast.success(`已复制 ${focusedTable.name} 的 DDL`));
+                      }}
+                    >
+                      <IconCopy size={11} />
+                    </button>
+                  </div>
+                  <pre className="rv-nv-inspector-ddl mono">{focusedTableDdl}</pre>
                 </div>
               )}
             </>
@@ -393,7 +467,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
       {/* Tab 3: Quick Schema Outline & Field Click-to-Insert */}
       {activeTabKind === 'columns' && (
         <>
-          <div className="rv-inspector-scroll rv-inspector-info-body">
+          <div className="rv-inspector-scroll">
             {filteredTables.length === 0 ? (
               <div className="rv-muted" style={{ padding: '16px 8px', fontSize: 12, textAlign: 'center' }}>
                 暂无表元数据
@@ -408,7 +482,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                       onClick={() => onInsertSnippet(tbl.name, `表名 ${tbl.name}`)}
                       title="点击插入表名到 SQL"
                     >
-                      <IconTable size={12} />
+                      <NvMiniTable size={13} />
                       <span>{tbl.name}</span>
                     </button>
                     <button
@@ -429,8 +503,12 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                         title={`${c.name} (${c.dataType}) · 点击插入`}
                         onClick={() => onInsertSnippet(c.name, `列名 ${c.name}`)}
                       >
-                        {c.isPrimaryKey ? 'PK ' : ''}
-                        {c.name}
+                        {c.isPrimaryKey && (
+                          <span className="rv-info-pk-icon">
+                            <IconKey size={10} />
+                          </span>
+                        )}
+                        <span>{c.name}</span>
                       </button>
                     ))}
                   </div>

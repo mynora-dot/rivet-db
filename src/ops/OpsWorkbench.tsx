@@ -50,11 +50,11 @@ import {
   IconSave,
   IconSearch,
   IconShield,
-  IconTable,
   IconTransfer,
   IconTrash,
   IconUnlock,
 } from '../components/Icons';
+import { NvMiniTable } from '../components/NavicatIcons';
 import { toast } from '../components/Toast';
 import type { ConnectionView } from '../store/connection';
 import type { CapabilityView } from '../store/security';
@@ -92,10 +92,18 @@ function shortEnvelopeText(v: ValueEnvelopeV2 | undefined): string {
   return 'text' in v ? v.text : '';
 }
 
-function makeBackupFilename(connName: string): string {
-  const safe = connName.replace(/[^a-zA-Z0-9_-]/g, '_');
+function makeBackupFilename(connName: string, database?: string | null, engine?: string): string {
+  const cleanPart = (raw?: string | null): string =>
+    (raw ?? '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+  const safeName = cleanPart(connName);
+  const safeDb = cleanPart(database);
+  const safeEngine = cleanPart(engine) || 'db';
+  const base = safeName || safeDb || safeEngine;
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-  return `backups/${safe}-${stamp}.sql`;
+  return `backups/${base}-${stamp}.sql`;
 }
 
 const PII_CLASS_OPTIONS: Array<{ value: PiiClassDto; label: string; desc: string }> = [
@@ -147,6 +155,14 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   onSchemaChanged,
 }) => {
   const [subView, setSubView] = useState<OpsSubView>(initialSubView);
+  const [backupSubMode, setBackupSubMode] = useState<'backup' | 'restore'>('backup');
+  const [backupTableSearch, setBackupTableSearch] = useState('');
+  const [syncWorkTab, setSyncWorkTab] = useState<'mapping' | 'diff'>('mapping');
+
+  useEffect(() => {
+    setSubView(initialSubView);
+  }, [initialSubView]);
+
   const hasValidCapability = Boolean(
     capability && !capability.revoked && capability.expiresAtMs > Date.now(),
   );
@@ -154,13 +170,16 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   // ==========================================================================
   // 1. Backup & Restore state
   // ==========================================================================
+  const availableTableMetas = useMemo(() => schemaSnapshot?.tables ?? [], [schemaSnapshot]);
   const availableTables = useMemo(
-    () => (schemaSnapshot?.tables ?? []).map((t) => t.name),
-    [schemaSnapshot],
+    () => availableTableMetas.map((t) => t.name),
+    [availableTableMetas],
   );
+  const [backupAllTables, setBackupAllTables] = useState(true);
   const [selectedTables, setSelectedTables] = useState<string[]>([]);
+  const backupMasterCheckRef = useRef<HTMLInputElement | null>(null);
   const [backupFileName, setBackupFileName] = useState<string>(() =>
-    makeBackupFilename(conn.name),
+    makeBackupFilename(conn.name, conn.database, conn.engine),
   );
   const [includeSchema, setIncludeSchema] = useState(true);
   const [includeData, setIncludeData] = useState(true);
@@ -373,6 +392,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
         columnMappings: validatedSyncMappings.mappings,
       });
       setSyncPreview(res);
+      setSyncWorkTab('diff');
       toast.info(
         `比对完成：新增 ${res.insertCount} · 更新 ${res.updateCount} · 删除 ${res.deleteCount} · 一致 ${res.unchangedCount}`,
       );
@@ -429,7 +449,8 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
 
   // Reset per-connection state when switching connections
   useEffect(() => {
-    setBackupFileName(makeBackupFilename(conn.name));
+    setBackupFileName(makeBackupFilename(conn.name, conn.database, conn.engine));
+    setBackupAllTables(true);
     setSelectedTables([]);
     setRestoreHandle(null);
     setRestoreFileName('');
@@ -437,7 +458,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
     setRestoreResult(null);
     setRestoreError(null);
     setRestoreConfirmInput('');
-  }, [conn.id, conn.name]);
+  }, [conn.database, conn.engine, conn.id, conn.name]);
 
   const loadActivity = useCallback(async () => {
     setActivityLoading(true);
@@ -518,7 +539,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
         generation,
         ownerId,
         destinationHandle: destHandle,
-        tables: selectedTables,
+        tables: backupAllTables ? [] : selectedTables,
         includeSchema,
         includeData,
         dropIfExists,
@@ -766,895 +787,979 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
     }
   };
 
+  const effectiveBackupCount = backupAllTables
+    ? availableTables.length
+    : selectedTables.length;
+  const allBackupTablesSelected =
+    availableTables.length > 0 &&
+    (backupAllTables || selectedTables.length === availableTables.length);
+  const someBackupTablesSelected =
+    !backupAllTables &&
+    selectedTables.length > 0 &&
+    selectedTables.length < availableTables.length;
+
+  useEffect(() => {
+    if (backupMasterCheckRef.current) {
+      backupMasterCheckRef.current.indeterminate = someBackupTablesSelected;
+    }
+  }, [someBackupTablesSelected]);
+
+  const toggleAllBackupTables = () => {
+    if (allBackupTablesSelected) {
+      setBackupAllTables(false);
+      setSelectedTables([]);
+    } else {
+      setBackupAllTables(true);
+      setSelectedTables([]);
+    }
+  };
+
   const toggleTableSelection = (tbl: string) => {
-    setSelectedTables((prev) =>
-      prev.includes(tbl) ? prev.filter((x) => x !== tbl) : [...prev, tbl],
-    );
+    if (backupAllTables) {
+      const remaining = availableTables.filter((x) => x !== tbl);
+      setBackupAllTables(false);
+      setSelectedTables(remaining);
+      return;
+    }
+    setSelectedTables((prev) => {
+      const next = prev.includes(tbl) ? prev.filter((x) => x !== tbl) : [...prev, tbl];
+      if (availableTables.length > 0 && next.length === availableTables.length) {
+        setBackupAllTables(true);
+        return [];
+      }
+      return next;
+    });
   };
 
   const envTone =
     conn.environment === 'PROD' ? 'is-prod' : conn.environment === 'STAGING' ? 'is-staging' : 'is-dev';
 
+  const backupCanRun =
+    (includeSchema || includeData) && (backupAllTables || selectedTables.length > 0);
+
   const backupSummaryText = useMemo(() => {
     if (!includeSchema && !includeData) return '请至少勾选一项导出内容（结构或数据）';
-    const tablePart =
-      selectedTables.length === 0
-        ? `全部 ${availableTables.length} 张表`
-        : `已选 ${selectedTables.length} / ${availableTables.length} 张表`;
+    if (!backupAllTables && selectedTables.length === 0) {
+      return '请至少勾选 1 张要备份的数据表';
+    }
+    const tablePart = backupAllTables
+      ? `全部 ${availableTables.length} 张表`
+      : `已选 ${selectedTables.length} / ${availableTables.length} 张表`;
     const parts = [
       includeSchema ? 'DDL' : null,
       includeData ? '数据' : null,
       dropIfExists ? 'DROP' : null,
     ].filter(Boolean);
-    return `将备份 ${tablePart} · 含 ${parts.join(' + ')}`;
-  }, [availableTables.length, dropIfExists, includeData, includeSchema, selectedTables.length]);
+    return `将备份 ${tablePart} · 含 ${parts.join(' + ')} · 原子临时文件写入`;
+  }, [
+    availableTables.length,
+    backupAllTables,
+    dropIfExists,
+    includeData,
+    includeSchema,
+    selectedTables.length,
+  ]);
+
+  const filteredBackupTableMetas = useMemo(() => {
+    const q = backupTableSearch.trim().toLowerCase();
+    if (!q) return availableTableMetas;
+    return availableTableMetas.filter((t) => t.name.toLowerCase().includes(q));
+  }, [availableTableMetas, backupTableSearch]);
 
   const navItems: Array<{ key: OpsSubView; label: string; icon: React.ReactNode }> = [
-    { key: 'backup', label: '备份与恢复', icon: <IconDatabase size={13} /> },
-    { key: 'sync', label: '数据迁移与同步', icon: <IconTransfer size={13} /> },
-    { key: 'activity', label: '活动监控', icon: <IconActivity size={13} /> },
-    { key: 'audit', label: '审计日志', icon: <IconShield size={13} /> },
-    { key: 'pii', label: '脱敏规则', icon: <IconEye size={13} /> },
+    { key: 'backup', label: '备份与恢复', icon: <IconDatabase size={12} /> },
+    { key: 'sync', label: '数据同步', icon: <IconTransfer size={12} /> },
+    { key: 'activity', label: '活动监控', icon: <IconActivity size={12} /> },
+    { key: 'audit', label: '审计日志', icon: <IconShield size={12} /> },
+    { key: 'pii', label: '脱敏规则', icon: <IconEye size={12} /> },
   ];
 
   return (
     <div className="rv-ops-workbench">
-      {/* Crisp Top Shell Header */}
-      <header className="rv-ops-header">
-        <div className="rv-ops-header-inner">
-          <div className="rv-ops-brand">
-            <span className="rv-ops-brand-icon">
-              <IconShield size={16} />
-            </span>
-            <div className="rv-ops-brand-text">
-              <div className="rv-ops-brand-row">
-                <h2 className="rv-ops-title">运维与安全中心</h2>
-                <span className={`rv-ops-env-pill mono ${envTone}`}>{conn.environment}</span>
-              </div>
-              <div className="rv-ops-subtitle mono">
-                <span>{conn.name}</span>
-                <span className="rv-ops-sep">·</span>
-                <span>{conn.engine.toUpperCase()}</span>
-                {conn.database && (
-                  <>
-                    <span className="rv-ops-sep">·</span>
-                    <span>{conn.database}</span>
-                  </>
-                )}
-                <span className="rv-ops-sep">·</span>
-                <span className="rv-ops-cap-inline">
-                  {conn.environment === 'PROD' ? (
-                    hasValidCapability ? (
-                      <>
-                        <IconUnlock size={11} />
-                        <span>临时写入已解锁</span>
-                      </>
-                    ) : (
-                      <>
-                        <IconLock size={11} />
-                        <span>生产只读保护</span>
-                      </>
-                    )
-                  ) : conn.readOnly ? (
-                    <>
-                      <IconLock size={11} />
-                      <span>只读模式</span>
-                    </>
-                  ) : (
-                    <>
-                      <IconUnlock size={11} />
-                      <span>可读写</span>
-                    </>
-                  )}
-                </span>
-              </div>
-            </div>
-          </div>
+      {/* Slim 36px Navicat 17 Tool Header */}
+      <header className="rv-nv-ops-bar">
+        <nav className="rv-nv-ops-seg" role="tablist" aria-label="运维中心模块">
+          {navItems.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              aria-selected={subView === item.key}
+              className={`rv-nv-ops-seg-btn ${subView === item.key ? 'is-active' : ''}`}
+              onClick={() => setSubView(item.key)}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </nav>
 
-          <nav className="rv-ops-subtabs" role="tablist" aria-label="运维中心模块">
-            {navItems.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                role="tab"
-                aria-selected={subView === item.key}
-                className={`rv-ops-subtab ${subView === item.key ? 'is-active' : ''}`}
-                onClick={() => setSubView(item.key)}
-              >
-                <span className="rv-ops-subtab-icon">{item.icon}</span>
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </nav>
+        <div className="rv-nv-ops-ctx mono">
+          <span className={`rv-ops-env-pill ${envTone}`}>{conn.environment}</span>
+          <span className="rv-truncate" style={{ maxWidth: 150, color: 'var(--text-primary)', fontWeight: 500 }}>
+            {conn.name}
+          </span>
+          <span className="rv-muted">·</span>
+          <span>{conn.database || conn.engine.toUpperCase()}</span>
+          <span className="rv-muted">·</span>
+          <span className="rv-ops-cap-inline">
+            {conn.environment === 'PROD' ? (
+              hasValidCapability ? (
+                <>
+                  <IconUnlock size={11} />
+                  <span>临时解锁</span>
+                </>
+              ) : (
+                <>
+                  <IconLock size={11} />
+                  <span>只读保护</span>
+                </>
+              )
+            ) : conn.readOnly ? (
+              <>
+                <IconLock size={11} />
+                <span>只读</span>
+              </>
+            ) : (
+              <>
+                <IconUnlock size={11} />
+                <span>可读写</span>
+              </>
+            )}
+          </span>
         </div>
       </header>
 
-      <div className="rv-ops-content">
-        {/* ==================================================================== */}
-        {/* Sub-view 1: Logical Backup & Transactional Restore                   */}
-        {/* ==================================================================== */}
-        {subView === 'backup' && (
-          <div className="rv-ops-stack">
-            {/* Compact Overview KPI Strip */}
-            <div className="rv-ops-kpi-row">
-              <div className="rv-ops-kpi-card">
-                <span className="rv-ops-kpi-label">当前目标</span>
-                <strong className="rv-ops-kpi-val rv-truncate" title={conn.name}>
-                  {conn.name}
-                </strong>
-                <span className="rv-ops-kpi-sub mono">
-                  {conn.engine.toUpperCase()} · {conn.database || 'default'}
-                </span>
-              </div>
-              <div className="rv-ops-kpi-card">
-                <span className="rv-ops-kpi-label">备份范围</span>
-                <strong className="rv-ops-kpi-val mono">
-                  {selectedTables.length === 0
-                    ? `全部 ${availableTables.length} 张表`
-                    : `${selectedTables.length} / ${availableTables.length} 张表`}
-                </strong>
-                <span className="rv-ops-kpi-sub">
-                  {includeSchema && includeData
-                    ? '表结构 DDL + 数据 INSERT'
-                    : includeSchema
-                      ? '仅表结构 DDL'
-                      : includeData
-                        ? '仅表数据 INSERT'
-                        : '未选择导出项'}
-                </span>
-              </div>
-              <div className="rv-ops-kpi-card">
-                <span className="rv-ops-kpi-label">隐私脱敏策略</span>
-                <strong
-                  className={`rv-ops-kpi-val ${maskMode === 'masked' ? 'is-ok' : 'is-warn'}`}
-                >
-                  {maskMode === 'masked' ? '安全脱敏' : '明文授权'}
-                </strong>
-                <span className="rv-ops-kpi-sub">
-                  {maskMode === 'masked'
-                    ? '自动屏蔽邮箱、手机、密钥等字段'
-                    : hasValidCapability
-                      ? '已持有临时明文导出授权'
-                      : '需申请临时 WriteCapability'}
-                </span>
-              </div>
-              <div className="rv-ops-kpi-card">
-                <span className="rv-ops-kpi-label">写入与回滚保障</span>
-                <strong className="rv-ops-kpi-val">原子级保护</strong>
-                <span className="rv-ops-kpi-sub">临时文件落盘 · 单事务回滚 · 加密审计</span>
-              </div>
+      {/* ==================================================================== */}
+      {/* Sub-view 1: Navicat 17 Logical Backup & Safe Transactional Restore   */}
+      {/* ==================================================================== */}
+      {subView === 'backup' && (
+        <div className="rv-nv-ops-pane">
+          {/* Calm Mode Strip: Single-Border Joined Switcher (NO stacked underline tabs) */}
+          <div className="rv-nv-ops-modebar">
+            <div className="rv-nv-ops-seg rv-nv-ops-seg-md" role="tablist" aria-label="备份与恢复模式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={backupSubMode === 'backup'}
+                className={`rv-nv-ops-seg-btn ${backupSubMode === 'backup' ? 'is-active' : ''}`}
+                onClick={() => setBackupSubMode('backup')}
+              >
+                <IconSave size={12} />
+                <span>逻辑 SQL 备份</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={backupSubMode === 'restore'}
+                className={`rv-nv-ops-seg-btn ${backupSubMode === 'restore' ? 'is-active' : ''}`}
+                onClick={() => setBackupSubMode('restore')}
+              >
+                <IconRotateCcw size={12} />
+                <span>安全事务恢复</span>
+              </button>
             </div>
+            <span className="rv-nv-ops-subbar-meta mono">
+              {conn.engine.toUpperCase()} · {conn.database || 'main'} · {availableTables.length} 张表
+            </span>
+          </div>
 
-            <div className="rv-ops-grid-2 is-equal">
-              {/* Left: Logical SQL Backup */}
-              <section className="rv-ops-card">
-                <div className="rv-ops-card-head">
-                  <div className="rv-ops-card-title-wrap">
-                    <span className="rv-ops-card-icon is-emerald">
-                      <IconSave size={15} />
-                    </span>
-                    <div>
-                      <h3>逻辑 SQL 备份</h3>
-                      <p className="rv-ops-card-desc">
-                        原子写入受控导出目录，中断或失败自动清理临时文件
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="rv-ops-form">
-                  <div className="rv-ops-field">
-                    <div className="rv-ops-field-head">
-                      <label htmlFor="ops-backup-path">导出文件相对路径</label>
-                      <button
-                        type="button"
-                        className="rv-ops-link-btn"
-                        onClick={() => setBackupFileName(makeBackupFilename(conn.name))}
-                        title="按当前时间重新生成文件名"
-                      >
-                        <IconRefresh size={11} />
-                        <span>刷新时间戳</span>
-                      </button>
-                    </div>
-                    <div className="rv-ops-input-group">
-                      <span className="rv-ops-input-prefix mono">exports/</span>
-                      <input
-                        id="ops-backup-path"
-                        type="text"
-                        className="rv-ops-input-bare mono"
-                        value={backupFileName}
-                        onChange={(e) => setBackupFileName(e.target.value)}
-                        placeholder="backups/db-snapshot.sql"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="rv-ops-field">
-                    <div className="rv-ops-field-head">
-                      <span>导出内容</span>
-                    </div>
-                    <div className="rv-ops-toggle-grid">
-                      <label className={`rv-ops-toggle-card ${includeSchema ? 'is-checked' : ''}`}>
-                        <input
-                          type="checkbox"
-                          checked={includeSchema}
-                          onChange={(e) => setIncludeSchema(e.target.checked)}
-                        />
-                        <div className="rv-ops-toggle-body">
-                          <strong>表结构 DDL</strong>
-                          <span>表、索引与触发器</span>
+          {backupSubMode === 'backup' ? (
+            <>
+              <div className="rv-nv-ops-workspace">
+                {/* Block 1: Aligned Backup Configuration Panel */}
+                <section className="rv-nv-config-panel" aria-label="备份配置">
+                  <div className="rv-nv-form-grid">
+                    <label className="rv-nv-form-label" htmlFor="ops-backup-path">
+                      输出路径
+                    </label>
+                    <div className="rv-nv-form-field">
+                      <div className="rv-nv-path-group">
+                        <div className="rv-nv-path-box">
+                          <span className="rv-nv-path-prefix mono">exports/</span>
+                          <input
+                            id="ops-backup-path"
+                            type="text"
+                            className="rv-nv-path-input mono"
+                            value={backupFileName}
+                            onChange={(e) => setBackupFileName(e.target.value)}
+                            placeholder="backups/db-snapshot.sql"
+                          />
                         </div>
-                      </label>
-                      <label className={`rv-ops-toggle-card ${includeData ? 'is-checked' : ''}`}>
-                        <input
-                          type="checkbox"
-                          checked={includeData}
-                          onChange={(e) => setIncludeData(e.target.checked)}
-                        />
-                        <div className="rv-ops-toggle-body">
-                          <strong>表数据 INSERT</strong>
-                          <span>流式无损值序列化</span>
-                        </div>
-                      </label>
-                      <label className={`rv-ops-toggle-card ${dropIfExists ? 'is-checked' : ''}`}>
-                        <input
-                          type="checkbox"
-                          checked={dropIfExists}
-                          onChange={(e) => setDropIfExists(e.target.checked)}
-                        />
-                        <div className="rv-ops-toggle-body">
-                          <strong>重建前 DROP</strong>
-                          <span>附加 DROP IF EXISTS</span>
-                        </div>
-                      </label>
-                    </div>
-                  </div>
-
-                  <div className="rv-ops-field">
-                    <div className="rv-ops-field-head">
-                      <span>PII 脱敏策略</span>
-                    </div>
-                    <div className="rv-ops-radio-grid">
-                      <button
-                        type="button"
-                        className={`rv-ops-radio-card ${maskMode === 'masked' ? 'is-selected' : ''}`}
-                        onClick={() => setMaskMode('masked')}
-                      >
-                        <span className="rv-ops-radio-dot" />
-                        <div className="rv-ops-radio-body">
-                          <strong>安全脱敏备份（推荐）</strong>
-                          <span>自动屏蔽敏感列，安全用于开发联调</span>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        className={`rv-ops-radio-card ${maskMode === 'unmaskedAuthorized' ? 'is-selected is-warn' : ''}`}
-                        onClick={() => setMaskMode('unmaskedAuthorized')}
-                      >
-                        <span className="rv-ops-radio-dot" />
-                        <div className="rv-ops-radio-body">
-                          <strong>明文完整备份</strong>
-                          <span>保留原始字段值，需后端临时授权</span>
-                        </div>
-                      </button>
-                    </div>
-                  </div>
-
-                  {maskMode === 'unmaskedAuthorized' && !hasValidCapability && (
-                    <div className="rv-ops-banner rv-ops-banner-warn">
-                      <div className="rv-ops-banner-inline">
-                        <IconAlertTriangle size={14} />
-                        <span>明文备份需要含 export_unmasked 权限的临时授权。</span>
+                        <button
+                          type="button"
+                          className="btn rv-nv-ctrl-btn"
+                          onClick={() =>
+                            setBackupFileName(
+                              makeBackupFilename(conn.name, conn.database, conn.engine),
+                            )
+                          }
+                          title="按当前时间重新生成文件名"
+                        >
+                          <IconRefresh size={12} />
+                          <span>刷新</span>
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={onRequestUnlockProd}
-                      >
-                        申请临时授权
-                      </button>
                     </div>
-                  )}
 
-                  <div className="rv-ops-field">
-                    <div className="rv-ops-field-head">
-                      <span>
-                        选择数据表{' '}
-                        <em className="rv-ops-hint">
-                          （留空默认备份全部 {availableTables.length} 张；已选{' '}
-                          {selectedTables.length} 张）
-                        </em>
-                      </span>
-                      {availableTables.length > 0 && (
-                        <div className="rv-ops-inline-links">
+                    <span className="rv-nv-form-label">导出内容</span>
+                    <div className="rv-nv-form-field">
+                      <div className="rv-nv-check-row">
+                        <label className="rv-nv-check-item">
+                          <input
+                            type="checkbox"
+                            checked={includeSchema}
+                            onChange={(e) => setIncludeSchema(e.target.checked)}
+                          />
+                          <span>表结构 DDL</span>
+                        </label>
+                        <label className="rv-nv-check-item">
+                          <input
+                            type="checkbox"
+                            checked={includeData}
+                            onChange={(e) => setIncludeData(e.target.checked)}
+                          />
+                          <span>表数据 INSERT</span>
+                        </label>
+                        <label className="rv-nv-check-item">
+                          <input
+                            type="checkbox"
+                            checked={dropIfExists}
+                            onChange={(e) => setDropIfExists(e.target.checked)}
+                          />
+                          <span>重建前附加 DROP IF EXISTS</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <span className="rv-nv-form-label">脱敏策略</span>
+                    <div className="rv-nv-form-field">
+                      <div className="rv-nv-inline-group">
+                        <div className="rv-nv-ops-seg rv-nv-ops-seg-md">
                           <button
                             type="button"
-                            className="rv-ops-link-btn"
-                            onClick={() => setSelectedTables([...availableTables])}
+                            className={`rv-nv-ops-seg-btn ${maskMode === 'masked' ? 'is-active' : ''}`}
+                            onClick={() => setMaskMode('masked')}
                           >
-                            全选
+                            安全脱敏备份（推荐）
                           </button>
                           <button
                             type="button"
-                            className="rv-ops-link-btn"
-                            disabled={selectedTables.length === 0}
-                            onClick={() => setSelectedTables([])}
+                            className={`rv-nv-ops-seg-btn ${maskMode === 'unmaskedAuthorized' ? 'is-active' : ''}`}
+                            onClick={() => setMaskMode('unmaskedAuthorized')}
+                          >
+                            明文完整备份
+                          </button>
+                        </div>
+                        <span className="rv-nv-inline-caption">
+                          {maskMode === 'masked'
+                            ? '自动屏蔽邮箱、手机号、证件号与密钥等 PII 字段'
+                            : '保留原始字段值，需具备 export_unmasked 临时授权'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                {maskMode === 'unmaskedAuthorized' && !hasValidCapability && (
+                  <div className="rv-ops-banner rv-ops-banner-warn">
+                    <div className="rv-ops-banner-inline">
+                      <IconAlertTriangle size={14} />
+                      <span>明文备份需要含 export_unmasked 权限的临时授权。</span>
+                    </div>
+                    <button type="button" className="btn btn-sm" onClick={onRequestUnlockProd}>
+                      申请临时授权
+                    </button>
+                  </div>
+                )}
+
+                {backupError && (
+                  <div className="rv-ops-banner rv-ops-banner-err">{backupError}</div>
+                )}
+
+                {backupResult && (
+                  <div className="rv-ops-banner rv-ops-banner-ok">
+                    <div className="rv-ops-banner-row">
+                      <div className="rv-ops-banner-inline">
+                        <IconCheck size={14} />
+                        <strong>{backupResult.cancelled ? '已取消' : '备份完成'}</strong>
+                        <span className="mono">
+                          {backupResult.tablesBackedUp} 表 · {backupResult.rowsWritten} 行 ·{' '}
+                          {(backupResult.bytesWritten / 1024).toFixed(1)} KiB
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="rv-nv-link-btn mono"
+                        onClick={() =>
+                          void navigator.clipboard
+                            ?.writeText(backupResult.auditId)
+                            .then(() => toast.success('已复制审计 ID'))
+                        }
+                      >
+                        <IconCopy size={11} /> 审计 {backupResult.auditId.slice(0, 8)}
+                      </button>
+                    </div>
+                    {backupResult.destinationPath && (
+                      <div
+                        className="rv-muted mono rv-truncate"
+                        style={{ fontSize: 11 }}
+                        title={backupResult.destinationPath}
+                      >
+                        {backupResult.destinationPath}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Block 2: Full-Width Aligned Backup Objects Sheet */}
+                <section className="rv-nv-sheet-section" aria-label="选择要备份的数据表">
+                  <div className="rv-nv-sheet-head">
+                    <div className="rv-nv-sheet-head-left">
+                      <span className="rv-nv-sheet-title">备份对象</span>
+                      <span className="rv-nv-sheet-count mono">
+                        {effectiveBackupCount} / {availableTables.length} 张表
+                      </span>
+                      {availableTables.length > 0 && (
+                        <div className="rv-nv-sheet-quick">
+                          <button
+                            type="button"
+                            className="rv-nv-link-btn"
+                            disabled={allBackupTablesSelected}
+                            onClick={() => {
+                              setBackupAllTables(true);
+                              setSelectedTables([]);
+                            }}
+                          >
+                            全选
+                          </button>
+                          <span className="rv-nv-sep-dot">·</span>
+                          <button
+                            type="button"
+                            className="rv-nv-link-btn"
+                            disabled={effectiveBackupCount === 0}
+                            onClick={() => {
+                              setBackupAllTables(false);
+                              setSelectedTables([]);
+                            }}
                           >
                             清空
                           </button>
                         </div>
                       )}
                     </div>
-                    <div className="rv-ops-table-chips">
-                      {availableTables.length === 0 ? (
-                        <span className="rv-muted" style={{ fontSize: 12 }}>
-                          当前连接暂无已加载的表元数据，请先在左侧连接并展开数据库。
-                        </span>
-                      ) : (
-                        availableTables.map((tbl) => {
-                          const active = selectedTables.includes(tbl);
-                          return (
-                            <button
-                              key={tbl}
-                              type="button"
-                              className={`rv-ops-chip mono ${active ? 'is-selected' : ''}`}
-                              onClick={() => toggleTableSelection(tbl)}
-                            >
-                              {active ? <IconCheck size={11} /> : <IconTable size={11} />}
-                              <span>{tbl}</span>
-                            </button>
-                          );
-                        })
-                      )}
+
+                    <div className="rv-nv-sheet-search">
+                      <IconSearch size={12} />
+                      <input
+                        type="text"
+                        placeholder="筛选数据表..."
+                        value={backupTableSearch}
+                        onChange={(e) => setBackupTableSearch(e.target.value)}
+                      />
                     </div>
                   </div>
 
-                  {backupError && (
-                    <div className="rv-ops-banner rv-ops-banner-err">{backupError}</div>
-                  )}
-
-                  {backupResult && (
-                    <div className="rv-ops-banner rv-ops-banner-ok">
-                      <div className="rv-ops-banner-row">
-                        <div className="rv-ops-banner-inline">
-                          <IconCheck size={14} />
-                          <strong>{backupResult.cancelled ? '已取消' : '备份完成'}</strong>
-                          <span className="mono">
-                            {backupResult.tablesBackedUp} 表 · {backupResult.rowsWritten} 行 ·{' '}
-                            {(backupResult.bytesWritten / 1024).toFixed(1)} KiB
-                          </span>
+                  <div className="rv-nv-sheet-scroll">
+                    {filteredBackupTableMetas.length === 0 ? (
+                      <div className="rv-objects-empty">
+                        <IconDatabase size={22} />
+                        <div className="rv-objects-empty-title">
+                          {availableTables.length === 0 ? '暂无已加载表元数据' : '无匹配数据表'}
                         </div>
-                        <button
-                          type="button"
-                          className="rv-ops-link-btn mono"
-                          onClick={() =>
-                            void navigator.clipboard
-                              ?.writeText(backupResult.auditId)
-                              .then(() => toast.success('已复制审计 ID'))
-                          }
-                        >
-                          <IconCopy size={11} />
-                          <span>审计 {backupResult.auditId.slice(0, 8)}</span>
-                        </button>
                       </div>
-                      {backupResult.destinationPath && (
-                        <div
-                          className="rv-muted mono rv-truncate"
-                          style={{ fontSize: 11 }}
-                          title={backupResult.destinationPath}
-                        >
-                          {backupResult.destinationPath}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="rv-ops-card-footer">
-                  <span className="rv-ops-footer-summary">{backupSummaryText}</span>
-                  <div className="rv-ops-actions">
-                    {backupRunning && (
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        onClick={() => void handleCancelBackupOrRestore()}
-                      >
-                        取消备份
-                      </button>
+                    ) : (
+                      <table className="rv-nv-sheet-table">
+                        <colgroup>
+                          <col style={{ width: 44 }} />
+                          <col />
+                          <col style={{ width: 140 }} />
+                          <col style={{ width: 76 }} />
+                          <col style={{ width: 96 }} />
+                        </colgroup>
+                        <thead>
+                          <tr>
+                            <th style={{ textAlign: 'center' }}>
+                              <input
+                                ref={backupMasterCheckRef}
+                                type="checkbox"
+                                aria-label="全选或取消全选数据表"
+                                checked={allBackupTablesSelected}
+                                onChange={toggleAllBackupTables}
+                              />
+                            </th>
+                            <th>数据表</th>
+                            <th>主键</th>
+                            <th style={{ textAlign: 'right' }}>列数</th>
+                            <th style={{ textAlign: 'right' }}>估计行数</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {filteredBackupTableMetas.map((tbl) => {
+                            const checked =
+                              backupAllTables || selectedTables.includes(tbl.name);
+                            const pks = tbl.columns
+                              .filter((c) => c.isPrimaryKey)
+                              .map((c) => c.name);
+                            return (
+                              <tr
+                                key={tbl.name}
+                                className={checked ? 'is-checked-row' : 'is-unchecked-row'}
+                                onClick={() => toggleTableSelection(tbl.name)}
+                              >
+                                <td
+                                  style={{ textAlign: 'center' }}
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`备份 ${tbl.name}`}
+                                    checked={checked}
+                                    onChange={() => toggleTableSelection(tbl.name)}
+                                  />
+                                </td>
+                                <td>
+                                  <div className="rv-nv-table-name-cell">
+                                    <NvMiniTable size={14} />
+                                    <span className="mono rv-truncate" title={tbl.name}>
+                                      {tbl.name}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td className="mono rv-muted rv-truncate" title={pks.join(', ')}>
+                                  {pks.length > 0 ? pks.join(', ') : '—'}
+                                </td>
+                                <td className="mono rv-num-cell">{tbl.columns.length}</td>
+                                <td className="mono rv-num-cell rv-muted">
+                                  {tbl.rowCountEstimate != null
+                                    ? tbl.rowCountEstimate.toLocaleString()
+                                    : '—'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
                     )}
+                  </div>
+                </section>
+              </div>
+
+              <footer className="rv-nv-ops-footer">
+                <span className="rv-nv-ops-footer-msg">{backupSummaryText}</span>
+                <div className="rv-nv-ops-footer-actions">
+                  {backupRunning && (
                     <button
                       type="button"
-                      className="btn btn-primary"
-                      disabled={backupRunning || (!includeSchema && !includeData)}
-                      onClick={() => void handleRunBackup()}
+                      className="btn btn-danger rv-nv-ctrl-btn"
+                      onClick={() => void handleCancelBackupOrRestore()}
                     >
-                      <IconPlay size={12} />
-                      <span>{backupRunning ? '正在流式备份...' : '开始原子备份'}</span>
+                      取消备份
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary rv-nv-ctrl-btn"
+                    disabled={backupRunning || !backupCanRun}
+                    onClick={() => void handleRunBackup()}
+                  >
+                    <IconPlay size={12} />
+                    <span>{backupRunning ? '正在流式备份...' : '开始逻辑备份'}</span>
+                  </button>
+                </div>
+              </footer>
+            </>
+          ) : (
+            <>
+              <div className="rv-nv-ops-workspace is-scrollable">
+                <input
+                  ref={restoreFileInputRef}
+                  type="file"
+                  accept=".sql,.txt"
+                  style={{ display: 'none' }}
+                  disabled={restoreStaging || restoreRunning}
+                  onChange={(e) => void handlePickRestoreFile(e)}
+                />
+
+                {!restorePreview ? (
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    className={`rv-nv-dropstrip ${restoreDragOver ? 'is-drag-over' : ''}`}
+                    onClick={() => {
+                      if (!restoreStaging && !restoreRunning) {
+                        restoreFileInputRef.current?.click();
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (
+                        (e.key === 'Enter' || e.key === ' ') &&
+                        !restoreStaging &&
+                        !restoreRunning
+                      ) {
+                        e.preventDefault();
+                        restoreFileInputRef.current?.click();
+                      }
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (!restoreStaging && !restoreRunning) setRestoreDragOver(true);
+                    }}
+                    onDragLeave={() => setRestoreDragOver(false)}
+                    onDrop={(e) => void handleDropRestoreFile(e)}
+                  >
+                    <div className="rv-nv-dropstrip-left">
+                      <span className="rv-nv-dropstrip-icon">
+                        <IconFolderOpen size={18} />
+                      </span>
+                      <div className="rv-nv-dropstrip-text">
+                        <strong>
+                          {restoreStaging
+                            ? '正在暂存并通过 SQL Guard 预检...'
+                            : '选择或拖拽 .sql / .txt 备份文件到此执行恢复'}
+                        </strong>
+                        <span>文件仅暂存于受控沙箱，经 SQL Guard 风险预检后在单一事务内原子执行</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn rv-nv-ctrl-btn"
+                      disabled={restoreStaging || restoreRunning}
+                    >
+                      选择文件...
                     </button>
                   </div>
-                </div>
-              </section>
-
-              {/* Right: Safe Transactional Restore */}
-              <section className="rv-ops-card">
-                <div className="rv-ops-card-head">
-                  <div className="rv-ops-card-title-wrap">
-                    <span className="rv-ops-card-icon is-blue">
-                      <IconRotateCcw size={15} />
-                    </span>
-                    <div>
-                      <h3>安全事务恢复</h3>
-                      <p className="rv-ops-card-desc">
-                        导入前经 SQL Guard 解析与风险预检，单事务失败自动回滚
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="rv-ops-form" style={{ flex: 1 }}>
-                  <input
-                    ref={restoreFileInputRef}
-                    type="file"
-                    accept=".sql,.txt"
-                    style={{ display: 'none' }}
-                    disabled={restoreStaging || restoreRunning}
-                    onChange={(e) => void handlePickRestoreFile(e)}
-                  />
-
-                  {!restorePreview ? (
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      className={`rv-ops-dropzone ${restoreDragOver ? 'is-drag-over' : ''} ${restoreStaging ? 'is-loading' : ''}`}
-                      onClick={() => {
-                        if (!restoreStaging && !restoreRunning) {
-                          restoreFileInputRef.current?.click();
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (
-                          (e.key === 'Enter' || e.key === ' ') &&
-                          !restoreStaging &&
-                          !restoreRunning
-                        ) {
-                          e.preventDefault();
-                          restoreFileInputRef.current?.click();
-                        }
-                      }}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        if (!restoreStaging && !restoreRunning) setRestoreDragOver(true);
-                      }}
-                      onDragLeave={() => setRestoreDragOver(false)}
-                      onDrop={(e) => void handleDropRestoreFile(e)}
-                    >
-                      <span className="rv-ops-dropzone-icon">
-                        <IconFolderOpen size={20} />
+                ) : (
+                  <div className="rv-ops-file-bar">
+                    <div className="rv-ops-file-bar-main">
+                      <span className="rv-nv-dropstrip-icon" style={{ width: 28, height: 28 }}>
+                        <IconFileCode size={14} />
                       </span>
-                      <strong>
-                        {restoreStaging
-                          ? '正在暂存并通过 SQL Guard 预检...'
-                          : '点击选择或拖拽 SQL 备份文件到此处'}
-                      </strong>
-                      <span className="rv-ops-dropzone-sub">
-                        支持 .sql / .txt · 文件仅暂存于受控沙箱，不暴露本地原始路径
-                      </span>
-                    </div>
-                  ) : (
-                    <div className="rv-ops-file-bar">
-                      <div className="rv-ops-file-bar-main">
-                        <span className="rv-ops-card-icon is-blue" style={{ width: 28, height: 28 }}>
-                          <IconFileCode size={14} />
+                      <div className="rv-ops-file-meta">
+                        <strong className="mono rv-truncate" title={restoreFileName}>
+                          {restoreFileName}
+                        </strong>
+                        <span className="rv-muted">
+                          已通过 SQL Guard 语法解析 · 共 {restorePreview.statementCount} 条可执行语句
                         </span>
-                        <div className="rv-ops-file-meta">
-                          <strong className="mono rv-truncate" title={restoreFileName}>
-                            {restoreFileName}
-                          </strong>
-                          <span className="rv-muted">
-                            已通过语法解析 · {restorePreview.statementCount} 条可执行语句
-                          </span>
-                        </div>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={restoreStaging || restoreRunning}
-                        onClick={() => restoreFileInputRef.current?.click()}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn rv-nv-ctrl-btn"
+                      disabled={restoreStaging || restoreRunning}
+                      onClick={() => restoreFileInputRef.current?.click()}
+                    >
+                      重新选择
+                    </button>
+                  </div>
+                )}
+
+                <div className="rv-nv-pipeline-line">
+                  <span className="rv-nv-pipeline-step">
+                    <span className="rv-nv-pipeline-num mono">1</span>
+                    <span>沙箱暂存解析</span>
+                  </span>
+                  <span className="rv-nv-pipeline-arrow">→</span>
+                  <span className="rv-nv-pipeline-step">
+                    <span className="rv-nv-pipeline-num mono">2</span>
+                    <span>SQL Guard 风险预检</span>
+                  </span>
+                  <span className="rv-nv-pipeline-arrow">→</span>
+                  <span className="rv-nv-pipeline-step">
+                    <span className="rv-nv-pipeline-num mono">3</span>
+                    <span>单事务原子提交（异常自动回滚并审计）</span>
+                  </span>
+                </div>
+
+                {restorePreview && (
+                  <>
+                    <div
+                      className="rv-nv-diff-summary-strip"
+                      style={{ borderRadius: 6, border: '1px solid var(--border-default)' }}
+                    >
+                      <span className="rv-nv-diff-stat">
+                        <span className="rv-muted">总语句</span>
+                        <strong className="mono">{restorePreview.statementCount}</strong>
+                      </span>
+                      <span className="rv-nv-diff-stat is-accent">
+                        <span className="rv-muted">DDL</span>
+                        <strong className="mono">{restorePreview.ddlCount}</strong>
+                      </span>
+                      <span className="rv-nv-diff-stat is-ok">
+                        <span className="rv-muted">DML</span>
+                        <strong className="mono">{restorePreview.dmlCount}</strong>
+                      </span>
+                      <span
+                        className={`rv-nv-diff-stat ${restorePreview.dangerousCount > 0 ? 'is-danger' : ''}`}
                       >
-                        重新选择
-                      </button>
-                    </div>
-                  )}
-
-                  {!restorePreview && !restoreError && (
-                    <div className="rv-ops-steps">
-                      <div className="rv-ops-step-item">
-                        <span className="rv-ops-step-num mono">1</span>
-                        <div>
-                          <strong>沙箱暂存解析</strong>
-                          <span>导入文件仅写入受控临时区，隔离本地文件系统路径</span>
-                        </div>
-                      </div>
-                      <div className="rv-ops-step-item">
-                        <span className="rv-ops-step-num mono">2</span>
-                        <div>
-                          <strong>SQL Guard 风险预检</strong>
-                          <span>提前统计 DDL、DML 及破坏性语句并生成样本预览</span>
-                        </div>
-                      </div>
-                      <div className="rv-ops-step-item">
-                        <span className="rv-ops-step-num mono">3</span>
-                        <div>
-                          <strong>单事务原子回滚</strong>
-                          <span>全部语句在单一事务中提交，异常即回滚并留存审计记录</span>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {restorePreview && (
-                    <div className="rv-ops-preview-box">
-                      <div className="rv-ops-mini-stats">
-                        <div className="rv-ops-mini-stat">
-                          <span>总语句</span>
-                          <strong className="mono">{restorePreview.statementCount}</strong>
-                        </div>
-                        <div className="rv-ops-mini-stat">
-                          <span>DDL</span>
-                          <strong className="mono">{restorePreview.ddlCount}</strong>
-                        </div>
-                        <div className="rv-ops-mini-stat">
-                          <span>DML</span>
-                          <strong className="mono">{restorePreview.dmlCount}</strong>
-                        </div>
-                        <div
-                          className={`rv-ops-mini-stat ${restorePreview.dangerousCount > 0 ? 'is-danger' : ''}`}
-                        >
-                          <span>破坏性语句</span>
-                          <strong className="mono">{restorePreview.dangerousCount}</strong>
-                        </div>
-                      </div>
-
+                        <span className="rv-muted">破坏性</span>
+                        <strong className="mono">{restorePreview.dangerousCount}</strong>
+                      </span>
                       {restorePreview.targetTables.length > 0 && (
-                        <div className="rv-ops-inline-tags">
-                          <span className="rv-muted" style={{ fontSize: 11 }}>
-                            涉及表：
-                          </span>
-                          {restorePreview.targetTables.map((t) => (
-                            <span key={t} className="rv-ops-pill mono">
-                              {t}
-                            </span>
-                          ))}
-                        </div>
+                        <span className="rv-muted mono" style={{ marginLeft: 'auto', fontSize: 11 }}>
+                          涉及表: {restorePreview.targetTables.join(', ')}
+                        </span>
                       )}
+                    </div>
 
-                      {restorePreview.warnings.length > 0 && (
-                        <div className="rv-ops-banner rv-ops-banner-warn" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-                          {restorePreview.warnings.map((w, idx) => (
-                            <div key={idx} className="rv-ops-banner-inline">
-                              <IconAlertTriangle size={13} />
-                              <span>{w}</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {restorePreview.sampleStatements.length > 0 && (
-                        <pre className="rv-ops-sql-sample mono">
-                          {restorePreview.sampleStatements.join(';\n') + ';'}
-                        </pre>
-                      )}
-
-                      {restorePreview.requiresWriteCapability && !hasValidCapability && (
-                        <div className="rv-ops-banner rv-ops-banner-warn">
-                          <div className="rv-ops-banner-inline">
-                            <IconLock size={14} />
-                            <span>目标连接处于只读/PROD 保护，请先解锁临时写入权限。</span>
+                    {restorePreview.warnings.length > 0 && (
+                      <div
+                        className="rv-ops-banner rv-ops-banner-warn"
+                        style={{ flexDirection: 'column', alignItems: 'stretch' }}
+                      >
+                        {restorePreview.warnings.map((w, idx) => (
+                          <div key={idx} className="rv-ops-banner-inline">
+                            <IconAlertTriangle size={13} />
+                            <span>{w}</span>
                           </div>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={onRequestUnlockProd}
-                          >
-                            解锁 PROD
-                          </button>
-                        </div>
-                      )}
+                        ))}
+                      </div>
+                    )}
 
-                      {restorePreview.requiresConfirmation && (
-                        <div className="rv-ops-field">
-                          <label htmlFor="ops-restore-confirm">
-                            脚本包含破坏性语句，请输入目标连接 ID{' '}
-                            <code className="rv-ops-inline-code mono">
-                              {restorePreview.confirmationTarget}
-                            </code>{' '}
-                            确认执行
-                          </label>
+                    {restorePreview.sampleStatements.length > 0 && (
+                      <pre className="rv-ops-sql-sample mono">
+                        {restorePreview.sampleStatements.join(';\n') + ';'}
+                      </pre>
+                    )}
+
+                    {restorePreview.requiresWriteCapability && !hasValidCapability && (
+                      <div className="rv-ops-banner rv-ops-banner-warn">
+                        <div className="rv-ops-banner-inline">
+                          <IconLock size={14} />
+                          <span>目标连接处于只读/PROD 保护，请先解锁临时写入权限。</span>
+                        </div>
+                        <button type="button" className="btn btn-sm" onClick={onRequestUnlockProd}>
+                          解锁 PROD
+                        </button>
+                      </div>
+                    )}
+
+                    {restorePreview.requiresConfirmation && (
+                      <div className="rv-nv-form-grid" style={{ maxWidth: 520 }}>
+                        <label className="rv-nv-form-label" htmlFor="ops-restore-confirm">
+                          安全确认
+                        </label>
+                        <div className="rv-nv-form-field">
                           <input
                             id="ops-restore-confirm"
                             type="text"
                             className="rv-input mono"
                             value={restoreConfirmInput}
                             onChange={(e) => setRestoreConfirmInput(e.target.value)}
-                            placeholder={restorePreview.confirmationTarget}
+                            placeholder={`输入目标连接 ID: ${restorePreview.confirmationTarget}`}
                           />
                         </div>
-                      )}
-                    </div>
-                  )}
-
-                  {restoreError && (
-                    <div className="rv-ops-banner rv-ops-banner-err">{restoreError}</div>
-                  )}
-                  {restoreResult && (
-                    <div className="rv-ops-banner rv-ops-banner-ok">
-                      <div className="rv-ops-banner-row">
-                        <div className="rv-ops-banner-inline">
-                          <IconCheck size={14} />
-                          <span>{restoreResult.message}</span>
-                        </div>
-                        <span className="rv-muted mono" style={{ fontSize: 11 }}>
-                          审计 {restoreResult.auditId.slice(0, 8)}
-                        </span>
                       </div>
-                    </div>
-                  )}
-                </div>
-
-                <div className="rv-ops-card-footer">
-                  <span className="rv-ops-footer-summary">
-                    {restorePreview
-                      ? !restoreGate.allowed && restoreGate.reason
-                        ? restoreGate.reason
-                        : `准备就绪 · 将在单事务内执行 ${restorePreview.statementCount} 条语句`
-                      : '请先选择 .sql 备份文件完成预检'}
-                  </span>
-                  <div className="rv-ops-actions">
-                    {restoreRunning && (
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        onClick={() => void handleCancelBackupOrRestore()}
-                      >
-                        取消并回滚
-                      </button>
                     )}
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={!restorePreview || restoreRunning || !restoreGate.allowed}
-                      title={restoreGate.reason}
-                      onClick={() => void handleExecuteRestore()}
-                    >
-                      <IconRotateCcw size={12} />
-                      <span>{restoreRunning ? '事务恢复中...' : '原子执行恢复'}</span>
-                    </button>
-                  </div>
-                </div>
-              </section>
-            </div>
-          </div>
-        )}
+                  </>
+                )}
 
-        {/* ==================================================================== */}
-        {/* Sub-view 2: Cross-Table / Cross-Connection Data Diff & Sync          */}
-        {/* ==================================================================== */}
-        {subView === 'sync' && (
-          <div className="rv-ops-stack">
-            <section className="rv-ops-card">
-              <div className="rv-ops-card-head">
-                <div className="rv-ops-card-title-wrap">
-                  <span className="rv-ops-card-icon is-indigo">
-                    <IconTransfer size={15} />
-                  </span>
-                  <div>
-                    <h3>跨表 / 跨连接数据迁移与同步</h3>
-                    <p className="rv-ops-card-desc">
-                      基于无损值信封逐行比对差异，支持可视化列映射、脱敏迁移与单事务原子同步
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Source -> Target Endpoint Flow */}
-              <div className="rv-ops-flow-row">
-                <div className="rv-ops-endpoint-box">
-                  <span className="rv-ops-endpoint-tag">源端 SOURCE</span>
-                  <div className="rv-ops-form">
-                    <label className="rv-ops-field">
-                      <span>源连接</span>
-                      <select
-                        className="rv-input"
-                        value={syncSourceConnId}
-                        onChange={(e) => {
-                          setSyncSourceConnId(e.target.value);
-                          setSyncPreview(null);
-                        }}
-                      >
-                        {connChoices.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name} ({c.engine.toUpperCase()} · {c.environment})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="rv-ops-field">
-                      <span>源表</span>
-                      <select
-                        className="rv-input mono"
-                        value={syncSourceTable}
-                        onChange={(e) => {
-                          setSyncSourceTable(e.target.value);
-                          setSyncPreview(null);
-                        }}
-                      >
-                        {syncSourceTables.map((t) => (
-                          <option key={t.name} value={t.name}>
-                            {t.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                </div>
-
-                <div className="rv-ops-flow-arrow" aria-hidden="true">
-                  <span>→</span>
-                </div>
-
-                <div className="rv-ops-endpoint-box">
-                  <span className="rv-ops-endpoint-tag is-target">目标端 TARGET</span>
-                  <div className="rv-ops-form">
-                    <label className="rv-ops-field">
-                      <span>目标连接</span>
-                      <select
-                        className="rv-input"
-                        value={syncTargetConnId}
-                        onChange={(e) => {
-                          setSyncTargetConnId(e.target.value);
-                          setSyncPreview(null);
-                        }}
-                      >
-                        {connChoices.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name} ({c.engine.toUpperCase()} · {c.environment})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="rv-ops-field">
-                      <span>目标表</span>
-                      <select
-                        className="rv-input mono"
-                        value={syncTargetTable}
-                        onChange={(e) => {
-                          setSyncTargetTable(e.target.value);
-                          setSyncPreview(null);
-                        }}
-                      >
-                        {syncTargetTables.map((t) => (
-                          <option key={t.name} value={t.name}>
-                            {t.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                </div>
-              </div>
-
-              {/* Sync Strategy Cards */}
-              <div className="rv-ops-field">
-                <div className="rv-ops-field-head">
-                  <span>同步策略</span>
-                </div>
-                <div className="rv-ops-radio-grid is-cols-3">
-                  {SYNC_MODE_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      className={`rv-ops-radio-card ${
-                        syncMode === opt.value ? (opt.danger ? 'is-selected is-warn' : 'is-selected') : ''
-                      }`}
-                      onClick={() => setSyncMode(opt.value)}
-                    >
-                      <span className="rv-ops-radio-dot" />
-                      <div className="rv-ops-radio-body">
-                        <strong>{opt.title}</strong>
-                        <span>{opt.desc}</span>
+                {restoreError && <div className="rv-ops-banner rv-ops-banner-err">{restoreError}</div>}
+                {restoreResult && (
+                  <div className="rv-ops-banner rv-ops-banner-ok">
+                    <div className="rv-ops-banner-row">
+                      <div className="rv-ops-banner-inline">
+                        <IconCheck size={14} />
+                        <span>{restoreResult.message}</span>
                       </div>
+                      <span className="rv-muted mono" style={{ fontSize: 11 }}>
+                        审计 {restoreResult.auditId.slice(0, 8)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <footer className="rv-nv-ops-footer">
+                <span className="rv-nv-ops-footer-msg">
+                  {restorePreview
+                    ? !restoreGate.allowed && restoreGate.reason
+                      ? restoreGate.reason
+                      : `预检通过 · 将在单事务内执行 ${restorePreview.statementCount} 条语句`
+                    : '请先选择 .sql 备份文件完成 SQL Guard 预检'}
+                </span>
+                <div className="rv-nv-ops-footer-actions">
+                  {restoreRunning && (
+                    <button
+                      type="button"
+                      className="btn btn-danger rv-nv-ctrl-btn"
+                      onClick={() => void handleCancelBackupOrRestore()}
+                    >
+                      取消并回滚
                     </button>
-                  ))}
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary rv-nv-ctrl-btn"
+                    disabled={!restorePreview || restoreRunning || !restoreGate.allowed}
+                    title={restoreGate.reason}
+                    onClick={() => void handleExecuteRestore()}
+                  >
+                    <IconRotateCcw size={12} />
+                    <span>{restoreRunning ? '事务恢复中...' : '原子执行恢复'}</span>
+                  </button>
+                </div>
+              </footer>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* Sub-view 2: Navicat 17 Data Synchronization (Symmetric Axis Grid)    */}
+      {/* ==================================================================== */}
+      {subView === 'sync' && (
+        <div className="rv-nv-ops-pane">
+          <div className="rv-nv-ops-workspace">
+            {/* Block 1: Symmetric Source -> Target & Uniform Options Panel */}
+            <section className="rv-nv-config-panel rv-nv-sync-panel" aria-label="同步源目标与参数配置">
+              {/* Row 1: Exact 50/50 split with dead-center 36px arrow track */}
+              <div className="rv-nv-sync-endpoints">
+                <div className="rv-nv-sync-side">
+                  <span className="rv-nv-sync-tag">源端</span>
+                  <select
+                    className="rv-nv-sync-select rv-nv-sync-conn"
+                    aria-label="源连接"
+                    value={syncSourceConnId}
+                    onChange={(e) => {
+                      setSyncSourceConnId(e.target.value);
+                      setSyncPreview(null);
+                    }}
+                  >
+                    {connChoices.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.engine.toUpperCase()})
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="rv-nv-sync-select rv-nv-sync-tbl mono"
+                    aria-label="源表"
+                    value={syncSourceTable}
+                    onChange={(e) => {
+                      setSyncSourceTable(e.target.value);
+                      setSyncPreview(null);
+                    }}
+                  >
+                    {syncSourceTables.map((t) => (
+                      <option key={t.name} value={t.name}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <span className="rv-nv-sync-arrow" aria-hidden="true">→</span>
+
+                <div className="rv-nv-sync-side">
+                  <span className="rv-nv-sync-tag is-target">目标</span>
+                  <select
+                    className="rv-nv-sync-select rv-nv-sync-conn"
+                    aria-label="目标连接"
+                    value={syncTargetConnId}
+                    onChange={(e) => {
+                      setSyncTargetConnId(e.target.value);
+                      setSyncPreview(null);
+                    }}
+                  >
+                    {connChoices.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.engine.toUpperCase()})
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="rv-nv-sync-select rv-nv-sync-tbl mono"
+                    aria-label="目标表"
+                    value={syncTargetTable}
+                    onChange={(e) => {
+                      setSyncTargetTable(e.target.value);
+                      setSyncPreview(null);
+                    }}
+                  >
+                    {syncTargetTables.map((t) => (
+                      <option key={t.name} value={t.name}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
-              <div className="rv-ops-grid-2">
-                <label className="rv-ops-field">
-                  <span>比对键列（逗号分隔；留空自动使用目标表主键）</span>
+              <div className="rv-nv-config-divider" />
+
+              {/* Row 2: Full-width aligned options grid (uniform 28px height, flush left & right) */}
+              <div className="rv-nv-sync-opts-grid">
+                <div className="rv-nv-sync-opt-item">
+                  <span className="rv-nv-sync-opt-label">策略</span>
+                  <div className="rv-nv-ops-seg rv-nv-ops-seg-md rv-nv-sync-strategy-seg">
+                    {SYNC_MODE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        title={opt.desc}
+                        className={`rv-nv-ops-seg-btn ${syncMode === opt.value ? 'is-active' : ''}`}
+                        onClick={() => {
+                          setSyncMode(opt.value);
+                          setSyncPreview(null);
+                        }}
+                      >
+                        {opt.value === 'migrateAppend'
+                          ? '仅追加'
+                          : opt.value === 'upsertSync'
+                            ? '增量 Upsert'
+                            : '全量镜像'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="rv-nv-sync-opt-item is-stretch">
+                  <span className="rv-nv-sync-opt-label">比对键</span>
                   <input
                     type="text"
-                    className="rv-input mono"
+                    className="rv-nv-sync-input mono"
                     value={syncKeyColsInput}
                     onChange={(e) => setSyncKeyColsInput(e.target.value)}
-                    placeholder="例如 id 或 tenant_id, order_id"
+                    placeholder="留空自动用主键"
                   />
                 </label>
 
-                <label className="rv-ops-field">
-                  <span>PII 脱敏策略</span>
+                <label className="rv-nv-sync-opt-item is-stretch">
+                  <span className="rv-nv-sync-opt-label">脱敏</span>
                   <select
-                    className="rv-input"
+                    className="rv-nv-sync-select"
                     value={syncMaskMode}
                     onChange={(e) =>
                       setSyncMaskMode(e.target.value as 'masked' | 'unmaskedAuthorized')
                     }
                   >
-                    <option value="masked">Masked（脱敏迁移 · 推荐用于 PROD → DEV）</option>
-                    <option value="unmaskedAuthorized">
-                      UnmaskedAuthorized（明文同步 · PROD 源需授权）
-                    </option>
+                    <option value="masked">安全脱敏 (推荐)</option>
+                    <option value="unmaskedAuthorized">明文授权</option>
                   </select>
                 </label>
+
+                <div className="rv-nv-sync-opt-item">
+                  <span className="rv-nv-sync-opt-label">选项</span>
+                  <label
+                    className="rv-nv-check-item"
+                    title="破坏性操作，执行前需输入目标表名二次确认"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={syncTruncateFirst}
+                      onChange={(e) => setSyncTruncateFirst(e.target.checked)}
+                    />
+                    <span>先清空目标表</span>
+                  </label>
+                </div>
+              </div>
+            </section>
+
+            {syncError && (
+              <div className="rv-ops-banner rv-ops-banner-err">{syncError}</div>
+            )}
+            {validatedSyncMappings.error && (
+              <div className="rv-ops-banner rv-ops-banner-warn">
+                <span>{validatedSyncMappings.error}</span>
+              </div>
+            )}
+
+            {/* Block 2: Symmetric Field Mapping / Diff Preview Sheet */}
+            <section className="rv-nv-sheet-section">
+              <div className="rv-nv-sheet-head">
+                <div className="rv-nv-ops-seg" role="tablist" aria-label="同步工作视图">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={syncWorkTab === 'mapping'}
+                    className={`rv-nv-ops-seg-btn ${syncWorkTab === 'mapping' ? 'is-active' : ''}`}
+                    onClick={() => setSyncWorkTab('mapping')}
+                  >
+                    字段映射 ({validatedSyncMappings.mappings.length}/{syncMappingRows.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={syncWorkTab === 'diff'}
+                    className={`rv-nv-ops-seg-btn ${syncWorkTab === 'diff' ? 'is-active' : ''}`}
+                    onClick={() => setSyncWorkTab('diff')}
+                  >
+                    比对预览
+                    {syncPreview
+                      ? ` (+${syncPreview.insertCount} / ~${syncPreview.updateCount} / -${syncPreview.deleteCount})`
+                      : ''}
+                  </button>
+                </div>
+
+                {syncWorkTab === 'mapping' && (
+                  <div className="rv-nv-sheet-actions">
+                    <button
+                      type="button"
+                      className="btn rv-nv-sheet-btn"
+                      onClick={handleAutoMatchMappings}
+                    >
+                      自动匹配
+                    </button>
+                    <button
+                      type="button"
+                      className="btn rv-nv-sheet-btn"
+                      onClick={handleAddMappingRow}
+                    >
+                      <IconPlus size={11} />
+                      <span>添加</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn rv-nv-sheet-btn"
+                      onClick={() => {
+                        setSyncMappingRows([]);
+                        setSyncPreview(null);
+                      }}
+                    >
+                      清空
+                    </button>
+                  </div>
+                )}
               </div>
 
-              {/* Visual Column Mapping Editor */}
-              {syncSourceTableMeta && syncTargetTableMeta && (
-                <div className="rv-ops-preview-box">
-                  <div className="rv-ops-card-head">
-                    <span style={{ fontSize: 12, fontWeight: 600 }}>
-                      字段映射（已启用 {validatedSyncMappings.mappings.length} /{' '}
-                      {syncMappingRows.length} 列）
-                    </span>
-                    <div style={{ display: 'inline-flex', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={handleAutoMatchMappings}
-                      >
-                        自动同名匹配
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={handleAddMappingRow}
-                      >
-                        <IconPlus size={11} />
-                        <span>添加映射</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          setSyncMappingRows([]);
-                          setSyncPreview(null);
-                        }}
-                      >
-                        清空
-                      </button>
-                    </div>
-                  </div>
-                  {syncMappingRows.length === 0 ? (
-                    <div className="rv-muted" style={{ fontSize: 12, padding: '6px 0' }}>
-                      源表与目标表无同名列或已清空，请点击「添加映射」手动指定字段对应关系。
-                    </div>
-                  ) : (
-                    <div className="rv-ops-table-wrap" style={{ maxHeight: 210 }}>
-                      <table className="rv-ops-table mono">
+              <div className="rv-nv-sheet-scroll">
+                {syncWorkTab === 'mapping' ? (
+                  syncSourceTableMeta && syncTargetTableMeta ? (
+                    syncMappingRows.length === 0 ? (
+                      <div className="rv-objects-empty">
+                        <IconTransfer size={24} />
+                        <div className="rv-objects-empty-title">尚未配置字段映射</div>
+                        <div className="rv-objects-empty-desc">
+                          点击右上角「自动匹配」按同名字段自动关联，或点击「添加」手动映射源列与目标列。
+                        </div>
+                      </div>
+                    ) : (
+                      <table className="rv-nv-map-table mono">
+                        <colgroup>
+                          <col style={{ width: 52 }} />
+                          <col />
+                          <col style={{ width: 36 }} />
+                          <col />
+                          <col style={{ width: 52 }} />
+                        </colgroup>
                         <thead>
                           <tr>
-                            <th style={{ width: 44 }}>启用</th>
-                            <th>源列（{syncSourceTable}）</th>
-                            <th style={{ width: 28, textAlign: 'center' }}>→</th>
-                            <th>目标列（{syncTargetTable}）</th>
-                            <th style={{ width: 56 }}>操作</th>
+                            <th style={{ textAlign: 'center' }}>启用</th>
+                            <th>源列 ({syncSourceTable})</th>
+                            <th style={{ textAlign: 'center' }}>→</th>
+                            <th>目标列 ({syncTargetTable})</th>
+                            <th style={{ textAlign: 'center' }}>移除</th>
                           </tr>
                         </thead>
                         <tbody>
                           {syncMappingRows.map((row) => (
-                            <tr key={row.id}>
-                              <td>
+                            <tr key={row.id} className={row.enabled ? '' : 'is-disabled-row'}>
+                              <td style={{ textAlign: 'center' }}>
                                 <input
                                   type="checkbox"
+                                  aria-label={`启用映射 ${row.sourceColumn}`}
                                   checked={row.enabled}
                                   onChange={(e) => {
                                     const checked = e.target.checked;
@@ -1667,9 +1772,9 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                                   }}
                                 />
                               </td>
-                              <td>
+                              <td className="rv-nv-map-select-cell">
                                 <select
-                                  className="rv-input mono"
+                                  className="rv-nv-map-select mono"
                                   value={row.sourceColumn}
                                   onChange={(e) => {
                                     const val = e.target.value;
@@ -1688,10 +1793,10 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                                   ))}
                                 </select>
                               </td>
-                              <td style={{ textAlign: 'center', color: 'var(--text-muted)' }}>→</td>
-                              <td>
+                              <td className="rv-nv-map-arrow-cell">→</td>
+                              <td className="rv-nv-map-select-cell">
                                 <select
-                                  className="rv-input mono"
+                                  className="rv-nv-map-select mono"
                                   value={row.targetColumn}
                                   onChange={(e) => {
                                     const val = e.target.value;
@@ -1711,11 +1816,12 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                                   ))}
                                 </select>
                               </td>
-                              <td>
+                              <td style={{ textAlign: 'center' }}>
                                 <button
                                   type="button"
                                   className="rv-icon-btn-xs"
                                   title="移除映射"
+                                  aria-label="移除映射"
                                   onClick={() => {
                                     setSyncMappingRows((prev) =>
                                       prev.filter((r) => r.id !== row.id),
@@ -1730,220 +1836,218 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                           ))}
                         </tbody>
                       </table>
+                    )
+                  ) : (
+                    <div className="rv-objects-empty">
+                      <IconDatabase size={24} />
+                      <div className="rv-objects-empty-title">请先选择源表与目标表</div>
+                      <div className="rv-objects-empty-desc">
+                        选择已加载结构的源连接/源表与目标连接/目标表后，将自动生成同名字段映射。
+                      </div>
                     </div>
-                  )}
-                  {validatedSyncMappings.error && (
-                    <div className="rv-ops-banner rv-ops-banner-warn">
-                      <span>{validatedSyncMappings.error}</span>
+                  )
+                ) : !syncPreview ? (
+                  <div className="rv-objects-empty">
+                    <IconPlay size={24} />
+                    <div className="rv-objects-empty-title">尚未运行数据比对</div>
+                    <div className="rv-objects-empty-desc">
+                      点击右下角「运行数据比对」执行只读差异分析，确认新增、更新与删除明细后再原子写入。
                     </div>
-                  )}
-                </div>
-              )}
-
-              <label className="rv-check-inline">
-                <input
-                  type="checkbox"
-                  checked={syncTruncateFirst}
-                  onChange={(e) => setSyncTruncateFirst(e.target.checked)}
-                />
-                <span>先清空目标表再全量写入（破坏性操作，执行前需确认目标表名）</span>
-              </label>
-
-              {syncError && <div className="rv-ops-banner rv-ops-banner-err">{syncError}</div>}
-
-              <div className="rv-ops-card-footer">
-                <span className="rv-ops-footer-summary">
-                  步骤 1：先运行只读差异比对，确认变更明细后再执行写入
-                </span>
-                <div className="rv-ops-actions">
-                  {syncRunning && (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={() => void handleCancelBackupOrRestore()}
-                    >
-                      取消并回滚
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={syncPreviewing || syncRunning || !syncSourceTable || !syncTargetTable}
-                    onClick={() => void handlePreviewDataDiff()}
-                  >
-                    <IconPlay size={12} />
-                    <span>{syncPreviewing ? '正在比对...' : '运行数据比对'}</span>
-                  </button>
-                </div>
-              </div>
-            </section>
-
-            {syncPreview && (
-              <section className="rv-ops-card">
-                <div className="rv-ops-card-head">
-                  <h3>
-                    比对结果摘要（{syncPreview.sourceEngine.toUpperCase()} →{' '}
-                    {syncPreview.targetEngine.toUpperCase()}）
-                  </h3>
-                  <span className="rv-muted mono" style={{ fontSize: 11.5 }}>
-                    键列: {syncPreview.keyColumns.join(', ')} · 映射列:{' '}
-                    {syncPreview.mappedColumns.length}
-                  </span>
-                </div>
-
-                <div className="rv-ops-metrics-grid">
-                  <div className="rv-ops-metric-tile is-ok">
-                    <span className="rv-muted">待新增 (INSERT)</span>
-                    <strong className="mono">{syncPreview.insertCount}</strong>
                   </div>
-                  <div className="rv-ops-metric-tile is-accent">
-                    <span className="rv-muted">待更新 (UPDATE)</span>
-                    <strong className="mono">{syncPreview.updateCount}</strong>
-                  </div>
-                  <div className="rv-ops-metric-tile is-danger">
-                    <span className="rv-muted">目标多余 (DELETE)</span>
-                    <strong className="mono">{syncPreview.deleteCount}</strong>
-                  </div>
-                  <div className="rv-ops-metric-tile">
-                    <span className="rv-muted">完全一致</span>
-                    <strong className="mono">{syncPreview.unchangedCount}</strong>
-                  </div>
-                </div>
-
-                {syncPreview.crossEnvMaskingRecommended && (
-                  <div className="rv-ops-banner rv-ops-banner-info">
-                    检测到跨环境同步（PROD → 非 PROD）：默认保持安全脱敏模式以保护生产隐私数据。
-                  </div>
-                )}
-
-                {syncPreview.warnings.map((w, i) => (
-                  <div key={i} className="rv-ops-banner rv-ops-banner-warn">
-                    <span>{w}</span>
-                  </div>
-                ))}
-
-                {syncPreview.targetRequiresWriteCapability && !hasSyncTargetCap && (
-                  <div className="rv-ops-banner rv-ops-banner-warn">
-                    <span>目标连接处于只读/PROD 锁定状态，执行同步前须先解锁目标连接。</span>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => {
-                        const targetConn = connChoices.find((c) => c.id === syncTargetConnId);
-                        if (targetConn && onRequestUnlockConnection) {
-                          onRequestUnlockConnection(
-                            targetConn,
-                            generationById?.[targetConn.id] ?? generation,
-                          );
-                        } else {
-                          onRequestUnlockProd();
-                        }
-                      }}
-                    >
-                      解锁目标连接
-                    </button>
-                  </div>
-                )}
-
-                {syncGate.requiresConfirmation && (
-                  <div className="rv-ops-field">
-                    <label htmlFor="ops-sync-confirm">
-                      当前同步包含删除或清空目标表操作，请输入目标表名{' '}
-                      <code className="rv-ops-inline-code mono">
-                        {syncPreview.confirmationTarget}
-                      </code>{' '}
-                      确认
-                    </label>
-                    <input
-                      id="ops-sync-confirm"
-                      type="text"
-                      className="rv-input mono"
-                      value={syncConfirmInput}
-                      onChange={(e) => setSyncConfirmInput(e.target.value)}
-                      placeholder={syncPreview.confirmationTarget}
-                    />
-                  </div>
-                )}
-
-                {syncResult && (
-                  <div className="rv-ops-banner rv-ops-banner-ok">
-                    <div className="rv-ops-banner-row">
-                      <span>{syncResult.message}</span>
-                      <span className="rv-muted mono" style={{ fontSize: 11 }}>
-                        审计 {syncResult.auditId.slice(0, 8)}
+                ) : (
+                  <div>
+                    <div className="rv-nv-diff-summary-strip mono">
+                      <span className="rv-nv-diff-stat is-ok">
+                        <span className="rv-muted">待新增</span>
+                        <strong>+{syncPreview.insertCount}</strong>
+                      </span>
+                      <span className="rv-nv-diff-stat is-accent">
+                        <span className="rv-muted">待更新</span>
+                        <strong>~{syncPreview.updateCount}</strong>
+                      </span>
+                      <span className="rv-nv-diff-stat is-danger">
+                        <span className="rv-muted">待删除</span>
+                        <strong>-{syncPreview.deleteCount}</strong>
+                      </span>
+                      <span className="rv-nv-diff-stat">
+                        <span className="rv-muted">一致</span>
+                        <strong>{syncPreview.unchangedCount}</strong>
+                      </span>
+                      <span className="rv-muted" style={{ marginLeft: 'auto', fontSize: 11 }}>
+                        键列: {syncPreview.keyColumns.join(', ')}
                       </span>
                     </div>
-                  </div>
-                )}
 
-                {syncPreview.samples.length > 0 && (
-                  <div className="rv-ops-table-wrap" style={{ maxHeight: 280 }}>
-                    <table className="rv-ops-table mono">
-                      <thead>
-                        <tr>
-                          <th>差异</th>
-                          <th>主键</th>
-                          <th>差异列</th>
-                          <th>源行摘要（已脱敏）</th>
-                          <th>目标行摘要（已脱敏）</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {syncPreview.samples.map((s, idx) => (
-                          <tr key={`${s.kind}-${s.keyDisplay}-${idx}`}>
-                            <td>
-                              <span
-                                className={`rv-status-pill ${
-                                  s.kind === 'insert'
-                                    ? 'rv-status-completed'
-                                    : s.kind === 'delete'
-                                      ? 'rv-status-failed'
-                                      : 'rv-status-blocked'
-                                }`}
-                              >
-                                {s.kind.toUpperCase()}
-                              </span>
-                            </td>
-                            <td>{s.keyDisplay}</td>
-                            <td>{s.changedColumns.join(', ') || '—'}</td>
-                            <td className="rv-truncate" style={{ maxWidth: 260 }}>
-                              {s.sourceValues
-                                ? s.sourceValues.map(shortEnvelopeText).join(' | ')
-                                : '—'}
-                            </td>
-                            <td className="rv-truncate" style={{ maxWidth: 260 }}>
-                              {s.targetValues
-                                ? s.targetValues.map(shortEnvelopeText).join(' | ')
-                                : '—'}
-                            </td>
+                    <div
+                      style={{
+                        padding: '10px 14px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      {syncPreview.crossEnvMaskingRecommended && (
+                        <div className="rv-ops-banner rv-ops-banner-info">
+                          检测到跨环境同步（PROD → 非 PROD）：默认保持安全脱敏模式。
+                        </div>
+                      )}
+
+                      {syncPreview.warnings.map((w, i) => (
+                        <div key={i} className="rv-ops-banner rv-ops-banner-warn">
+                          <span>{w}</span>
+                        </div>
+                      ))}
+
+                      {syncPreview.targetRequiresWriteCapability && !hasSyncTargetCap && (
+                        <div className="rv-ops-banner rv-ops-banner-warn">
+                          <span>目标连接处于只读/PROD 锁定状态，执行同步前须先解锁目标连接。</span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              const targetConn = connChoices.find(
+                                (c) => c.id === syncTargetConnId,
+                              );
+                              if (targetConn && onRequestUnlockConnection) {
+                                onRequestUnlockConnection(
+                                  targetConn,
+                                  generationById?.[targetConn.id] ?? generation,
+                                );
+                              } else {
+                                onRequestUnlockProd();
+                              }
+                            }}
+                          >
+                            解锁目标连接
+                          </button>
+                        </div>
+                      )}
+
+                      {syncGate.requiresConfirmation && (
+                        <div className="rv-nv-form-grid" style={{ maxWidth: 520 }}>
+                          <label className="rv-nv-form-label" htmlFor="ops-sync-confirm">
+                            安全确认
+                          </label>
+                          <div className="rv-nv-form-field">
+                            <input
+                              id="ops-sync-confirm"
+                              type="text"
+                              className="rv-input mono"
+                              value={syncConfirmInput}
+                              onChange={(e) => setSyncConfirmInput(e.target.value)}
+                              placeholder={`输入目标表名 ${syncPreview.confirmationTarget} 确认删除/清空`}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {syncResult && (
+                        <div className="rv-ops-banner rv-ops-banner-ok">
+                          <div className="rv-ops-banner-row">
+                            <span>{syncResult.message}</span>
+                            <span className="rv-muted mono" style={{ fontSize: 11 }}>
+                              审计 {syncResult.auditId.slice(0, 8)}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {syncPreview.samples.length > 0 && (
+                      <table className="rv-nv-map-table mono">
+                        <thead>
+                          <tr>
+                            <th style={{ width: 78 }}>差异</th>
+                            <th style={{ width: 120 }}>主键</th>
+                            <th style={{ width: 140 }}>差异列</th>
+                            <th>源行摘要</th>
+                            <th>目标行摘要</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {syncPreview.samples.map((s, idx) => (
+                            <tr key={`${s.kind}-${s.keyDisplay}-${idx}`}>
+                              <td>
+                                <span
+                                  className={`rv-status-pill ${
+                                    s.kind === 'insert'
+                                      ? 'rv-status-completed'
+                                      : s.kind === 'delete'
+                                        ? 'rv-status-failed'
+                                        : 'rv-status-blocked'
+                                  }`}
+                                >
+                                  {s.kind.toUpperCase()}
+                                </span>
+                              </td>
+                              <td>{s.keyDisplay}</td>
+                              <td>{s.changedColumns.join(', ') || '—'}</td>
+                              <td className="rv-truncate" style={{ maxWidth: 240 }}>
+                                {s.sourceValues
+                                  ? s.sourceValues.map(shortEnvelopeText).join(' | ')
+                                  : '—'}
+                              </td>
+                              <td className="rv-truncate" style={{ maxWidth: 240 }}>
+                                {s.targetValues
+                                  ? s.targetValues.map(shortEnvelopeText).join(' | ')
+                                  : '—'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
                   </div>
                 )}
-
-                <div className="rv-ops-card-footer">
-                  <span className="rv-ops-footer-summary">
-                    {!syncGate.allowed && syncGate.reason
-                      ? syncGate.reason
-                      : '步骤 2：确认无误后在单事务内原子写入目标表'}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={syncRunning || !syncGate.allowed}
-                    title={syncGate.reason}
-                    onClick={() => void handleExecuteDataSync()}
-                  >
-                    <IconTransfer size={12} />
-                    <span>{syncRunning ? '正在原子同步...' : '执行数据同步'}</span>
-                  </button>
-                </div>
-              </section>
-            )}
+              </div>
+            </section>
           </div>
-        )}
+
+          {/* Sticky Bottom Action Bar */}
+          <footer className="rv-nv-ops-footer">
+            <span className="rv-nv-ops-footer-msg">
+              {syncPreview
+                ? !syncGate.allowed && syncGate.reason
+                  ? syncGate.reason
+                  : `比对完成 · 新增 ${syncPreview.insertCount} / 更新 ${syncPreview.updateCount} / 删除 ${syncPreview.deleteCount}`
+                : '步骤 1：配置映射并运行只读数据比对，确认差异后再单事务原子同步'}
+            </span>
+            <div className="rv-nv-ops-footer-actions">
+              {syncRunning && (
+                <button
+                  type="button"
+                  className="btn btn-danger rv-nv-ctrl-btn"
+                  onClick={() => void handleCancelBackupOrRestore()}
+                >
+                  取消并回滚
+                </button>
+              )}
+              <button
+                type="button"
+                className={syncPreview ? 'btn rv-nv-ctrl-btn' : 'btn btn-primary rv-nv-ctrl-btn'}
+                disabled={syncPreviewing || syncRunning || !syncSourceTable || !syncTargetTable}
+                onClick={() => void handlePreviewDataDiff()}
+              >
+                <IconPlay size={12} />
+                <span>{syncPreviewing ? '正在比对...' : '运行数据比对'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary rv-nv-ctrl-btn"
+                disabled={!syncPreview || syncRunning || !syncGate.allowed}
+                title={syncGate.reason}
+                onClick={() => void handleExecuteDataSync()}
+              >
+                <IconTransfer size={12} />
+                <span>{syncRunning ? '正在同步...' : '执行数据同步'}</span>
+              </button>
+            </div>
+          </footer>
+        </div>
+      )}
+
+      {(subView === 'activity' || subView === 'audit' || subView === 'pii') && (
+      <div className="rv-ops-content">
 
         {/* ==================================================================== */}
         {/* Sub-view 3: Activity Monitor & Active Tasks                          */}
@@ -2670,6 +2774,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 };

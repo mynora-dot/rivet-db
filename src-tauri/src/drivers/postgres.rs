@@ -866,16 +866,58 @@ async fn collect_pg_views(
     .await
     .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
 
+    let col_rows = sqlx::query(
+        "SELECT n.nspname::text,
+                c.relname::text,
+                a.attname::text,
+                pg_catalog.format_type(a.atttypid, a.atttypmod)::text,
+                NOT a.attnotnull
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+         WHERE c.relkind IN ('v', 'm')
+           AND a.attnum > 0
+           AND NOT a.attisdropped
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND ($1::text IS NULL OR n.nspname = $1)
+         ORDER BY n.nspname, c.relname, a.attnum",
+    )
+    .bind(filter_schema)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut cols_by_view: HashMap<(String, String), Vec<ColumnMeta>> = HashMap::new();
+    for crow in col_rows {
+        let Ok(schema) = crow.try_get::<String, _>(0) else { continue };
+        let Ok(view_name) = crow.try_get::<String, _>(1) else { continue };
+        let Ok(col_name) = crow.try_get::<String, _>(2) else { continue };
+        let Ok(data_type) = crow.try_get::<String, _>(3) else { continue };
+        let nullable: bool = crow.try_get::<bool, _>(4).unwrap_or(true);
+        cols_by_view
+            .entry((schema, view_name))
+            .or_default()
+            .push(ColumnMeta {
+                name: col_name,
+                data_type,
+                nullable,
+                is_primary_key: false,
+            });
+    }
+
     let mut out = Vec::with_capacity(view_rows.len());
     for row in view_rows {
         let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
         let name: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
         let def: Option<String> = row.try_get(2).ok();
         let is_materialized: bool = row.try_get(3).unwrap_or(false);
+        let columns = cols_by_view
+            .remove(&(schema.clone(), name.clone()))
+            .unwrap_or_default();
         out.push(ViewMeta {
             schema: Some(schema),
             name,
-            columns: Vec::new(),
+            columns,
             definition_sql: def,
             is_materialized,
         });

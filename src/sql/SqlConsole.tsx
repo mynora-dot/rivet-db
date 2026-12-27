@@ -15,12 +15,12 @@ import {
   IconFileCode,
   IconHistory,
   IconInfo,
-  IconPanelRight,
+  IconLayoutGrid,
+  IconList,
+  IconLock,
   IconPlay,
-  IconRefresh,
   IconSave,
   IconSearch,
-  IconSparkles,
   IconSquare,
   IconTable,
   IconTerminal,
@@ -28,6 +28,7 @@ import {
   IconX,
   IconZap,
 } from '../components/Icons';
+import { NvMiniDb } from '../components/NavicatIcons';
 import { CustomSelect } from '../components/Select';
 import { toast } from '../components/Toast';
 import {
@@ -341,10 +342,10 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const [editorHeight, setEditorHeight] = useState(268);
   const [resultPaneCollapsed, setResultPaneCollapsed] = useState(false);
   const [resultPaneMaximized, setResultPaneMaximized] = useState(false);
-  const [resultQuickFilter, setResultQuickFilter] = useState('');
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [showSaveBar, setShowSaveBar] = useState(false);
+  const [showRunMenu, setShowRunMenu] = useState(false);
   const [showFormatMenu, setShowFormatMenu] = useState(false);
   const [showTemplateMenu, setShowTemplateMenu] = useState(false);
   const [editorMenu, setEditorMenu] = useState<ContextMenuState | null>(null);
@@ -2496,27 +2497,263 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
   return (
     <div className="rv-sql-workspace">
-      {/* Navicat Row 1: Action & Authoring Strip (保存 | 美化 SQL | 代码段 | 询问 AI | 查找 | 模板) */}
-      <div className="rv-sql-toolbar rv-sql-toolbar-top">
-        <div className="rv-grid-toolbar-group">
+      {/* Navicat 17 Row 1: Primary Execution Controls + Connection/Database Context + Transaction Mode */}
+      <div className="rv-sql-toolbar rv-nv-bar-primary">
+        <div className="rv-nv-bar-group">
+          {/* Navicat Signature Emerald-Green Run Split Button */}
+          <div className="rv-nv-run-split">
+            <button
+              type="button"
+              className="rv-nv-run-main"
+              disabled={isRunning || connectionState !== 'ready'}
+              title={
+                connectionState !== 'ready'
+                  ? '当前连接尚未打开，请先手动打开连接'
+                  : selectedSql
+                    ? '运行当前选中的 SQL (Ctrl+Enter)'
+                    : '运行 SQL；多条普通写入在同一事务中执行，出错回滚 (Ctrl+Enter)'
+              }
+              onClick={() => {
+                setShowRunMenu(false);
+                void executeQuery();
+              }}
+            >
+              <IconPlay size={11} filled />
+              <span>
+                {isRunning
+                  ? '运行中…'
+                  : selectedSql
+                    ? '运行选中'
+                    : analysis &&
+                        analysis.statements.length > 1 &&
+                        (analysis.canExecuteMultiReadonly || analysis.canExecuteMultiWrite)
+                      ? `运行 ${analysis.statements.length} 条`
+                      : '运行'}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`rv-nv-run-caret ${showRunMenu ? 'is-open' : ''}`}
+              disabled={isRunning || connectionState !== 'ready'}
+              onClick={() => {
+                setShowFormatMenu(false);
+                setShowTemplateMenu(false);
+                setShowRunMenu((v) => !v);
+              }}
+              title="选择运行方式（运行全部 / 当前语句 / 选中语句）"
+              aria-label="选择运行方式"
+            >
+              <IconChevronDown size={11} />
+            </button>
+            {showRunMenu && (
+              <div className="rv-sql-format-menu" onMouseLeave={() => setShowRunMenu(false)}>
+                <button
+                  type="button"
+                  className="rv-sql-format-menu-item"
+                  onClick={() => {
+                    setShowRunMenu(false);
+                    void executeQuery(tab.sqlText);
+                  }}
+                >
+                  <span>运行全部脚本</span>
+                  <span className="rv-menu-shortcut mono">Ctrl+Enter</span>
+                </button>
+                <button
+                  type="button"
+                  className="rv-sql-format-menu-item"
+                  onClick={() => {
+                    setShowRunMenu(false);
+                    const stmt = editorRef.current?.getCurrentStatement()?.text;
+                    if (stmt) {
+                      void executeQuery(stmt);
+                    } else {
+                      void executeQuery();
+                    }
+                  }}
+                >
+                  <span>运行当前语句</span>
+                </button>
+                <button
+                  type="button"
+                  className="rv-sql-format-menu-item"
+                  disabled={!selectedSql}
+                  onClick={() => {
+                    setShowRunMenu(false);
+                    if (selectedSql) void executeQuery(selectedSql);
+                  }}
+                >
+                  <span>运行已选择的 SQL</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className={`rv-sql-flat-btn rv-nv-stop-btn ${isRunning && !writingExec && !txBusy ? 'is-running' : ''}`}
+            disabled={!isRunning || writingExec || txBusy}
+            onClick={() => void cancelRunning()}
+            title="停止当前执行中的查询"
+          >
+            <IconSquare size={10} filled />
+            <span>停止</span>
+          </button>
+
+          <button
+            type="button"
+            className="rv-sql-flat-btn"
+            disabled={isRunning || connectionState !== 'ready'}
+            title={`执行 ${engine.toUpperCase()} 原生只读执行计划 (EXPLAIN)`}
+            onClick={handleRunExplain}
+          >
+            <IconCpu size={13} />
+            <span>解释</span>
+          </button>
+
+          {(connectionState === 'closed' || connectionState === 'degraded') && onConnectConnection && (
+            <button
+              type="button"
+              className="rv-sql-flat-btn rv-nv-connect-btn"
+              onClick={onConnectConnection}
+              title="手动打开当前数据库连接"
+            >
+              <IconPlay size={11} />
+              <span>打开连接</span>
+            </button>
+          )}
+
+          <span className="rv-sql-vsep" />
+
+          {/* Spacious Navicat Connection & Database Context Pickers (no cramped truncation) */}
+          <div className="rv-nv-ctx-group" title="切换当前查询使用的连接与数据库">
+            <CustomSelect
+              size="sm"
+              className="rv-nv-ctx-select mono"
+              menuMinWidth={232}
+              searchable
+              ariaLabel="选择数据库连接"
+              title={`当前连接：${connName ?? tab.connId} (${engine.toUpperCase()})`}
+              leadingIcon={<NvMiniDb size={13} connected={connectionState === 'ready'} />}
+              value={tab.connId}
+              disabled={isRunning || txStatus.active || connections.length === 0}
+              options={
+                connections.length > 0
+                  ? connections.map((c) => ({
+                      value: c.id,
+                      label: c.name,
+                      badge: c.engine.toUpperCase(),
+                      icon: <NvMiniDb size={13} connected={c.state !== 'closed' && c.state !== 'degraded'} prod={c.environment === 'PROD'} />,
+                    }))
+                  : [
+                      {
+                        value: tab.connId,
+                        label: connName ?? tab.connId,
+                        badge: engine.toUpperCase(),
+                        icon: <NvMiniDb size={13} connected />,
+                      },
+                    ]
+              }
+              onChange={(nextId) => {
+                if (nextId && nextId !== tab.connId) {
+                  onSelectConnection?.(nextId);
+                }
+              }}
+            />
+
+            <span className="rv-nv-ctx-sep" aria-hidden="true">/</span>
+
+            <CustomSelect
+              size="sm"
+              className="rv-nv-ctx-select is-db mono"
+              menuMinWidth={204}
+              searchable
+              ariaLabel="选择数据库或 Schema"
+              title={
+                engine === 'postgres'
+                  ? '切换当前连接的 Schema (search_path)'
+                  : engine === 'mysql'
+                    ? '切换当前连接的数据库'
+                    : 'SQLite 当前数据库'
+              }
+              value={currentDbSelectorValue}
+              disabled={
+                isRunning ||
+                txStatus.active ||
+                switchingCatalog ||
+                engine === 'sqlite' ||
+                dbSelectorChoices.length <= 1
+              }
+              options={dbSelectorChoices.map((db) => {
+                const isSystemDb = [
+                  'information_schema',
+                  'performance_schema',
+                  'mysql',
+                  'sys',
+                  'pg_catalog',
+                ].includes(db.toLowerCase());
+                return {
+                  value: db,
+                  label: db,
+                  badge: isSystemDb ? 'SYS' : undefined,
+                  muted: isSystemDb,
+                  icon: (
+                    <span className={isSystemDb ? 'rv-db-sys-icon' : 'rv-db-green-icon'}>
+                      <IconDatabase size={12} />
+                    </span>
+                  ),
+                };
+              })}
+              onChange={(nextVal) => {
+                if (!nextVal || nextVal === currentDbSelectorValue || !onSwitchDatabaseOrSchema) return;
+                setSwitchingCatalog(true);
+                void onSwitchDatabaseOrSchema(nextVal).finally(() => setSwitchingCatalog(false));
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="rv-nv-bar-right">
+          <button
+            type="button"
+            className={`rv-sql-tx-pill ${txStatus.active ? 'is-in-tx' : ''}`}
+            disabled={isRunning || connectionState !== 'ready'}
+            onClick={() => void handleToggleAutoCommit()}
+            title={
+              txStatus.active
+                ? '当前处于手动事务中；请在下方事务条提交或回滚'
+                : '当前为自动提交模式；点击立即开启手动事务 (BEGIN)'
+            }
+          >
+            <span className={`rv-sql-tx-dot ${txStatus.active ? 'is-tx' : 'is-auto'}`} />
+            <span>{txStatus.active || !autoCommit ? '手动事务' : '自动提交'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Navicat 17 Row 2: Slim Secondary Authoring & Utility Strip (30px, cool subtle surface) */}
+      <div className="rv-sql-toolbar rv-nv-bar-secondary">
+        <div className="rv-nv-bar-group">
           {onSaveQuery && (
             <button
               type="button"
-              className={`rv-sql-flat-btn ${showSaveBar ? 'is-active' : ''}`}
+              className={`rv-nv-util-btn ${showSaveBar ? 'is-active' : ''}`}
               onClick={() => {
                 setShowSaveBar((s) => !s);
                 if (!saveTitle) setSaveTitle(tab.title || '常用查询');
               }}
               title="保存当前 SQL 到已保存查询"
             >
-              <IconSave size={13} />
+              <IconSave size={12} />
               <span>保存</span>
             </button>
           )}
-          <div className="rv-sql-split-wrap">
+
+          <span className="rv-nv-vsep-sm" />
+
+          <div className="rv-nv-split-util">
             <button
               type="button"
-              className="rv-sql-flat-btn"
+              className="rv-nv-util-btn rv-nv-split-util-main"
               onClick={() => {
                 updateTabSql(tab.id, formatSqlScript(tab.sqlText, { mode: 'standard' }));
                 setShowFormatMenu(false);
@@ -2524,13 +2761,17 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               }}
               title="美化 SQL（标准缩进，自动整理多列与子句）"
             >
-              <IconFileCode size={13} />
+              <IconFileCode size={12} />
               <span>美化 SQL</span>
             </button>
             <button
               type="button"
-              className={`rv-sql-split-caret ${showFormatMenu ? 'is-active' : ''}`}
-              onClick={() => setShowFormatMenu((v) => !v)}
+              className={`rv-nv-split-util-caret ${showFormatMenu ? 'is-active' : ''}`}
+              onClick={() => {
+                setShowRunMenu(false);
+                setShowTemplateMenu(false);
+                setShowFormatMenu((v) => !v);
+              }}
               title="选择美化模式（标准 / 逐列展开 / 压缩单行）"
               aria-label="选择 SQL 美化模式"
             >
@@ -2555,65 +2796,37 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                       toast.info(`已应用：${label}`);
                     }}
                   >
-                    {label}
+                    <span>{label}</span>
                   </button>
                 ))}
               </div>
             )}
           </div>
-          {onToggleSnippets && (
-            <button
-              type="button"
-              className={`rv-sql-flat-btn ${snippetsOpen ? 'is-active' : ''}`}
-              onClick={onToggleSnippets}
-              title="打开/收起右侧 SQL 代码段面板"
-            >
-              <IconCode size={13} />
-              <span>代码段</span>
-            </button>
-          )}
-          {onOpenAiAssistant && (
-            <button
-              type="button"
-              className="rv-sql-flat-btn"
-              onClick={() => onOpenAiAssistant()}
-              title="打开 Schema-Only AI SQL 助手 (Ctrl+I)"
-            >
-              <IconSparkles size={13} />
-              <span>询问 AI</span>
-            </button>
-          )}
-          {aiInlineMode !== 'off' && (
-            <button
-              type="button"
-              className="rv-sql-flat-btn"
-              disabled={aiInlineBusy || (connectionState !== undefined && connectionState !== 'ready')}
-              onClick={() => editorRef.current?.triggerAiCompletion()}
-              title="AI 行内幽灵续写 (Alt+\\)，按 Tab 采纳 / Esc 取消"
-            >
-              <IconZap size={12} />
-              <span>{aiInlineBusy ? 'AI 思考中…' : 'AI 续写'}</span>
-            </button>
-          )}
+
           <button
             type="button"
-            className="rv-sql-flat-btn"
+            className="rv-nv-util-btn"
             onClick={() => editorRef.current?.openFindReplace()}
             title="查找与替换 (Ctrl+F / Ctrl+H)"
           >
-            <IconSearch size={13} />
+            <IconSearch size={12} />
             <span>查找</span>
           </button>
+
+          <span className="rv-nv-vsep-sm" />
+
           <div className="rv-sql-split-wrap">
             <button
               type="button"
-              className={`rv-sql-flat-btn ${showTemplateMenu ? 'is-active' : ''}`}
+              className={`rv-nv-util-btn ${showTemplateMenu ? 'is-active' : ''}`}
               onClick={() => {
+                setShowRunMenu(false);
                 setShowFormatMenu(false);
                 setShowTemplateMenu((v) => !v);
               }}
               title="插入常用 SQL 查询模板"
             >
+              <IconLayoutGrid size={12} />
               <span>SQL 模板</span>
               <IconChevronDown size={11} />
             </button>
@@ -2629,279 +2842,134 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                       setShowTemplateMenu(false);
                     }}
                   >
-                    {opt.label}
+                    <span>{opt.label}</span>
                   </button>
                 ))}
               </div>
             )}
           </div>
+
+          {onToggleSnippets && (
+            <button
+              type="button"
+              className={`rv-nv-util-btn ${snippetsOpen ? 'is-active' : ''}`}
+              onClick={onToggleSnippets}
+              title="打开/收起右侧 SQL 代码段面板"
+            >
+              <IconCode size={12} />
+              <span>代码段</span>
+            </button>
+          )}
+
+          {aiInlineMode !== 'off' && (
+            <button
+              type="button"
+              className="rv-nv-util-btn"
+              disabled={aiInlineBusy || (connectionState !== undefined && connectionState !== 'ready')}
+              onClick={() => editorRef.current?.triggerAiCompletion()}
+              title="AI 行内幽灵续写 (Alt+\\)，按 Tab 采纳 / Esc 取消"
+            >
+              <IconZap size={12} />
+              <span>{aiInlineBusy ? 'AI 思考中…' : 'AI 续写'}</span>
+            </button>
+          )}
         </div>
 
-        <div className="rv-sql-toolbar-right">
-          <span className="rv-muted mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
-            {errorCount > 0 && <span className="rv-diag-pill is-err">{errorCount} 错误</span>}
-            {warningCount > 0 && <span className="rv-diag-pill is-warn">{warningCount} 警告</span>}
-            {elapsedMs !== null && <span>{formatElapsedMs(elapsedMs)}</span>}
-          </span>
-          <button
-            type="button"
-            className={`rv-icon-btn-xs ${!resultPaneCollapsed ? 'is-active-blue' : ''}`}
-            onClick={() => setResultPaneCollapsed((v) => !v)}
-            title={resultPaneCollapsed ? '展开底部结果面板' : '收起底部结果面板（专注编写 SQL）'}
-            aria-label={resultPaneCollapsed ? '展开结果面板' : '收起结果面板'}
-          >
-            <span style={{ display: 'inline-flex', transform: 'rotate(90deg)' }}>
-              <IconPanelRight size={13} />
+        <div className="rv-nv-bar-right">
+          {(errorCount > 0 || warningCount > 0) ? (
+            <span className="rv-muted mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11 }}>
+              {errorCount > 0 && <span className="rv-diag-pill is-err">{errorCount} 错误</span>}
+              {warningCount > 0 && <span className="rv-diag-pill is-warn">{warningCount} 警告</span>}
             </span>
-          </button>
+          ) : (
+            <span className="rv-nv-shortcut-hint mono">Ctrl+Enter 运行</span>
+          )}
         </div>
       </div>
 
-      {/* Navicat Row 2: Live Connection & Database/Schema Selectors + Run / Stop / Explain + Tx */}
-      <div className={`rv-sql-tx-bar ${txStatus.active ? 'is-in-tx' : ''}`}>
-        <div className="rv-sql-tx-group">
-          <CustomSelect
-            size="sm"
-            className="rv-sql-picker mono"
-            style={{ width: 176 }}
-            menuMinWidth={232}
-            searchable
-            ariaLabel="选择数据库连接"
-            title={`当前连接：${connName ?? tab.connId} (${engine.toUpperCase()})`}
-            leadingIcon={<span className="rv-db-green-icon"><IconDatabase size={12} /></span>}
-            value={tab.connId}
-            disabled={isRunning || txStatus.active || connections.length === 0}
-            options={
-              connections.length > 0
-                ? connections.map((c) => ({
-                    value: c.id,
-                    label: c.name,
-                    badge: c.engine.toUpperCase(),
-                    icon: <span className="rv-db-green-icon"><IconDatabase size={12} /></span>,
-                  }))
-                : [
-                    {
-                      value: tab.connId,
-                      label: connName ?? tab.connId,
-                      badge: engine.toUpperCase(),
-                      icon: <span className="rv-db-green-icon"><IconDatabase size={12} /></span>,
-                    },
-                  ]
-            }
-            onChange={(nextId) => {
-              if (nextId && nextId !== tab.connId) {
-                onSelectConnection?.(nextId);
-              }
-            }}
-          />
-
-          <CustomSelect
-            size="sm"
-            className="rv-sql-picker mono"
-            style={{ width: 146 }}
-            menuMinWidth={204}
-            searchable
-            ariaLabel="选择数据库或 Schema"
-            title={
-              engine === 'postgres'
-                ? '切换当前连接的 Schema (search_path)'
-                : engine === 'mysql'
-                  ? '切换当前连接的数据库'
-                  : 'SQLite 当前数据库'
-            }
-            leadingIcon={<span className="rv-db-green-icon"><IconDatabase size={12} /></span>}
-            value={currentDbSelectorValue}
-            disabled={
-              isRunning ||
-              txStatus.active ||
-              switchingCatalog ||
-              engine === 'sqlite' ||
-              dbSelectorChoices.length <= 1
-            }
-            options={dbSelectorChoices.map((db) => {
-              const isSystemDb = [
-                'information_schema',
-                'performance_schema',
-                'mysql',
-                'sys',
-                'pg_catalog',
-              ].includes(db.toLowerCase());
-              return {
-                value: db,
-                label: db,
-                badge: isSystemDb ? 'SYS' : undefined,
-                muted: isSystemDb,
-                icon: (
-                  <span className={isSystemDb ? 'rv-db-sys-icon' : 'rv-db-green-icon'}>
-                    <IconDatabase size={12} />
-                  </span>
-                ),
-              };
-            })}
-            onChange={(nextVal) => {
-              if (!nextVal || nextVal === currentDbSelectorValue || !onSwitchDatabaseOrSchema) return;
-              setSwitchingCatalog(true);
-              void onSwitchDatabaseOrSchema(nextVal).finally(() => setSwitchingCatalog(false));
-            }}
-          />
-
-          <span className="rv-sql-vsep" />
-
-          <button
-            type="button"
-            className="rv-sql-run-btn"
-            disabled={isRunning || connectionState !== 'ready'}
-            title={
-              connectionState !== 'ready'
-                ? '当前连接尚未打开，请先手动打开连接'
-                : selectedSql
-                  ? '运行当前选中的 SQL (Ctrl+Enter)'
-                  : '运行 SQL；多条普通写入在同一事务中执行，出错回滚 (Ctrl+Enter)'
-            }
-            onClick={() => void executeQuery()}
-          >
-            <IconPlay size={12} />
-            <span>
-              {selectedSql
-                ? '运行选中'
-                : analysis && analysis.statements.length > 1 &&
-                    (analysis.canExecuteMultiReadonly || analysis.canExecuteMultiWrite)
-                  ? `运行 ${analysis.statements.length} 条`
-                  : '运行'}
+      {/* Contextual Active Transaction Strip (only rendered when an explicit transaction is active) */}
+      {txStatus.active && (
+        <div className="rv-sql-tx-strip">
+          <div className="rv-sql-tx-strip-left">
+            <span className="rv-tx-active-badge mono">
+              <IconLock size={11} />
+              <span>事务进行中 · {txStatus.statementCount} 条语句</span>
             </span>
-          </button>
-          {(connectionState === 'closed' || connectionState === 'degraded') && onConnectConnection && (
-            <button
-              type="button"
-              className="rv-sql-flat-btn"
-              onClick={onConnectConnection}
-              title="手动打开当前数据库连接"
-            >
-              <IconPlay size={11} />
-              <span>打开连接</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="rv-sql-flat-btn"
-            disabled={!isRunning || writingExec || txBusy}
-            onClick={() => void cancelRunning()}
-            title="停止当前执行中的查询"
-          >
-            <IconSquare size={11} />
-            <span>停止</span>
-          </button>
-          <button
-            type="button"
-            className="rv-sql-flat-btn"
-            disabled={isRunning || connectionState !== 'ready'}
-            title={`执行 ${engine.toUpperCase()} 原生只读 EXPLAIN 计划`}
-            onClick={handleRunExplain}
-          >
-            <IconCpu size={13} />
-            <span>解释</span>
-          </button>
-
-          <span className="rv-sql-vsep" />
-
-          <label className="rv-tx-toggle mono" title="关闭 Auto-commit 将立即在后端开启独立数据库事务">
-            <input
-              type="checkbox"
-              checked={autoCommit}
-              disabled={isRunning || connectionState !== 'ready'}
-              onChange={() => void handleToggleAutoCommit()}
-            />
-            <span>Auto-commit</span>
-          </label>
-          {!txStatus.active ? (
-            <button
-              type="button"
-              className="rv-sql-flat-btn"
-              disabled={isRunning || connectionState !== 'ready'}
-              onClick={() => void handleToggleAutoCommit()}
-              title="开启显式事务 (BEGIN)"
-            >
-              BEGIN
-            </button>
-          ) : (
-            <>
-              <span className="rv-tx-active-badge mono">
-                事务中 · {txStatus.statementCount} 条语句
+            {txStatus.savepoints.map((sp) => (
+              <span key={sp} className="rv-tx-sp-chip mono">
+                <span>{sp}</span>
+                <button
+                  type="button"
+                  title={`回滚到 Savepoint ${sp}`}
+                  onClick={() => void handleRollbackTx(sp)}
+                >
+                  回滚
+                </button>
+                <button
+                  type="button"
+                  title={`释放 Savepoint ${sp}`}
+                  onClick={() => void handleReleaseSavepoint(sp)}
+                >
+                  ×
+                </button>
               </span>
-              <button
-                type="button"
-                className="btn btn-primary rv-btn-xs"
-                disabled={txBusy}
-                onClick={() => void handleCommitTx()}
-              >
-                <IconCheck size={11} />
-                <span>Commit</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger rv-btn-xs"
-                disabled={txBusy}
-                onClick={() => void handleRollbackTx()}
-              >
-                <IconX size={11} />
-                <span>Rollback</span>
-              </button>
-              {showSavepointInput ? (
-                <span className="rv-tx-sp-form">
-                  <input
-                    className="rv-input mono"
-                    style={{ width: 110, height: 22, fontSize: 11 }}
-                    placeholder={`sp_${txStatus.savepoints.length + 1}`}
-                    value={savepointInput}
-                    onChange={(e) => setSavepointInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void handleCreateSavepoint();
-                      if (e.key === 'Escape') setShowSavepointInput(false);
-                    }}
-                    autoFocus
-                  />
-                  <button
-                    type="button"
-                    className="btn rv-btn-xs"
-                    disabled={txBusy}
-                    onClick={() => void handleCreateSavepoint()}
-                  >
-                    确认
-                  </button>
-                </span>
-              ) : (
+            ))}
+          </div>
+          <div className="rv-sql-tx-strip-right">
+            {showSavepointInput ? (
+              <span className="rv-tx-sp-form">
+                <input
+                  className="rv-input mono"
+                  style={{ width: 110, height: 22, fontSize: 11 }}
+                  placeholder={`sp_${txStatus.savepoints.length + 1}`}
+                  value={savepointInput}
+                  onChange={(e) => setSavepointInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCreateSavepoint();
+                    if (e.key === 'Escape') setShowSavepointInput(false);
+                  }}
+                  autoFocus
+                />
                 <button
                   type="button"
                   className="btn rv-btn-xs"
                   disabled={txBusy}
-                  onClick={() => setShowSavepointInput(true)}
+                  onClick={() => void handleCreateSavepoint()}
                 >
-                  + Savepoint
+                  确认
                 </button>
-              )}
-              {txStatus.savepoints.map((sp) => (
-                <span key={sp} className="rv-tx-sp-chip mono">
-                  <span>{sp}</span>
-                  <button
-                    type="button"
-                    title={`回滚到 Savepoint ${sp}`}
-                    onClick={() => void handleRollbackTx(sp)}
-                  >
-                    回滚
-                  </button>
-                  <button
-                    type="button"
-                    title={`释放 Savepoint ${sp}`}
-                    onClick={() => void handleReleaseSavepoint(sp)}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
-            </>
-          )}
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="btn rv-btn-xs"
+                disabled={txBusy}
+                onClick={() => setShowSavepointInput(true)}
+              >
+                + 保存点
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary rv-btn-xs"
+              disabled={txBusy}
+              onClick={() => void handleCommitTx()}
+            >
+              <IconCheck size={11} />
+              <span>提交</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger rv-btn-xs"
+              disabled={txBusy}
+              onClick={() => void handleRollbackTx()}
+            >
+              <IconX size={11} />
+              <span>回滚</span>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Named Parameter Binding Bar */}
       {detectedParams.length > 0 && (
@@ -3046,7 +3114,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         />
       )}
 
-      {/* Level-1 Result Panel Tab Bar (fixed 36px — strictly 5 tabs + global panel controls) */}
+      {/* Navicat 17 Connected Sheet-Tab Result Bar (direct multi-result tabs, zero nested tab strip) */}
       <div className={`rv-sql-result-bar ${resultPaneCollapsed ? 'is-collapsed' : ''}`}>
         <div className="rv-result-tabs" role="tablist" aria-label="查询结果面板">
           <button
@@ -3060,7 +3128,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             }}
           >
             <IconTerminal size={12} />
-            <span>消息</span>
+            <span>信息</span>
           </button>
           <button
             type="button"
@@ -3072,6 +3140,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               setResultPaneCollapsed(false);
             }}
           >
+            <IconList size={12} />
             <span>摘要</span>
             {executionRun && executionRun.errorCount > 0 ? (
               <span className="rv-result-tab-count is-error mono">{executionRun.errorCount}</span>
@@ -3079,24 +3148,60 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               <span className="rv-result-tab-count mono">{executionRun.totalQueries}</span>
             ) : null}
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={!resultPaneCollapsed && subTab === 'results'}
-            className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'results' ? 'is-active' : ''}`}
-            onClick={() => {
-              setSubTab('results');
-              setResultPaneCollapsed(false);
-            }}
-          >
-            <IconTable size={12} />
-            <span>结果集</span>
-            {(resultSets.length > 1 || displayedTotalRows > 0) && (
-              <span className="rv-result-tab-count mono">
-                {resultSets.length > 1 ? resultSets.length : displayedTotalRows.toLocaleString()}
-              </span>
-            )}
-          </button>
+
+          {resultSets.length > 0 ? (
+            resultSets.map((rs, idx) => {
+              const isSelectedResult =
+                !resultPaneCollapsed && subTab === 'results' && activeResultSet?.id === rs.id;
+              return (
+                <button
+                  key={rs.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelectedResult}
+                  className={`rv-result-tab ${isSelectedResult ? 'is-active' : ''} ${rs.status === 'failed' ? 'is-tab-error' : ''}`}
+                  title={rs.sql}
+                  onClick={() => {
+                    setActiveResultId(rs.id);
+                    setSubTab('results');
+                    setResultPaneCollapsed(false);
+                  }}
+                >
+                  <IconTable size={12} />
+                  <span>{resultSets.length > 1 ? `结果 ${idx + 1}` : '结果'}</span>
+                  {rs.status === 'running' ? (
+                    <span className="rv-result-tab-count mono">…</span>
+                  ) : rs.status === 'failed' ? (
+                    <span className="rv-result-tab-count is-error">!</span>
+                  ) : (
+                    <span className="rv-result-tab-count mono">
+                      {rs.totalRows.toLocaleString()}
+                    </span>
+                  )}
+                </button>
+              );
+            })
+          ) : (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!resultPaneCollapsed && subTab === 'results'}
+              className={`rv-result-tab ${!resultPaneCollapsed && subTab === 'results' ? 'is-active' : ''}`}
+              onClick={() => {
+                setSubTab('results');
+                setResultPaneCollapsed(false);
+              }}
+            >
+              <IconTable size={12} />
+              <span>结果</span>
+              {displayedTotalRows > 0 && (
+                <span className="rv-result-tab-count mono">
+                  {displayedTotalRows.toLocaleString()}
+                </span>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             role="tab"
@@ -3108,7 +3213,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             }}
           >
             <IconCpu size={12} />
-            <span>EXPLAIN</span>
+            <span>解释</span>
             {(explainResults.length > 1 || explainPlan.nodes.length > 0) && (
               <span className="rv-result-tab-count mono">
                 {explainResults.length > 1 ? explainResults.length : explainPlan.nodes.length}
@@ -3135,9 +3240,48 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         </div>
 
         <div className="rv-sql-result-actions">
+          {isRunning ? (
+            <span className="rv-result-meta-pill is-running mono">
+              <span className="rv-result-meta-dot" />
+              <span>执行中…</span>
+            </span>
+          ) : executionError ? (
+            <span className="rv-result-meta-summary is-error mono" title={executionError}>
+              <span className="rv-result-meta-dot" />
+              <span className="rv-result-meta-label">失败</span>
+              {elapsedMs !== null && (
+                <>
+                  <span className="rv-rp-dot">·</span>
+                  <span>{formatElapsedMs(elapsedMs)}</span>
+                </>
+              )}
+            </span>
+          ) : (resultSets.length > 0 || displayedTotalRows > 0 || elapsedMs !== null || lastWriteResult) ? (
+            <span className="rv-result-meta-summary is-ok mono">
+              <span className="rv-result-meta-dot" />
+              <span className="rv-result-meta-label">成功</span>
+              {displayedTotalRows > 0 && (
+                <>
+                  <span className="rv-rp-dot">·</span>
+                  <span>{displayedTotalRows.toLocaleString()} 行</span>
+                </>
+              )}
+              {(activeResultSet?.elapsedMs ?? elapsedMs) !== null && (
+                <>
+                  <span className="rv-rp-dot">·</span>
+                  <span>{formatElapsedMs(activeResultSet?.elapsedMs ?? elapsedMs)}</span>
+                </>
+              )}
+            </span>
+          ) : null}
+
+          {(isRunning || executionError || resultSets.length > 0 || displayedTotalRows > 0 || elapsedMs !== null || lastWriteResult) && (
+            <span className="rv-rp-vsep" />
+          )}
+
           <button
             type="button"
-            className={`rv-icon-btn-xs ${resultPaneMaximized && !resultPaneCollapsed ? 'is-active-blue' : ''}`}
+            className={`rv-icon-btn-xs rv-result-ctrl-btn ${resultPaneMaximized && !resultPaneCollapsed ? 'is-active-blue' : ''}`}
             onClick={() => {
               if (resultPaneCollapsed) {
                 setResultPaneCollapsed(false);
@@ -3169,7 +3313,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           </button>
           <button
             type="button"
-            className="rv-icon-btn-xs"
+            className="rv-icon-btn-xs rv-result-ctrl-btn"
             onClick={() => {
               setResultPaneCollapsed((v) => {
                 if (!v) setResultPaneMaximized(false);
@@ -3419,173 +3563,56 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           />
         ) : subTab === 'results' ? (
           <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-            <ResultSubToolbar
-              left={
-                resultSets.length > 0 ? (
-                  <div className="rv-rp-stmt-switcher" role="tablist" aria-label="切换结果集">
-                    {resultSets.map((rs) => {
-                      const isActive = activeResultSet?.id === rs.id;
-                      const metaText =
-                        rs.status === 'running'
-                          ? '运行中...'
-                          : rs.status === 'failed'
-                            ? '失败'
-                            : rs.status === 'cancelled'
-                              ? '已取消'
-                              : `${rs.totalRows.toLocaleString()} 行${
-                                  rs.elapsedMs != null ? ` · ${formatElapsedMs(rs.elapsedMs)}` : ''
-                                }`;
-                      return (
-                        <button
-                          key={rs.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={isActive}
-                          className={`rv-rp-pill-tab mono ${isActive ? 'is-active' : ''} ${
-                            rs.status === 'failed' ? 'is-error' : ''
-                          }`}
-                          onClick={() => setActiveResultId(rs.id)}
-                          title={rs.sql}
-                        >
-                          <span className="rv-rp-pill-label">{rs.label}</span>
-                          <span className="rv-rp-pill-dot">·</span>
-                          <span className="rv-rp-pill-meta">{metaText}</span>
-                        </button>
-                      );
-                    })}
+            {/* Contextual Staging / Read-Only Unlock Strip ONLY when needed (zero redundant double toolbar) */}
+            {displayedColumns.length > 0 && (resultStagedCounts.total > 0 || (editTarget.editable && readOnly && onRequestUnlockProd)) && (
+              <div className="rv-sql-result-context-strip">
+                {resultStagedCounts.total > 0 ? (
+                  <div className="rv-sql-quickedit-actions">
+                    <span className="rv-qe-dirty-count mono">
+                      待提交 {resultStagedCounts.total} 项变更（{editTarget.tableMeta?.name ?? '当前表'}）
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary rv-btn-xs"
+                      disabled={committingResultEdits}
+                      onClick={() => void handleCommitResultEdits()}
+                      title="原子提交暂存修改到数据库 (Ctrl+S)"
+                    >
+                      <IconCheck size={11} />
+                      <span>{committingResultEdits ? '提交中...' : '应用更改'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn rv-btn-xs"
+                      disabled={committingResultEdits}
+                      onClick={() => {
+                        setResultStagedRows({});
+                        setResultInsertedRows([]);
+                      }}
+                    >
+                      <IconX size={11} />
+                      <span>放弃</span>
+                    </button>
                   </div>
                 ) : (
-                  <span className="rv-muted" style={{ fontSize: 11.5 }}>
-                    {displayedTotalRows > 0
-                      ? `结果 #1 · ${displayedTotalRows.toLocaleString()} 行`
-                      : '等待执行 SQL 查询'}
-                  </span>
-                )
-              }
-              right={
-                displayedColumns.length > 0 ? (
-                  <>
-                    {editTarget.editable && editTarget.tableMeta ? (
-                      readOnly ? (
-                        <>
-                          <StatusBadge
-                            tone="warn"
-                            title={`只读连接 · 无法直接编辑 ${editTarget.tableMeta.name}`}
-                          >
-                            只读
-                          </StatusBadge>
-                          {onRequestUnlockProd && (
-                            <button
-                              type="button"
-                              className="rv-sql-flat-btn rv-sql-mini-btn"
-                              onClick={onRequestUnlockProd}
-                            >
-                              <IconUnlock size={11} />
-                              <span>解锁</span>
-                            </button>
-                          )}
-                        </>
-                      ) : (
-                        <StatusBadge
-                          tone="ok"
-                          title={
-                            editTarget.isJoinBaseOnly && editTarget.readOnlyColumns.size > 0
-                              ? `双击主表列可快速编辑（关联列 ${Array.from(editTarget.readOnlyColumns).join(', ')} 只读）`
-                              : `双击单元格快速编辑 · 主键 ${editTarget.pkColumns.join(', ')}`
-                          }
-                        >
-                          可编辑 · {editTarget.tableMeta.name}
-                        </StatusBadge>
-                      )
-                    ) : (
-                      <StatusBadge
-                        tone="neutral"
-                        title={editTarget.reason ?? '当前查询结果不支持直接编辑'}
+                  <div className="rv-sql-quickedit-actions">
+                    <StatusBadge tone="warn">只读连接 · 无法直接编辑 {editTarget.tableMeta?.name}</StatusBadge>
+                    {onRequestUnlockProd && (
+                      <button
+                        type="button"
+                        className="btn rv-btn-xs"
+                        onClick={onRequestUnlockProd}
                       >
-                        只读结果
-                      </StatusBadge>
+                        <IconUnlock size={11} />
+                        <span>临时解锁</span>
+                      </button>
                     )}
-
-                    {resultStagedCounts.total > 0 && (
-                      <div className="rv-sql-quickedit-actions">
-                        <span className="rv-qe-dirty-count mono">
-                          待提交 {resultStagedCounts.total} 项
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn-primary rv-btn-xs"
-                          disabled={committingResultEdits}
-                          onClick={() => void handleCommitResultEdits()}
-                          title="原子提交暂存修改到数据库 (Ctrl+S)"
-                        >
-                          <IconCheck size={11} />
-                          <span>{committingResultEdits ? '提交中...' : '应用更改'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn rv-btn-xs"
-                          disabled={committingResultEdits}
-                          onClick={() => {
-                            setResultStagedRows({});
-                            setResultInsertedRows([]);
-                          }}
-                        >
-                          <IconX size={11} />
-                          <span>放弃</span>
-                        </button>
-                      </div>
-                    )}
-
-                    <span className="rv-rp-vsep" />
-
-                    <div className="rv-rp-search-compact">
-                      <IconSearch size={11} />
-                      <input
-                        className="rv-rp-search-input"
-                        placeholder="筛选当前结果..."
-                        value={resultQuickFilter}
-                        onChange={(e) => setResultQuickFilter(e.target.value)}
-                      />
-                      {resultQuickFilter && (
-                        <button
-                          type="button"
-                          className="rv-icon-btn-xs"
-                          onClick={() => setResultQuickFilter('')}
-                          aria-label="清空筛选"
-                        >
-                          <IconX size={10} />
-                        </button>
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      className="rv-sql-flat-btn rv-sql-mini-btn"
-                      disabled={isRunning}
-                      title="重新执行当前结果集 SQL"
-                      onClick={() => void executeQuery(activeResultSet?.sql)}
-                    >
-                      <IconRefresh size={11} />
-                      <span>刷新</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="rv-sql-flat-btn rv-sql-mini-btn"
-                      disabled={isRunning || !isTauriRuntime}
-                      title="将当前结果集通过 Rust 脱敏流式导出为 CSV / JSON / SQL"
-                      onClick={handleOpenExportResult}
-                    >
-                      <IconDownload size={12} />
-                      <span>导出</span>
-                    </button>
-                  </>
-                ) : null
-              }
-            />
+                  </div>
+                )}
+              </div>
+            )}
             <DataGrid
               chromeMode="result"
-              externalFilterText={resultQuickFilter}
               emptyStateHint={
                 connectionState === 'connecting'
                   ? '正在连接数据库，请稍候...'
@@ -3617,6 +3644,28 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               readOnlyColumns={editTarget.readOnlyColumns}
               stagedRowsByKey={resultStagedRows}
               insertedRows={resultInsertedRows}
+              stagedChangeCount={resultStagedCounts.total}
+              committing={committingResultEdits}
+              onCommitStaged={() => void handleCommitResultEdits()}
+              onDiscardStaged={() => {
+                setResultStagedRows({});
+                setResultInsertedRows([]);
+              }}
+              onExport={isTauriRuntime ? handleOpenExportResult : undefined}
+              resultStatusBadge={
+                editTarget.editable && editTarget.tableMeta && !readOnly ? (
+                  <span
+                    className="rv-nv-result-edit-chip mono"
+                    title={
+                      editTarget.isJoinBaseOnly && editTarget.readOnlyColumns.size > 0
+                        ? `双击主表列可快速编辑（关联列 ${Array.from(editTarget.readOnlyColumns).join(', ')} 只读）`
+                        : `双击单元格快速编辑 · 主键 ${editTarget.pkColumns.join(', ')}`
+                    }
+                  >
+                    {editTarget.tableMeta.name}
+                  </span>
+                ) : null
+              }
               onStageCellEdit={handleResultStageEdit}
               onToggleStageDelete={handleResultToggleDelete}
               onAddInsertRow={

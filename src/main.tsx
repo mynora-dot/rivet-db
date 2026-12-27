@@ -14,21 +14,19 @@ import {
   IconCheck,
   IconChevronDown,
   IconChevronRight,
-  IconCode,
   IconColumns,
   IconDatabase,
   IconEdit,
-  IconEye,
   IconFileCode,
   IconFilter,
   IconFolder,
   IconFolderOpen,
   IconGitCompare,
   IconHistory,
-  IconKey,
   IconLayers,
   IconLock,
   IconMoon,
+  IconPanelRight,
   IconPlay,
   IconPlus,
   IconRefresh,
@@ -41,14 +39,33 @@ import {
   IconSquare,
   IconStar,
   IconSun,
-  IconTable,
   IconTerminal,
   IconTransfer,
   IconTrash,
   IconUnlock,
   IconX,
-  IconZap,
 } from './components/Icons';
+import {
+  NvIconBackup,
+  NvIconConnection,
+  NvIconDiff,
+  NvIconFunction,
+  NvIconModel,
+  NvIconMore,
+  NvIconNewQuery,
+  NvIconObjects,
+  NvIconSavedQuery,
+  NvIconSync,
+  NvIconTable,
+  NvIconView,
+  NvMiniDb,
+  NvMiniFunction,
+  NvMiniIndex,
+  NvMiniQuery,
+  NvMiniTable,
+  NvMiniTrigger,
+  NvMiniView,
+} from './components/NavicatIcons';
 import { CustomSelect } from './components/Select';
 import { toast, ToastContainer } from './components/Toast';
 import { NewConnectionModal } from './connection/NewConnectionModal';
@@ -63,6 +80,10 @@ import {
   type ConnectionView,
 } from './store/connection';
 import { ObjectInspectorPane } from './explorer/ObjectInspectorPane';
+import {
+  ObjectsBrowserPane,
+  type ObjectsCategory,
+} from './explorer/ObjectsBrowserPane';
 import {
   buildDropObjectSql,
   filterSchemaBucket,
@@ -180,7 +201,13 @@ import { formatElapsedMs } from './sql/resultPanelPrimitives';
 import { SpikeStreamSession, StreamMetrics } from './stream';
 import { TransferWizard } from './transfer/TransferWizard';
 import type { ImportRowError } from './transfer/types';
+import './styles/tokens.css';
 import './styles.css';
+import './styles/navicat-chrome.css';
+import './styles/navicat-objects.css';
+import './styles/navicat-workbench.css';
+import './styles/navicat-connection-modal.css';
+import './styles/navicat-ops.css';
 
 const isTauriRuntime =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in (window as unknown as Record<string, unknown>);
@@ -666,6 +693,9 @@ function GridTabPane({
 
   const [selectedRowIndex, setSelectedRowIndex] = useState<number | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [whereOpen, setWhereOpen] = useState(() =>
+    Boolean(appliedWhereSql || filterConditions.length > 0),
+  );
   const [showSqlPreview, setShowSqlPreview] = useState(false);
   const [committing, setCommitting] = useState(false);
   const [pendingNavGuard, setPendingNavGuard] = useState<{
@@ -1263,6 +1293,7 @@ function GridTabPane({
       }
       const newCond = createFilterCondition(colName, op, valStr);
       guardStagedNavigation(`按 ${colName} 筛选`, () => {
+        setWhereOpen(true);
         updateTabGridState(tab.id, (prev) => ({
           ...prev,
           filterCol: colName,
@@ -1518,6 +1549,192 @@ function GridTabPane({
     );
   }
 
+  const serverFilterActiveCount = useMemo(() => {
+    if (!appliedWhereSql) return 0;
+    if (filterConditions.length > 0) {
+      const enabledCount = filterConditions.filter((c) => c.enabled).length;
+      return enabledCount > 0 ? enabledCount : 1;
+    }
+    return 1;
+  }, [appliedWhereSql, filterConditions]);
+
+  const whereFilterPanel =
+    filterableColumns.length > 0 ? (
+      <form className="rv-where-bar rv-where-multi is-drawer" onSubmit={handleApplyWhere}>
+        <div className="rv-where-top-row">
+          <span className="rv-where-label mono">
+            <IconFilter size={11} />
+            <span>WHERE</span>
+          </span>
+          {filterConditions.length === 0 ? (
+            <>
+              <CustomSelect
+                size="sm"
+                className="mono"
+                style={{ width: 132 }}
+                ariaLabel="过滤字段"
+                value={filterCol || filterableColumns[0] || ''}
+                options={filterableColumns.map((c) => ({ value: c, label: c }))}
+                onChange={(v) => updateTabGridState(tab.id, (prev) => ({ ...prev, filterCol: v }))}
+              />
+              <CustomSelect
+                size="sm"
+                className="mono"
+                style={{ width: 102 }}
+                ariaLabel="过滤运算符"
+                value={filterOp}
+                options={GRID_FILTER_OPERATORS.map((op) => ({ value: op, label: op }))}
+                onChange={(v) =>
+                  updateTabGridState(tab.id, (prev) => ({ ...prev, filterOp: v as GridFilterOp }))
+                }
+              />
+              {filterOp !== 'IS NULL' && filterOp !== 'IS NOT NULL' && (
+                <input
+                  className="rv-input mono rv-where-val-input"
+                  placeholder={filterOp === 'LIKE' ? '%keyword%' : '过滤值...'}
+                  value={filterVal}
+                  onChange={(e) =>
+                    updateTabGridState(tab.id, (prev) => ({ ...prev, filterVal: e.target.value }))
+                  }
+                />
+              )}
+            </>
+          ) : (
+            <select
+              className="rv-param-type-select mono"
+              aria-label="多条件组合逻辑"
+              value={filterCombinator}
+              onChange={(e) =>
+                updateTabGridState(tab.id, (prev) => ({
+                  ...prev,
+                  filterCombinator: e.target.value as FilterCombinator,
+                }))
+              }
+            >
+              <option value="AND">满足全部 (AND)</option>
+              <option value="OR">满足任一 (OR)</option>
+            </select>
+          )}
+          <button
+            type="button"
+            className="rv-grid-tb-btn"
+            onClick={handleAddFilterCondition}
+            title="添加多列过滤条件"
+          >
+            <IconPlus size={11} />
+            <span>条件</span>
+          </button>
+          <button type="submit" className="rv-where-apply-btn" disabled={isLoading}>
+            应用筛选
+          </button>
+          {(appliedWhereSql || filterConditions.length > 0) && (
+            <button type="button" className="rv-grid-tb-btn" onClick={handleClearWhere}>
+              清除
+            </button>
+          )}
+          <button
+            type="button"
+            className="rv-icon-btn-xs rv-where-close-btn"
+            onClick={() => setWhereOpen(false)}
+            title="收起筛选栏"
+            aria-label="收起筛选栏"
+          >
+            <IconX size={12} />
+          </button>
+        </div>
+
+        {filterConditions.length > 0 && (
+          <div className="rv-where-cond-list">
+            {filterConditions.map((cond, idx) => (
+              <div key={cond.id} className="rv-where-cond-row">
+                <input
+                  type="checkbox"
+                  checked={cond.enabled}
+                  onChange={(e) =>
+                    updateTabGridState(tab.id, (prev) => ({
+                      ...prev,
+                      filterConditions: prev.filterConditions.map((c) =>
+                        c.id === cond.id ? { ...c, enabled: e.target.checked } : c,
+                      ),
+                    }))
+                  }
+                />
+                {idx > 0 && (
+                  <span className="rv-muted mono" style={{ fontSize: 10.5, width: 26 }}>
+                    {filterCombinator}
+                  </span>
+                )}
+                <select
+                  className="rv-param-type-select mono"
+                  value={cond.column}
+                  onChange={(e) =>
+                    updateTabGridState(tab.id, (prev) => ({
+                      ...prev,
+                      filterConditions: prev.filterConditions.map((c) =>
+                        c.id === cond.id ? { ...c, column: e.target.value } : c,
+                      ),
+                    }))
+                  }
+                >
+                  {filterableColumns.map((col) => (
+                    <option key={col} value={col}>
+                      {col}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="rv-param-type-select mono"
+                  value={cond.op}
+                  onChange={(e) =>
+                    updateTabGridState(tab.id, (prev) => ({
+                      ...prev,
+                      filterConditions: prev.filterConditions.map((c) =>
+                        c.id === cond.id ? { ...c, op: e.target.value as GridFilterOperator } : c,
+                      ),
+                    }))
+                  }
+                >
+                  {GRID_FILTER_OPERATORS.map((op) => (
+                    <option key={op} value={op}>
+                      {op}
+                    </option>
+                  ))}
+                </select>
+                {cond.op !== 'IS NULL' && cond.op !== 'IS NOT NULL' && (
+                  <input
+                    className="rv-input mono rv-where-val-input"
+                    placeholder={cond.op === 'IN' ? 'val1, val2' : '条件值...'}
+                    value={cond.value}
+                    onChange={(e) =>
+                      updateTabGridState(tab.id, (prev) => ({
+                        ...prev,
+                        filterConditions: prev.filterConditions.map((c) =>
+                          c.id === cond.id ? { ...c, value: e.target.value } : c,
+                        ),
+                      }))
+                    }
+                  />
+                )}
+                <button
+                  type="button"
+                  className="rv-icon-btn-xs"
+                  title="移除该条件"
+                  onClick={() =>
+                    updateTabGridState(tab.id, (prev) => ({
+                      ...prev,
+                      filterConditions: prev.filterConditions.filter((c) => c.id !== cond.id),
+                    }))
+                  }
+                >
+                  <IconX size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </form>
+    ) : null;
+
   return (
     <div className="rv-grid-tab">
       {tab.result.lastError && (
@@ -1573,177 +1790,6 @@ function GridTabPane({
         </div>
       )}
 
-      {filterableColumns.length > 0 && (
-        <form className="rv-where-bar rv-where-multi" onSubmit={handleApplyWhere}>
-          <div className="rv-where-top-row">
-            <span className="rv-where-label mono">
-              <IconFilter size={12} />
-              <span>WHERE</span>
-            </span>
-            {filterConditions.length === 0 ? (
-              <>
-                <CustomSelect
-                  className="mono"
-                  style={{ width: 138 }}
-                  ariaLabel="过滤字段"
-                  value={filterCol || filterableColumns[0] || ''}
-                  options={filterableColumns.map((c) => ({ value: c, label: c }))}
-                  onChange={(v) => updateTabGridState(tab.id, (prev) => ({ ...prev, filterCol: v }))}
-                />
-                <CustomSelect
-                  className="mono"
-                  style={{ width: 112 }}
-                  ariaLabel="过滤运算符"
-                  value={filterOp}
-                  options={GRID_FILTER_OPERATORS.map((op) => ({ value: op, label: op }))}
-                  onChange={(v) =>
-                    updateTabGridState(tab.id, (prev) => ({ ...prev, filterOp: v as GridFilterOp }))
-                  }
-                />
-                {filterOp !== 'IS NULL' && filterOp !== 'IS NOT NULL' && (
-                  <input
-                    className="rv-input mono"
-                    style={{ width: 180, height: 27 }}
-                    placeholder={filterOp === 'LIKE' ? '%keyword%' : '过滤值...'}
-                    value={filterVal}
-                    onChange={(e) =>
-                      updateTabGridState(tab.id, (prev) => ({ ...prev, filterVal: e.target.value }))
-                    }
-                  />
-                )}
-              </>
-            ) : (
-              <select
-                className="rv-param-type-select mono"
-                aria-label="多条件组合逻辑"
-                value={filterCombinator}
-                onChange={(e) =>
-                  updateTabGridState(tab.id, (prev) => ({
-                    ...prev,
-                    filterCombinator: e.target.value as FilterCombinator,
-                  }))
-                }
-              >
-                <option value="AND">满足全部 (AND)</option>
-                <option value="OR">满足任一 (OR)</option>
-              </select>
-            )}
-            <button
-              type="button"
-              className="btn rv-btn-xs"
-              onClick={handleAddFilterCondition}
-              title="添加多列过滤条件"
-            >
-              + 条件
-            </button>
-            <button type="submit" className="btn" disabled={isLoading}>
-              应用筛选
-            </button>
-            {(appliedWhereSql || filterConditions.length > 0) && (
-              <button type="button" className="btn btn-ghost" onClick={handleClearWhere}>
-                清除
-              </button>
-            )}
-            {appliedWhereSql && (
-              <span className="rv-muted mono rv-truncate" title={appliedWhereSql}>
-                {appliedWhereSql}
-              </span>
-            )}
-          </div>
-
-          {filterConditions.length > 0 && (
-            <div className="rv-where-cond-list">
-              {filterConditions.map((cond, idx) => (
-                <div key={cond.id} className="rv-where-cond-row">
-                  <input
-                    type="checkbox"
-                    checked={cond.enabled}
-                    onChange={(e) =>
-                      updateTabGridState(tab.id, (prev) => ({
-                        ...prev,
-                        filterConditions: prev.filterConditions.map((c) =>
-                          c.id === cond.id ? { ...c, enabled: e.target.checked } : c,
-                        ),
-                      }))
-                    }
-                  />
-                  {idx > 0 && (
-                    <span className="rv-muted mono" style={{ fontSize: 10.5, width: 26 }}>
-                      {filterCombinator}
-                    </span>
-                  )}
-                  <select
-                    className="rv-param-type-select mono"
-                    value={cond.column}
-                    onChange={(e) =>
-                      updateTabGridState(tab.id, (prev) => ({
-                        ...prev,
-                        filterConditions: prev.filterConditions.map((c) =>
-                          c.id === cond.id ? { ...c, column: e.target.value } : c,
-                        ),
-                      }))
-                    }
-                  >
-                    {filterableColumns.map((col) => (
-                      <option key={col} value={col}>
-                        {col}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    className="rv-param-type-select mono"
-                    value={cond.op}
-                    onChange={(e) =>
-                      updateTabGridState(tab.id, (prev) => ({
-                        ...prev,
-                        filterConditions: prev.filterConditions.map((c) =>
-                          c.id === cond.id ? { ...c, op: e.target.value as GridFilterOperator } : c,
-                        ),
-                      }))
-                    }
-                  >
-                    {GRID_FILTER_OPERATORS.map((op) => (
-                      <option key={op} value={op}>
-                        {op}
-                      </option>
-                    ))}
-                  </select>
-                  {cond.op !== 'IS NULL' && cond.op !== 'IS NOT NULL' && (
-                    <input
-                      className="rv-input mono"
-                      style={{ width: 170, height: 24, fontSize: 11.5 }}
-                      placeholder={cond.op === 'IN' ? 'val1, val2' : '条件值...'}
-                      value={cond.value}
-                      onChange={(e) =>
-                        updateTabGridState(tab.id, (prev) => ({
-                          ...prev,
-                          filterConditions: prev.filterConditions.map((c) =>
-                            c.id === cond.id ? { ...c, value: e.target.value } : c,
-                          ),
-                        }))
-                      }
-                    />
-                  )}
-                  <button
-                    type="button"
-                    className="rv-icon-btn-xs"
-                    title="移除该条件"
-                    onClick={() =>
-                      updateTabGridState(tab.id, (prev) => ({
-                        ...prev,
-                        filterConditions: prev.filterConditions.filter((c) => c.id !== cond.id),
-                      }))
-                    }
-                  >
-                    <IconX size={11} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </form>
-      )}
-
       <div className="rv-grid-main-split">
         <DataGrid
           connId={tab.connId}
@@ -1768,6 +1814,13 @@ function GridTabPane({
           insertedRows={insertedRows}
           selectedRowIndex={selectedRowIndex}
           inspectorOpen={inspectorOpen}
+          hasServerFilter={filterableColumns.length > 0}
+          serverFilterOpen={whereOpen}
+          serverFilterActiveCount={serverFilterActiveCount}
+          serverFilterSummary={appliedWhereSql}
+          onToggleServerFilter={() => setWhereOpen((v) => !v)}
+          onClearServerFilter={handleClearWhere}
+          serverFilterPanel={whereFilterPanel}
           onToggleInspector={() => setInspectorOpen((o) => !o)}
           onSelectRow={(idx) => setSelectedRowIndex(idx)}
           onStageCellEdit={handleStageCellEdit}
@@ -1784,6 +1837,10 @@ function GridTabPane({
           onPrevPage={handlePrevPage}
           onNextPage={handleNextPage}
           onRefresh={handleRefresh}
+          stagedChangeCount={stagedChangeCount}
+          committing={committing}
+          onCommitStaged={() => void handleCommitStaged()}
+          onDiscardStaged={clearStaging}
         />
 
         {inspectorOpen && inspectedRow && selectedRowIndex !== null && (
@@ -2175,7 +2232,12 @@ function App() {
   const [settingsInitialSection, setSettingsInitialSection] =
     useState<SettingsSectionId>('updates');
   const [rightInspectorOpen, setRightInspectorOpen] = useState(true);
-  const [rightInspectorTab, setRightInspectorTab] = useState<RightInspectorTab>('snippets');
+  const [rightInspectorTab, setRightInspectorTab] = useState<RightInspectorTab>('info');
+  const [objectsViewActive, setObjectsViewActive] = useState(false);
+  const [objectsCategory, setObjectsCategory] = useState<ObjectsCategory>('tables');
+  const [objectsSelectedTable, setObjectsSelectedTable] = useState<string | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [opsInitialSubView, setOpsInitialSubView] = useState<OpsSubView>('backup');
   const [explorerOnlyFavorites, setExplorerOnlyFavorites] = useState(false);
   const [executeSignal, setExecuteSignal] = useState(0);
@@ -2185,6 +2247,30 @@ function App() {
 
   const activeTab = useWorkspaceStore(selectActiveTab);
   const activeConn = useWorkspaceStore(selectActiveTabConnection);
+
+  useEffect(() => {
+    if (activeTab?.id) {
+      setObjectsViewActive(false);
+    }
+  }, [activeTab?.id]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [moreMenuOpen]);
   const activeGen = useWorkspaceStore(selectActiveTabGeneration);
   const activeTask = useWorkspaceStore(selectActiveTabTask);
   const tabs = useWorkspaceStore((s) => s.tabs.tabs);
@@ -3085,6 +3171,28 @@ function App() {
     [openTab],
   );
 
+  const openOpsTab = useCallback(
+    (subView: OpsSubView, targetConn?: ConnectionView | null) => {
+      const conn = targetConn ?? activeConn;
+      const connId = conn?.id ?? 'sqlite-default';
+      setOpsInitialSubView(subView);
+      setObjectsViewActive(false);
+      const existing = useWorkspaceStore
+        .getState()
+        .tabs.tabs.find((t) => t.kind === 'ops' && t.connId === connId);
+      if (existing) {
+        setActiveTab(existing.id);
+        return;
+      }
+      openTab({
+        kind: 'ops',
+        title: `运维中心 · ${conn?.name ?? 'SQLite'}`,
+        connId,
+      });
+    },
+    [activeConn, openTab, setActiveTab],
+  );
+
   const openNewSqlTab = useCallback(
     (connIdOverride?: string) => {
       const connId = connIdOverride ?? activeConn?.id ?? 'sqlite-default';
@@ -3368,58 +3476,337 @@ function App() {
     <div className={`rv-app ${activeConn?.environment === 'PROD' ? 'is-prod' : ''}`}>
       <div className="rv-prod-accent-line" />
 
-      {/* Navicat-style Compact Top Utility Strip */}
-      <header className="rv-menubar">
-        <div className="rv-menubar-left">
-          <span className="rv-brand-wrap">
-            <IconRivetMark size={16} />
-            <span className="rv-brand">Rivet DB</span>
+      {/* Navicat 17 Unified Single-Tier Desktop Toolbar */}
+      <header className="rv-nv-topbar" aria-label="主工具栏">
+        <div className="rv-nv-topbar-left">
+          <span className="rv-nv-brand" title="Rivet DB">
+            <IconRivetMark size={18} />
+            <span className="rv-nv-brand-text">Rivet</span>
           </span>
-          <span className="rv-title-divider" />
-          <button type="button" className="rv-menu-item" onClick={openCreateConnectionModal}>
-            连接
-          </button>
-          <button type="button" className="rv-menu-item" onClick={() => openNewSqlTab()}>
-            查询
-          </button>
-          <button type="button" className="rv-menu-item" onClick={() => openModal('export')}>
-            导入/导出
+          <span className="rv-nv-sep" aria-hidden="true" />
+
+          {/* Primary Actions */}
+          <button
+            type="button"
+            className="rv-nv-tool-btn"
+            onClick={openCreateConnectionModal}
+            title="新建数据库连接"
+          >
+            <span className="rv-nv-tool-icon"><NvIconConnection size={26} /></span>
+            <span>连接</span>
           </button>
           <button
             type="button"
-            className="rv-menu-item"
+            className="rv-nv-tool-btn"
+            onClick={() => openNewSqlTab()}
+            title="新建 SQL 查询 (Ctrl+T)"
+          >
+            <span className="rv-nv-tool-icon"><NvIconNewQuery size={26} /></span>
+            <span>新建查询</span>
+          </button>
+
+          <span className="rv-nv-sep" aria-hidden="true" />
+
+          {/* Navicat Object Category Triggers (activate pinned Objects browser) */}
+          <button
+            type="button"
+            className={`rv-nv-tool-btn ${(objectsViewActive || !activeTab) && objectsCategory === 'tables' ? 'is-active' : ''}`}
             onClick={() => {
-              setOpsInitialSubView('audit');
-              openTab({
-                kind: 'ops',
-                title: `运维中心 · ${activeConn?.name ?? 'SQLite'}`,
-                connId: activeConn?.id ?? 'sqlite-default',
-              });
+              setRailPanel('explorer');
+              setObjectsCategory('tables');
+              setObjectsViewActive(true);
             }}
+            title="浏览当前连接数据表"
           >
-            审计与安全
-          </button>
-          <button type="button" className="rv-menu-item" onClick={toggleCommandPalette}>
-            命令面板
+            <span className="rv-nv-tool-icon"><NvIconTable size={26} /></span>
+            <span>表</span>
           </button>
           <button
             type="button"
-            className="rv-menu-item"
-            onClick={() => openSettingsModal(updateResult?.hasUpdate ? 'updates' : 'appearance')}
-            style={{ position: 'relative' }}
+            className={`rv-nv-tool-btn ${(objectsViewActive || !activeTab) && objectsCategory === 'views' ? 'is-active' : ''}`}
+            onClick={() => {
+              setRailPanel('explorer');
+              setObjectsCategory('views');
+              setObjectsViewActive(true);
+            }}
+            title="浏览视图对象"
           >
-            设置
-            {updateResult?.hasUpdate && (
-              <span className="rv-update-dot" style={{ marginLeft: 5 }} title="有可用更新" />
-            )}
+            <span className="rv-nv-tool-icon"><NvIconView size={26} /></span>
+            <span>视图</span>
           </button>
+          <button
+            type="button"
+            className={`rv-nv-tool-btn ${(objectsViewActive || !activeTab) && objectsCategory === 'functions' ? 'is-active' : ''}`}
+            onClick={() => {
+              setRailPanel('explorer');
+              setObjectsCategory('functions');
+              setObjectsViewActive(true);
+            }}
+            title="浏览函数与存储过程"
+          >
+            <span className="rv-nv-tool-icon"><NvIconFunction size={26} /></span>
+            <span>函数</span>
+          </button>
+          <button
+            type="button"
+            className={`rv-nv-tool-btn ${((objectsViewActive || !activeTab) && objectsCategory === 'queries') || railPanel === 'saved' ? 'is-active' : ''}`}
+            onClick={() => {
+              setObjectsCategory('queries');
+              setObjectsViewActive(true);
+              if (isTauriRuntime) {
+                void refreshSavedQueries();
+              }
+            }}
+            title="已保存的查询"
+          >
+            <span className="rv-nv-tool-icon"><NvIconSavedQuery size={26} /></span>
+            <span>查询</span>
+          </button>
+
+          <span className="rv-nv-sep is-collapse-sm" aria-hidden="true" />
+
+          {/* Engineering Tools */}
+          <button
+            type="button"
+            className={`rv-nv-tool-btn is-collapse-sm ${!objectsViewActive && activeTab?.kind === 'er' ? 'is-active' : ''}`}
+            onClick={() =>
+              openTab({
+                kind: 'er',
+                title: `ER 图 · ${activeConn?.name ?? 'SQLite'}`,
+                connId: activeConn?.id ?? 'sqlite-default',
+              })
+            }
+            title="交互式 ER 模型图"
+          >
+            <span className="rv-nv-tool-icon"><NvIconModel size={26} /></span>
+            <span>模型</span>
+          </button>
+          <button
+            type="button"
+            className={`rv-nv-tool-btn is-collapse-sm ${!objectsViewActive && activeTab?.kind === 'diff' ? 'is-active' : ''}`}
+            onClick={() =>
+              openTab({
+                kind: 'diff',
+                title: '结构比对',
+                connId: activeConn?.id ?? 'sqlite-default',
+              })
+            }
+            title="结构比对 (Schema Diff)"
+          >
+            <span className="rv-nv-tool-icon"><NvIconDiff size={26} /></span>
+            <span>比对</span>
+          </button>
+          <button
+            type="button"
+            className={`rv-nv-tool-btn is-collapse-md ${!objectsViewActive && activeTab?.kind === 'ops' && opsInitialSubView === 'backup' ? 'is-active' : ''}`}
+            onClick={() => openOpsTab('backup')}
+            title="逻辑 SQL 备份与安全事务恢复"
+          >
+            <span className="rv-nv-tool-icon"><NvIconBackup size={26} /></span>
+            <span>备份</span>
+          </button>
+          <button
+            type="button"
+            className={`rv-nv-tool-btn is-collapse-md ${!objectsViewActive && activeTab?.kind === 'ops' && opsInitialSubView === 'sync' ? 'is-active' : ''}`}
+            onClick={() => openOpsTab('sync')}
+            title="跨表 / 跨连接数据迁移与同步 (Data Diff & Sync)"
+          >
+            <span className="rv-nv-tool-icon"><NvIconSync size={26} /></span>
+            <span>同步</span>
+          </button>
+
+          {/* Overflow "更多" Dropdown keeping toolbar calm & uncluttered */}
+          <div className="rv-nv-more-wrap" ref={moreMenuRef}>
+            <button
+              type="button"
+              className={`rv-nv-tool-btn ${moreMenuOpen || (!objectsViewActive && (activeTab?.kind === 'redis' || (activeTab?.kind === 'ops' && (opsInitialSubView === 'activity' || opsInitialSubView === 'audit')))) ? 'is-active' : ''}`}
+              onClick={() => setMoreMenuOpen((v) => !v)}
+              aria-expanded={moreMenuOpen}
+              aria-haspopup="menu"
+              title="更多工具与侧栏视图"
+            >
+              <span className="rv-nv-tool-icon"><NvIconMore size={26} /></span>
+              <span className="rv-nv-tool-label-row">
+                <span>更多</span>
+                <IconChevronDown size={10} />
+              </span>
+            </button>
+
+            {moreMenuOpen && (
+              <div className="rv-nv-more-menu" role="menu">
+                <div className="rv-nv-more-section">数据与运维</div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openModal('export');
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconTransfer size={13} />
+                    <span>导入 / 导出向导...</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openOpsTab('backup');
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconDatabase size={13} />
+                    <span>逻辑备份与恢复</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openOpsTab('sync');
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconTransfer size={13} />
+                    <span>数据比对与同步</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openTab({
+                      kind: 'diff',
+                      title: '结构比对',
+                      connId: activeConn?.id ?? 'sqlite-default',
+                    });
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconGitCompare size={13} />
+                    <span>结构比对 (Schema Diff)</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openTab({
+                      kind: 'er',
+                      title: `ER 图 · ${activeConn?.name ?? 'SQLite'}`,
+                      connId: activeConn?.id ?? 'sqlite-default',
+                    });
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconShare2 size={13} />
+                    <span>交互式 ER 模型图</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openOpsTab('activity');
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconActivity size={13} />
+                    <span>活动监控与安全审计</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openTab({
+                      kind: 'redis',
+                      title: 'Redis 工作台',
+                      connId: activeConn?.id ?? 'sqlite-default',
+                    });
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconLayers size={13} />
+                    <span>Redis 工作台</span>
+                  </span>
+                </button>
+                <div className="rv-nv-more-sep" />
+                <div className="rv-nv-more-section">左侧导航视图</div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setRailPanel('explorer');
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconDatabase size={13} />
+                    <span>我的连接树</span>
+                  </span>
+                  {railPanel === 'explorer' && <IconCheck size={12} />}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setRailPanel('saved');
+                    if (isTauriRuntime) void refreshSavedQueries();
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconBookmark size={13} />
+                    <span>已保存的查询</span>
+                  </span>
+                  {railPanel === 'saved' && <IconCheck size={12} />}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-nv-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setRailPanel('history');
+                  }}
+                >
+                  <span className="rv-nv-more-item-left">
+                    <IconHistory size={13} />
+                    <span>脱敏执行历史</span>
+                  </span>
+                  {railPanel === 'history' && <IconCheck size={12} />}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
-        <div className="rv-menubar-right">
+        {/* Right Utility Cluster */}
+        <div className="rv-nv-topbar-right">
           {activeConn && (
-            <div className="rv-conn-breadcrumb">
+            <div className={`rv-nv-conn-pill ${activeConn.environment === 'PROD' ? 'is-prod' : ''}`}>
               <span className={`rv-env-dot ${envClass}`} />
-              <span className="rv-truncate" style={{ color: 'var(--text-primary)', fontWeight: 500 }} title={activeConn.database}>
+              <span
+                className="rv-nv-conn-pill-name rv-truncate"
+                title={`${activeConn.name} · ${activeConn.database}`}
+              >
                 {activeConn.name}
               </span>
               <span className={`rv-env-tag mono ${envClass}`}>{activeConn.environment}</span>
@@ -3432,7 +3819,7 @@ function App() {
                     title="临时写入已解锁；点击立即复锁为只读"
                   >
                     <IconUnlock size={11} />
-                    <span>临时解锁 · 复锁</span>
+                    <span>复锁</span>
                   </button>
                 ) : (
                   <button
@@ -3442,28 +3829,60 @@ function App() {
                     title="生产只读保护已启用；点击申请临时解锁"
                   >
                     <IconLock size={11} />
-                    <span>只读保护</span>
+                    <span>只读</span>
                   </button>
                 )
               ) : (
-                <span className={`rv-lock-chip mono ${effectiveReadOnly ? 'is-ro' : 'is-unlocked'}`}>
-                  {effectiveReadOnly ? <IconLock size={11} /> : <IconUnlock size={11} />}
-                  <span>{effectiveReadOnly ? '只读' : '可读写'}</span>
-                </span>
+                effectiveReadOnly && (
+                  <span className="rv-lock-chip mono is-ro" title="当前连接为只读模式">
+                    <IconLock size={11} />
+                  </span>
+                )
               )}
             </div>
           )}
 
-          <button type="button" className="rv-cmd-trigger rv-cmd-trigger-compact" onClick={toggleCommandPalette}>
-            <IconSearch size={12} />
-            <span>搜索</span>
-            <kbd className="mono">Ctrl+K</kbd>
+          <button
+            type="button"
+            className="rv-nv-util-pill is-ai"
+            onClick={() => openModal('ai')}
+            title="AI SQL 助手（Schema-Only）"
+          >
+            <IconSparkles size={13} />
+            <span>AI</span>
           </button>
 
           <button
             type="button"
-            className="rv-icon-btn"
-            style={{ color: 'var(--text-secondary)', position: 'relative' }}
+            className="rv-nv-util-pill"
+            onClick={toggleCommandPalette}
+            title="打开命令面板 (Ctrl+K)"
+          >
+            <IconSearch size={12} />
+            <kbd className="mono">Ctrl+K</kbd>
+          </button>
+
+          <span className="rv-nv-sep-sm" aria-hidden="true" />
+
+          <button
+            type="button"
+            className="rv-nv-icon-btn"
+            onClick={handleToggleQuickTheme}
+            title={
+              appSettings.theme === 'system'
+                ? `跟随系统（当前${theme === 'dark' ? '深色' : '浅色'}）· 点击切换`
+                : theme === 'dark'
+                  ? '切换浅色主题'
+                  : '切换深色主题'
+            }
+            aria-label="切换主题"
+          >
+            {theme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />}
+          </button>
+
+          <button
+            type="button"
+            className="rv-nv-icon-btn"
             onClick={() => openSettingsModal(updateResult?.hasUpdate ? 'updates' : 'appearance')}
             title={
               updateResult?.hasUpdate
@@ -3478,221 +3897,16 @@ function App() {
 
           <button
             type="button"
-            className="rv-icon-btn"
-            style={{ color: 'var(--text-secondary)' }}
-            onClick={handleToggleQuickTheme}
-            title={
-              appSettings.theme === 'system'
-                ? `跟随系统（当前${theme === 'dark' ? '深色' : '浅色'}）· 点击切换`
-                : theme === 'dark'
-                  ? '切换浅色主题'
-                  : '切换深色主题'
-            }
-            aria-label="切换主题"
+            className={`rv-nv-icon-btn ${rightInspectorOpen ? 'is-active' : ''}`}
+            onClick={() => setRightInspectorOpen((o) => !o)}
+            title="显示 / 隐藏右侧信息与代码段面板"
+            aria-label="切换右侧信息面板"
+            aria-pressed={rightInspectorOpen}
           >
-            {theme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />}
+            <IconPanelRight size={14} />
           </button>
         </div>
       </header>
-
-      {/* Navicat-style Big-Icon Action Ribbon */}
-      <nav className="rv-ribbon" aria-label="主功能工具栏">
-        <div className="rv-ribbon-group">
-          <button
-            type="button"
-            className="rv-ribbon-btn"
-            onClick={openCreateConnectionModal}
-            title="新建数据库连接"
-          >
-            <span className="rv-ribbon-icon is-green"><IconDatabase size={20} /></span>
-            <span>连接</span>
-          </button>
-          <button
-            type="button"
-            className="rv-ribbon-btn"
-            onClick={() => openNewSqlTab()}
-            title="新建 SQL 查询 (Ctrl+T)"
-          >
-            <span className="rv-ribbon-icon is-teal"><IconTerminal size={20} /></span>
-            <span>新建查询</span>
-          </button>
-          <span className="rv-ribbon-sep" />
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${railPanel === 'explorer' && (!activeTab || activeTab.kind === 'grid' || activeTab.kind === 'schema' || activeTab.kind === 'sql') ? 'is-active' : ''}`}
-            onClick={() => {
-              setRailPanel('explorer');
-              setTreeSearch('');
-            }}
-            title="对象资源管理器 · 表"
-          >
-            <span className="rv-ribbon-icon is-sky"><IconTable size={20} /></span>
-            <span>表</span>
-          </button>
-          <button
-            type="button"
-            className="rv-ribbon-btn"
-            onClick={() => {
-              setRailPanel('explorer');
-              setTreeSearch('view');
-            }}
-            title="浏览视图对象"
-          >
-            <span className="rv-ribbon-icon is-blue"><IconEye size={20} /></span>
-            <span>视图</span>
-          </button>
-          <button
-            type="button"
-            className="rv-ribbon-btn"
-            onClick={() => {
-              setRailPanel('explorer');
-              setTreeSearch('function');
-            }}
-            title="浏览函数与存储过程"
-          >
-            <span className="rv-ribbon-icon is-indigo"><IconCode size={20} /></span>
-            <span>函数</span>
-          </button>
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${railPanel === 'saved' ? 'is-active' : ''}`}
-            onClick={() => {
-              setRailPanel('saved');
-              if (isTauriRuntime) {
-                void refreshSavedQueries();
-              }
-            }}
-            title="已保存的查询（文件夹 / 置顶 / 搜索）"
-          >
-            <span className="rv-ribbon-icon is-amber"><IconBookmark size={20} /></span>
-            <span>查询</span>
-          </button>
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${railPanel === 'history' ? 'is-active' : ''}`}
-            onClick={() => setRailPanel('history')}
-            title="脱敏 SQL 执行历史"
-          >
-            <span className="rv-ribbon-icon is-slate"><IconHistory size={20} /></span>
-            <span>历史</span>
-          </button>
-          <span className="rv-ribbon-sep" />
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${activeTab?.kind === 'ops' && opsInitialSubView === 'backup' ? 'is-active' : ''}`}
-            onClick={() => {
-              setOpsInitialSubView('backup');
-              openTab({
-                kind: 'ops',
-                title: `运维中心 · ${activeConn?.name ?? 'SQLite'}`,
-                connId: activeConn?.id ?? 'sqlite-default',
-              });
-            }}
-            title="逻辑 SQL 备份与安全事务恢复"
-          >
-            <span className="rv-ribbon-icon is-emerald"><IconDatabase size={20} /></span>
-            <span>备份</span>
-          </button>
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${activeTab?.kind === 'ops' && opsInitialSubView === 'sync' ? 'is-active' : ''}`}
-            onClick={() => {
-              setOpsInitialSubView('sync');
-              openTab({
-                kind: 'ops',
-                title: `运维中心 · ${activeConn?.name ?? 'SQLite'}`,
-                connId: activeConn?.id ?? 'sqlite-default',
-              });
-            }}
-            title="跨表 / 跨连接数据迁移与同步 (Data Diff & Sync)"
-          >
-            <span className="rv-ribbon-icon is-cyan"><IconTransfer size={20} /></span>
-            <span>同步</span>
-          </button>
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${activeTab?.kind === 'diff' ? 'is-active' : ''}`}
-            onClick={() =>
-              openTab({
-                kind: 'diff',
-                title: '结构比对',
-                connId: activeConn?.id ?? 'sqlite-default',
-              })
-            }
-            title="结构比对 (Schema Diff)"
-          >
-            <span className="rv-ribbon-icon is-orange"><IconGitCompare size={20} /></span>
-            <span>比对</span>
-          </button>
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${activeTab?.kind === 'er' ? 'is-active' : ''}`}
-            onClick={() =>
-              openTab({
-                kind: 'er',
-                title: `ER 图 · ${activeConn?.name ?? 'SQLite'}`,
-                connId: activeConn?.id ?? 'sqlite-default',
-              })
-            }
-            title="交互式 ER 模型图"
-          >
-            <span className="rv-ribbon-icon is-purple"><IconShare2 size={20} /></span>
-            <span>模型</span>
-          </button>
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${activeTab?.kind === 'ops' && (opsInitialSubView === 'activity' || opsInitialSubView === 'audit') ? 'is-active' : ''}`}
-            onClick={() => {
-              setOpsInitialSubView('activity');
-              openTab({
-                kind: 'ops',
-                title: `运维中心 · ${activeConn?.name ?? 'SQLite'}`,
-                connId: activeConn?.id ?? 'sqlite-default',
-              });
-            }}
-            title="活动监控、AEAD 审计与 PII 脱敏规则"
-          >
-            <span className="rv-ribbon-icon is-rose"><IconActivity size={20} /></span>
-            <span>监控审计</span>
-          </button>
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${activeTab?.kind === 'redis' ? 'is-active' : ''}`}
-            onClick={() =>
-              openTab({
-                kind: 'redis',
-                title: 'Redis 工作台',
-                connId: activeConn?.id ?? 'sqlite-default',
-              })
-            }
-            title="Redis 工作台"
-          >
-            <span className="rv-ribbon-icon is-red"><IconLayers size={20} /></span>
-            <span>Redis</span>
-          </button>
-        </div>
-
-        <div className="rv-ribbon-right">
-          <button
-            type="button"
-            className="rv-ribbon-btn"
-            onClick={() => openModal('ai')}
-            title="AI SQL 助手（Schema-Only）"
-          >
-            <span className="rv-ribbon-icon is-purple"><IconSparkles size={19} /></span>
-            <span>询问 AI</span>
-          </button>
-          <button
-            type="button"
-            className={`rv-ribbon-btn ${rightInspectorOpen ? 'is-active' : ''}`}
-            onClick={() => setRightInspectorOpen((o) => !o)}
-            title="显示 / 隐藏右侧信息与 SQL 代码段面板"
-          >
-            <span className="rv-ribbon-icon is-sky"><IconColumns size={19} /></span>
-            <span>侧栏</span>
-          </button>
-        </div>
-      </nav>
 
       <div className="rv-body">
         {/* Left Navigation Panel (Navicat "我的连接" / Saved Queries / History) */}
@@ -4026,7 +4240,11 @@ function App() {
                                 : 'is-conn'
                           }`}
                         >
-                          <IconDatabase size={14} />
+                          <NvMiniDb
+                            size={15}
+                            connected={!isDisconnected}
+                            prod={conn.environment === 'PROD'}
+                          />
                         </span>
                         <span
                           className="rv-truncate"
@@ -4265,7 +4483,7 @@ function App() {
                                 count: bucket.tables.length,
                                 show: true,
                                 iconClass: 'is-table',
-                                icon: <IconTable size={13} />,
+                                icon: <NvMiniTable size={14} />,
                               },
                               {
                                 key: 'views',
@@ -4273,7 +4491,7 @@ function App() {
                                 count: bucket.views.length,
                                 show: true,
                                 iconClass: 'is-view',
-                                icon: <IconEye size={13} />,
+                                icon: <NvMiniView size={14} />,
                               },
                               {
                                 key: 'indexes',
@@ -4281,7 +4499,7 @@ function App() {
                                 count: bucket.indexes.length,
                                 show: true,
                                 iconClass: 'is-index',
-                                icon: <IconKey size={12} />,
+                                icon: <NvMiniIndex size={14} />,
                               },
                               {
                                 key: 'triggers',
@@ -4289,7 +4507,7 @@ function App() {
                                 count: bucket.triggers.length,
                                 show: true,
                                 iconClass: 'is-trigger',
-                                icon: <IconZap size={12} />,
+                                icon: <NvMiniTrigger size={14} />,
                               },
                               {
                                 key: 'routines',
@@ -4297,7 +4515,7 @@ function App() {
                                 count: bucket.routines.length,
                                 show: conn.engine !== 'sqlite',
                                 iconClass: 'is-routine',
-                                icon: <IconCode size={13} />,
+                                icon: <NvMiniFunction size={14} />,
                               },
                             ];
 
@@ -4389,7 +4607,7 @@ function App() {
                                     {isSchemaCollapsed ? <IconChevronRight size={10} /> : <IconChevronDown size={10} />}
                                   </span>
                                   <span className="rv-tree-node-icon is-db">
-                                    <IconDatabase size={13} />
+                                    <NvMiniDb size={14} connected={!isDisconnected} />
                                   </span>
                                   <span className="rv-truncate">{bucket.schema}</span>
                                 </button>
@@ -4724,7 +4942,7 @@ function App() {
                                                 }}
                                               >
                                                 <span className="rv-tree-node-icon is-table">
-                                                  <IconTable size={13} />
+                                                  <NvMiniTable size={14} />
                                                 </span>
                                                 <span className="rv-truncate" title={`${tbl.name} (${rowCountLabel})`}>
                                                   {tbl.name}
@@ -4804,7 +5022,7 @@ function App() {
                                               }}
                                             >
                                               <span className="rv-tree-node-icon is-view">
-                                                <IconEye size={13} />
+                                                <NvMiniView size={14} />
                                               </span>
                                               <span className="rv-truncate">{v.name}</span>
                                               {v.matchHint && <span className="rv-tree-match-hint mono">{v.matchHint}</span>}
@@ -4859,7 +5077,7 @@ function App() {
                                               }}
                                             >
                                               <span className="rv-tree-node-icon is-index">
-                                                <IconKey size={12} />
+                                                <NvMiniIndex size={13} />
                                               </span>
                                               <span className="rv-truncate" title={`${idx.name} (${idx.tableName})`}>{idx.name}</span>
                                               {idx.unique && <span className="rv-tree-col-count mono">UQ</span>}
@@ -4913,7 +5131,7 @@ function App() {
                                               }}
                                             >
                                               <span className="rv-tree-node-icon is-trigger">
-                                                <IconZap size={12} />
+                                                <NvMiniTrigger size={13} />
                                               </span>
                                               <span className="rv-truncate" title={`${tr.name} (${tr.tableName})`}>{tr.name}</span>
                                             </div>
@@ -4966,7 +5184,7 @@ function App() {
                                               }}
                                             >
                                               <span className="rv-tree-node-icon is-routine">
-                                                <IconCode size={12} />
+                                                <NvMiniFunction size={13} />
                                               </span>
                                               <span className="rv-truncate">{rt.name}</span>
                                               <span className="rv-tree-col-count mono">
@@ -5373,9 +5591,9 @@ function App() {
             const hasMultiConnTabs = distinctTabConnIds.size > 1;
             const renderTabIcon = (kind: TabView['kind']) =>
               kind === 'grid' ? (
-                <IconTable size={12} />
+                <NvMiniTable size={13} />
               ) : kind === 'sql' ? (
-                <IconTerminal size={12} />
+                <NvMiniQuery size={13} />
               ) : kind === 'schema' ? (
                 <IconColumns size={12} />
               ) : kind === 'object' ? (
@@ -5435,8 +5653,29 @@ function App() {
                     });
                   }}
                 >
+                  {/* Permanently Pinned Navicat "对象 (Objects)" Tab */}
+                  <div
+                    role="tab"
+                    tabIndex={0}
+                    aria-selected={objectsViewActive || !activeTab}
+                    title="对象浏览器（表 / 视图 / 函数 / 索引 / 触发器 / 查询）"
+                    className={`rv-tab is-pinned-objects ${objectsViewActive || !activeTab ? 'is-active' : ''}`}
+                    onClick={() => setObjectsViewActive(true)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setObjectsViewActive(true);
+                      }
+                    }}
+                  >
+                    <span className="rv-tab-icon is-objects">
+                      <NvIconObjects size={13} />
+                    </span>
+                    <span className="rv-tab-title">对象</span>
+                  </div>
+
                   {tabs.map((tab, tabIndex) => {
-                    const isActive = activeTab?.id === tab.id;
+                    const isActive = !objectsViewActive && activeTab?.id === tab.id;
                     const isDirty = (dirtyTabs[tab.id] ?? 0) > 0;
                     const tabConn = connectionsById[tab.connId];
                     const tabConnState: ConnectionState =
@@ -5485,7 +5724,10 @@ function App() {
                         ]
                           .filter(Boolean)
                           .join(' ')}
-                        onClick={() => setActiveTab(tab.id)}
+                        onClick={() => {
+                          setObjectsViewActive(false);
+                          setActiveTab(tab.id);
+                        }}
                         onMouseDown={(e) => {
                           if (e.button === 1) {
                             e.preventDefault();
@@ -5637,7 +5879,7 @@ function App() {
                   </button>
                 </div>
 
-                {tabs.length > 0 && (
+                {tabs.length > 1 && (
                   <div className="rv-tabbar-end" ref={tabListPopoverRef}>
                     <button
                       type="button"
@@ -5670,6 +5912,7 @@ function App() {
                                 role="menuitem"
                                 className={`rv-tab-popover-item ${isActive ? 'is-active' : ''}`}
                                 onClick={() => {
+                                  setObjectsViewActive(false);
                                   setActiveTab(tab.id);
                                   setTabListOpen(false);
                                 }}
@@ -5748,21 +5991,116 @@ function App() {
           })()}
 
           <div className="rv-pane">
-            {!activeTab ? (
-              <div className="rv-grid-empty">
-                <IconDatabase size={26} />
-                <span>从左侧选择数据表，或按 Ctrl+T 新建 SQL 查询</span>
-                <div className="rv-grid-toolbar-group" style={{ marginTop: 6 }}>
-                  <button type="button" className="btn btn-primary" onClick={() => openNewSqlTab()}>
-                    <IconTerminal size={13} />
-                    <span>新建 SQL 查询</span>
-                  </button>
-                  <button type="button" className="btn" onClick={toggleCommandPalette}>
-                    <IconSearch size={13} />
-                    <span>打开命令面板 (Ctrl+K)</span>
-                  </button>
-                </div>
-              </div>
+            {objectsViewActive || !activeTab ? (
+              <ObjectsBrowserPane
+                activeConn={activeConn}
+                connectionState={activeConnState}
+                schemaSnapshot={activeConn ? schemasByConnId[activeConn.id] ?? null : null}
+                savedQueries={savedQueries}
+                category={objectsCategory}
+                onChangeCategory={setObjectsCategory}
+                selectedTableName={objectsSelectedTable}
+                onSelectTable={setObjectsSelectedTable}
+                onConnectConnection={() => {
+                  if (activeConn) void handleReconnect(activeConn);
+                }}
+                onRefreshSchema={() => {
+                  if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, false);
+                }}
+                onOpenTableData={(tblName) => {
+                  setObjectsViewActive(false);
+                  openTab({
+                    kind: 'grid',
+                    title: tblName,
+                    connId: activeConn?.id ?? 'sqlite-default',
+                    tableName: tblName,
+                  });
+                }}
+                onDesignTable={(tblName) => {
+                  setObjectsViewActive(false);
+                  openTab({
+                    kind: 'schema',
+                    title: `结构 · ${tblName}`,
+                    connId: activeConn?.id ?? 'sqlite-default',
+                    tableName: tblName,
+                  });
+                }}
+                onCreateTable={() => {
+                  if (activeConn) {
+                    setObjectsViewActive(false);
+                    openCreateTableTab(activeConn.id, activeConn.name);
+                  }
+                }}
+                onRequestDropTable={(table) => {
+                  if (!activeConn) return;
+                  setTableActionInput('');
+                  setTableActionModal({
+                    kind: 'drop',
+                    conn: activeConn,
+                    generation: activeGen,
+                    table,
+                  });
+                }}
+                onOpenObjectInspector={(obj) => {
+                  setObjectsViewActive(false);
+                  openTab({
+                    kind: 'object',
+                    title: obj.name,
+                    connId: activeConn?.id ?? 'sqlite-default',
+                    objectMeta: {
+                      kind: obj.kind,
+                      schema: obj.schema,
+                      name: obj.name,
+                      tableName: obj.tableName,
+                    },
+                  });
+                }}
+                onRequestDropObject={(obj) => {
+                  if (!activeConn) return;
+                  setDropObjectInput('');
+                  setDropObjectModal({
+                    conn: activeConn,
+                    generation: activeGen,
+                    kind: obj.kind,
+                    schema: obj.schema,
+                    name: obj.name,
+                    tableName: obj.tableName,
+                    isMaterialized: obj.isMaterialized,
+                  });
+                }}
+                onNewQuery={(sqlText, title) => {
+                  setObjectsViewActive(false);
+                  if (sqlText) {
+                    openTab({
+                      kind: 'sql',
+                      title: title ?? `查询 · ${activeConn?.name ?? 'SQLite'}`,
+                      connId: activeConn?.id ?? 'sqlite-default',
+                      sqlText,
+                    });
+                  } else {
+                    openNewSqlTab();
+                  }
+                }}
+                onOpenSavedQuery={(sq) => {
+                  setObjectsViewActive(false);
+                  openTab({
+                    kind: 'sql',
+                    title: sq.title,
+                    connId: sq.connId || activeConn?.id || 'sqlite-default',
+                    sqlText: sq.sqlText,
+                    savedQueryId: sq.id,
+                  });
+                }}
+                onDeleteSavedQuery={(sq) => {
+                  void deleteSavedQuery(sq.id)
+                    .then(() => {
+                      toast.info(`已删除查询「${sq.title}」`);
+                      if (isTauriRuntime) void refreshSavedQueries();
+                    })
+                    .catch((err) => toast.error(`删除失败: ${formatIpcError(err)}`));
+                }}
+                onOpenTransferModal={() => openModal('export')}
+              />
             ) : activeTab.kind === 'grid' ? (
               <GridTabPane
                 key={activeTab.id}
@@ -5958,6 +6296,20 @@ function App() {
                 schema={activeTab.objectMeta.schema}
                 name={activeTab.objectMeta.name}
                 tableName={activeTab.objectMeta.tableName}
+                schemaSnapshot={schemasByConnId[activeTab.connId] ?? null}
+                readOnly={Boolean(
+                  activeConn &&
+                    activeConn.environment === 'PROD' &&
+                    !capabilityByConnId[activeConn.id],
+                )}
+                writeCapability={
+                  activeConn ? capabilityByConnId[activeConn.id]?.token ?? null : null
+                }
+                onSaved={() => {
+                  if (activeConn) {
+                    void refreshSchemaForConn(activeConn.id, activeGen, true);
+                  }
+                }}
                 onDetailLoaded={(detail) => {
                   setSchemasByConnId((prev) => {
                     const cur = prev[activeTab.connId];
@@ -5979,6 +6331,14 @@ function App() {
                     title: viewName,
                     connId: activeTab.connId,
                     tableName: viewName,
+                  })
+                }
+                onOpenTable={(tblName) =>
+                  openTab({
+                    kind: 'grid',
+                    title: tblName,
+                    connId: activeTab.connId,
+                    tableName: tblName,
                   })
                 }
                 onRequestDrop={(detail) => {
@@ -6055,7 +6415,7 @@ function App() {
               />
             ) : activeTab.kind === 'ops' && activeConn ? (
               <OpsWorkbench
-                key={`${activeTab.id}-${activeConn.id}-${opsInitialSubView}`}
+                key={`${activeTab.id}-${activeConn.id}`}
                 conn={activeConn}
                 generation={activeGen}
                 ownerId={activeTab.id}
@@ -6130,6 +6490,7 @@ function App() {
             activeConn={activeConn}
             generation={activeGen}
             activeWorkspaceTab={activeTab}
+            selectedObjectTableName={objectsViewActive ? objectsSelectedTable : null}
             schemaSnapshot={activeConn ? schemasByConnId[activeConn.id] ?? null : null}
             onInsertSnippet={(sql, label) => {
               if (activeTab?.kind === 'sql') {

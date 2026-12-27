@@ -509,13 +509,22 @@ export function createWorkspaceStore(
 
     setTabConnection(tabId, connId) {
       set((state) => {
-        if (!state.connections.byId[connId]) return state;
+        const nextConn = state.connections.byId[connId];
+        if (!nextConn) return state;
         return {
           tabs: {
             ...state.tabs,
-            tabs: state.tabs.tabs.map((t) =>
-              t.id === tabId ? { ...t, connId, activeTaskId: null } : t,
-            ),
+            tabs: state.tabs.tabs.map((t) => {
+              if (t.id !== tabId) return t;
+              const shouldSyncTitle =
+                t.kind === 'sql' && !t.savedQueryId && t.title.endsWith(' · 查询');
+              return {
+                ...t,
+                connId,
+                activeTaskId: null,
+                title: shouldSyncTitle ? `${nextConn.name} · 查询` : t.title,
+              };
+            }),
           },
         };
       });
