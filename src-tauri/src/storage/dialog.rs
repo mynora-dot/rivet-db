@@ -1,5 +1,7 @@
 use crate::api::connection::{PickFileKind, PickFileRequest, PickFileResponse};
 use crate::api::protocol_v1::ApiError;
+#[cfg(not(windows))]
+use crate::api::protocol_v1::ErrorCode;
 use std::path::Path;
 
 fn build_response(path_str: String) -> PickFileResponse {
