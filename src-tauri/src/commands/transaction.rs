@@ -1,3 +1,4 @@
+use super::write_outcome;
 use crate::api::protocol_v1::{ApiError, ErrorCode, ValueEnvelopeV2};
 use crate::drivers::lease::ConnectionRegistry;
 use crate::drivers::mysql::mysql_row_value_to_envelope_v2;
@@ -17,6 +18,7 @@ use crate::security::sql_guard::{
 use crate::sqlite::value_ref_to_envelope_v2;
 use crate::storage::audit_store::SqliteAuditStore;
 use chrono::Utc;
+use futures_util::{StreamExt, TryStreamExt};
 use rusqlite::{Connection, InterruptHandle};
 use serde::{Deserialize, Serialize};
 use sqlx::{Column, Executor, Row, TypeInfo};
@@ -29,6 +31,8 @@ use tauri::{State, WebviewWindow};
 use uuid::Uuid;
 
 const TX_SELECT_ROW_LIMIT: usize = 2_000;
+
+type TxReadResult = Result<(Vec<ColumnMeta>, Vec<Vec<ValueEnvelopeV2>>, bool), ApiError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TxSessionKey {
@@ -121,7 +125,7 @@ enum SqliteWorkerCmd {
     ExecRead {
         sql: String,
         row_limit: usize,
-        reply: mpsc::Sender<Result<(Vec<ColumnMeta>, Vec<Vec<ValueEnvelopeV2>>, bool), ApiError>>,
+        reply: mpsc::Sender<TxReadResult>,
     },
     ExecWrite {
         sql: String,
@@ -187,15 +191,20 @@ impl SqliteTxHandle {
                             row_limit,
                             reply,
                         } => {
-                            let res = (|| -> Result<(Vec<ColumnMeta>, Vec<Vec<ValueEnvelopeV2>>, bool), ApiError> {
-                                let decl_by_col = collect_sqlite_declared_types_for_sql(&conn, &sql);
+                            let res = (|| -> TxReadResult {
+                                let decl_by_col =
+                                    collect_sqlite_declared_types_for_sql(&conn, &sql);
                                 let mut stmt = conn.prepare(&sql).map_err(|e| {
-                                    ApiError::new(ErrorCode::InvalidSql, format!("SQLite query failed: {e}"))
+                                    ApiError::new(
+                                        ErrorCode::InvalidSql,
+                                        format!("SQLite query failed: {e}"),
+                                    )
                                 })?;
                                 let col_count = stmt.column_count();
                                 let columns: Vec<ColumnMeta> = (0..col_count)
                                     .map(|idx| {
-                                        let name = stmt.column_name(idx).unwrap_or("col").to_string();
+                                        let name =
+                                            stmt.column_name(idx).unwrap_or("col").to_string();
                                         let decl = decl_by_col.get(&name).cloned();
                                         ColumnMeta {
                                             name,
@@ -211,12 +220,18 @@ impl SqliteTxHandle {
                                     .collect();
 
                                 let mut rows_iter = stmt.query([]).map_err(|e| {
-                                    ApiError::new(ErrorCode::InvalidSql, format!("SQLite query failed: {e}"))
+                                    ApiError::new(
+                                        ErrorCode::InvalidSql,
+                                        format!("SQLite query failed: {e}"),
+                                    )
                                 })?;
                                 let mut rows = Vec::new();
                                 let mut truncated = false;
                                 while let Some(row) = rows_iter.next().map_err(|e| {
-                                    ApiError::new(ErrorCode::InvalidSql, format!("SQLite row fetch failed: {e}"))
+                                    ApiError::new(
+                                        ErrorCode::InvalidSql,
+                                        format!("SQLite row fetch failed: {e}"),
+                                    )
                                 })? {
                                     if rows.len() >= row_limit {
                                         truncated = true;
@@ -255,7 +270,10 @@ impl SqliteTxHandle {
                         }
                         SqliteWorkerCmd::Commit { reply } => {
                             let res = conn.execute_batch("COMMIT").map_err(|e| {
-                                ApiError::new(ErrorCode::Internal, format!("SQLite COMMIT failed: {e}"))
+                                ApiError::new(
+                                    ErrorCode::Internal,
+                                    format!("SQLite COMMIT failed: {e}"),
+                                )
                             });
                             if res.is_ok() {
                                 active = false;
@@ -267,7 +285,10 @@ impl SqliteTxHandle {
                         }
                         SqliteWorkerCmd::Rollback { reply } => {
                             let res = conn.execute_batch("ROLLBACK").map_err(|e| {
-                                ApiError::new(ErrorCode::Internal, format!("SQLite ROLLBACK failed: {e}"))
+                                ApiError::new(
+                                    ErrorCode::Internal,
+                                    format!("SQLite ROLLBACK failed: {e}"),
+                                )
                             });
                             active = false;
                             let _ = reply.send(res);
@@ -279,11 +300,16 @@ impl SqliteTxHandle {
                     let _ = conn.execute_batch("ROLLBACK");
                 }
             })
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("failed to spawn tx worker: {e}")))?;
+            .map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Internal,
+                    format!("failed to spawn tx worker: {e}"),
+                )
+            })?;
 
-        let interrupt = init_rx
-            .recv()
-            .map_err(|_| ApiError::new(ErrorCode::Internal, "SQLite transaction worker exited"))??;
+        let interrupt = init_rx.recv().map_err(|_| {
+            ApiError::new(ErrorCode::Internal, "SQLite transaction worker exited")
+        })??;
 
         Ok(Self {
             tx: cmd_tx,
@@ -291,7 +317,7 @@ impl SqliteTxHandle {
         })
     }
 
-    fn rollback_silently(&self) {
+    fn rollback_confirmed(&self) -> bool {
         self.interrupt.interrupt();
         let (reply_tx, reply_rx) = mpsc::channel();
         if self
@@ -299,8 +325,9 @@ impl SqliteTxHandle {
             .send(SqliteWorkerCmd::Rollback { reply: reply_tx })
             .is_ok()
         {
-            let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+            return matches!(reply_rx.recv_timeout(Duration::from_secs(2)), Ok(Ok(())));
         }
+        false
     }
 }
 
@@ -317,6 +344,11 @@ struct ActiveTxSession {
     statement_count: u64,
     savepoints: Vec<String>,
     backend: TxBackendSession,
+    // Serialize each SQL operation with its audit bookkeeping and transaction controls.
+    operation: Arc<tokio::sync::Mutex<()>>,
+    transaction_id: String,
+    pending: Vec<(Arc<dyn AuditSink>, String)>,
+    boundaries: Vec<usize>,
 }
 
 /// Manages explicit user-controlled database transactions bound to `(conn_id, generation, owner_id)`.
@@ -447,6 +479,38 @@ impl SqlTransactionManager {
         count
     }
 
+    async fn acquire(
+        &self,
+        key: &TxSessionKey,
+    ) -> Result<
+        (
+            Arc<Mutex<ActiveTxSession>>,
+            tokio::sync::OwnedMutexGuard<()>,
+        ),
+        ApiError,
+    > {
+        let inactive = || ApiError::new(ErrorCode::InvalidRequest, "no active transaction");
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(inactive)?;
+        let op = session.lock().unwrap().operation.clone();
+        let guard = op.lock_owned().await;
+        if !self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            return Err(inactive());
+        }
+        Ok((session, guard))
+    }
+
     pub async fn begin(
         &self,
         window_label: &str,
@@ -510,6 +574,7 @@ impl SqlTransactionManager {
                     .acquire()
                     .await
                     .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+                conn.close_on_drop();
                 (&mut *conn)
                     .execute("BEGIN")
                     .await
@@ -527,6 +592,7 @@ impl SqlTransactionManager {
                     .acquire()
                     .await
                     .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+                conn.close_on_drop();
                 (&mut *conn)
                     .execute("START TRANSACTION")
                     .await
@@ -543,11 +609,19 @@ impl SqlTransactionManager {
             statement_count: 0,
             savepoints: Vec::new(),
             backend,
+            operation: Arc::default(),
+            transaction_id: Uuid::new_v4().to_string(),
+            pending: Vec::new(),
+            boundaries: Vec::new(),
         };
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(key.clone(), Arc::new(Mutex::new(session)));
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.contains_key(&key) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "transaction already started",
+            ));
+        }
+        sessions.insert(key.clone(), Arc::new(Mutex::new(session)));
 
         Ok(SqlTxStatusResponse {
             active: true,
@@ -558,6 +632,25 @@ impl SqlTransactionManager {
             statement_count: 0,
             savepoints: Vec::new(),
         })
+    }
+
+    fn take_session(
+        &self,
+        key: &TxSessionKey,
+        session: &Arc<Mutex<ActiveTxSession>>,
+    ) -> Result<(), ApiError> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if !sessions
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            return Err(ApiError::new(
+                ErrorCode::ConnectionClosed,
+                "transaction revoked",
+            ));
+        }
+        sessions.remove(key);
+        Ok(())
     }
 
     pub async fn commit(
@@ -576,12 +669,45 @@ impl SqlTransactionManager {
             generation: request.generation,
             owner_id: request.owner_id.clone(),
         };
-        let sess_arc = self
-            .sessions
-            .lock()
-            .unwrap()
-            .remove(&key)
-            .ok_or_else(|| ApiError::new(ErrorCode::InvalidRequest, "no active transaction to commit"))?;
+        let (sess_arc, _operation) = self.acquire(&key).await?;
+        // PostgreSQL reports a successful ROLLBACK command tag for COMMIT in an
+        // aborted transaction. Probe first, retaining the session for rollback.
+        let (probe, audit_ids) = {
+            let s = sess_arc.lock().unwrap();
+            let probe = match &s.backend {
+                TxBackendSession::Postgres(conn) => Some(conn.clone()),
+                _ => None,
+            };
+            (
+                probe,
+                s.pending
+                    .iter()
+                    .map(|(_, id)| id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let context = |err| write_outcome::with_audit(err, key.generation, &audit_ids);
+        if let Some(pg) = probe {
+            let mut conn = pg.lock().await;
+            match tokio::time::timeout(write_outcome::PRECHECK, (&mut **conn).execute("SELECT 1"))
+                .await
+            {
+                Ok(Ok(_)) => (),
+                Ok(Err(e))
+                    if e.as_database_error().and_then(|db| db.code()).as_deref()
+                        == Some("25P02") =>
+                {
+                    return Err(context(ApiError::new(ErrorCode::InvalidSql, "事务已中止，未发送提交，请回滚或回到保存点。")
+                        .with_details(serde_json::json!({"phase":"precheck", "outcome":"notSent", "active":true}))));
+                }
+                _ => {
+                    self.take_session(&key, &sess_arc)?;
+                    return Err(context(ApiError::new(ErrorCode::ConnectionClosed, "事务预检未完成，未发送提交，连接已关闭。")
+                        .with_details(serde_json::json!({"phase":"precheck", "outcome":"notSent", "active":false}))));
+                }
+            }
+        }
+        self.take_session(&key, &sess_arc)?;
 
         let backend_kind = {
             let s = sess_arc.lock().unwrap();
@@ -589,7 +715,9 @@ impl SqlTransactionManager {
                 TxBackendSession::Sqlite(h) => {
                     let (rtx, rrx) = mpsc::channel();
                     h.tx.send(SqliteWorkerCmd::Commit { reply: rtx })
-                        .map_err(|_| ApiError::new(ErrorCode::ConnectionClosed, "SQLite tx worker closed"))?;
+                        .map_err(|_| {
+                            ApiError::new(ErrorCode::ConnectionClosed, "SQLite tx worker closed")
+                        })?;
                     EitherBackend::Sqlite(rrx)
                 }
                 TxBackendSession::Postgres(c) => EitherBackend::Postgres(Arc::clone(c)),
@@ -599,30 +727,28 @@ impl SqlTransactionManager {
 
         let res = match backend_kind {
             EitherBackend::Sqlite(rrx) => tokio::task::spawn_blocking(move || {
-                rrx.recv()
-                    .map_err(|_| ApiError::new(ErrorCode::Internal, "SQLite commit channel closed"))?
+                rrx.recv().map_err(|_| {
+                    ApiError::new(ErrorCode::Internal, "SQLite commit channel closed")
+                })?
             })
             .await
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?,
             EitherBackend::Postgres(pg_conn) => {
                 let mut conn = pg_conn.lock().await;
-                (&mut **conn)
-                    .execute("COMMIT")
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| ApiError::new(ErrorCode::Internal, format!("PostgreSQL COMMIT failed: {e}")))
+                write_outcome::commit((&mut **conn).execute("COMMIT")).await
             }
             EitherBackend::Mysql(my_conn) => {
                 let mut conn = my_conn.lock().await;
-                (&mut **conn)
-                    .execute("COMMIT")
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| ApiError::new(ErrorCode::Internal, format!("MySQL COMMIT failed: {e}")))
+                write_outcome::commit((&mut **conn).execute("COMMIT")).await
             }
         };
-
-        res?;
+        if let Err(err) = res {
+            if err.code == ErrorCode::InvalidSql {
+                finish_audit(&sess_arc, 0, AuditStatus::Failed)?;
+            }
+            return Err(context(err));
+        }
+        finish_audit(&sess_arc, 0, AuditStatus::Committed).map_err(context)?;
         Ok(SqlTxStatusResponse {
             active: false,
             conn_id: key.conn_id,
@@ -644,25 +770,23 @@ impl SqlTransactionManager {
             owner_id: request.owner_id.clone(),
         };
 
-        if let Some(sp_raw) = request.savepoint.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(sp_raw) = request
+            .savepoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             let sp = validate_savepoint_name(sp_raw)?;
-            let sess_arc = self
-                .sessions
-                .lock()
-                .unwrap()
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| {
-                    ApiError::new(ErrorCode::InvalidRequest, "no active transaction for savepoint rollback")
-                })?;
-
-            let sql = format!("ROLLBACK TO SAVEPOINT {sp}");
-            exec_tx_control(&sess_arc, &sql).await?;
-
-            let mut s = sess_arc.lock().unwrap();
-            if let Some(idx) = s.savepoints.iter().rposition(|x| x == &sp) {
+            let (sess_arc, _operation) = self.acquire(&key).await?;
+            let idx = savepoint_index(&sess_arc, &sp)?;
+            exec_tx_control(&sess_arc, &format!("ROLLBACK TO SAVEPOINT {sp}")).await?;
+            let boundary = {
+                let mut s = sess_arc.lock().unwrap();
                 s.savepoints.truncate(idx + 1);
-            }
+                s.boundaries.truncate(idx + 1);
+                s.boundaries[idx]
+            };
+            finish_audit(&sess_arc, boundary, AuditStatus::Compensated)?;
+            let s = sess_arc.lock().unwrap();
             return Ok(SqlTxStatusResponse {
                 active: true,
                 conn_id: key.conn_id,
@@ -674,34 +798,10 @@ impl SqlTransactionManager {
             });
         }
 
-        let maybe_sess = self.sessions.lock().unwrap().remove(&key);
-        if let Some(sess_arc) = maybe_sess {
-            let backend_kind = {
-                let s = sess_arc.lock().unwrap();
-                match &s.backend {
-                    TxBackendSession::Sqlite(h) => {
-                        h.interrupt.interrupt();
-                        let (rtx, rrx) = mpsc::channel();
-                        let _ = h.tx.send(SqliteWorkerCmd::Rollback { reply: rtx });
-                        EitherBackend::Sqlite(rrx)
-                    }
-                    TxBackendSession::Postgres(c) => EitherBackend::Postgres(Arc::clone(c)),
-                    TxBackendSession::Mysql(c) => EitherBackend::Mysql(Arc::clone(c)),
-                }
-            };
-            match backend_kind {
-                EitherBackend::Sqlite(rrx) => {
-                    let _ = tokio::task::spawn_blocking(move || rrx.recv()).await;
-                }
-                EitherBackend::Postgres(pg_conn) => {
-                    let mut conn = pg_conn.lock().await;
-                    let _ = (&mut **conn).execute("ROLLBACK").await;
-                }
-                EitherBackend::Mysql(my_conn) => {
-                    let mut conn = my_conn.lock().await;
-                    let _ = (&mut **conn).execute("ROLLBACK").await;
-                }
-            }
+        if self.sessions.lock().unwrap().contains_key(&key) {
+            let (sess_arc, _operation) = self.acquire(&key).await?;
+            self.take_session(&key, &sess_arc)?;
+            rollback_session(&sess_arc).await?;
         }
 
         Ok(SqlTxStatusResponse {
@@ -732,34 +832,34 @@ impl SqlTransactionManager {
             generation: request.generation,
             owner_id: request.owner_id.clone(),
         };
-        let sess_arc = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| {
-                ApiError::new(ErrorCode::InvalidRequest, "no active transaction for savepoint")
-            })?;
-
-        let sql = match request.action {
-            SavepointAction::Create => format!("SAVEPOINT {sp}"),
-            SavepointAction::Release => format!("RELEASE SAVEPOINT {sp}"),
-        };
-        exec_tx_control(&sess_arc, &sql).await?;
-
-        let mut s = sess_arc.lock().unwrap();
-        match request.action {
+        let (sess_arc, _operation) = self.acquire(&key).await?;
+        let release = match request.action {
             SavepointAction::Create => {
-                if !s.savepoints.contains(&sp) {
-                    s.savepoints.push(sp);
+                if savepoint_index(&sess_arc, &sp).is_ok() {
+                    return Err(ApiError::new(ErrorCode::Conflict, "duplicate savepoint"));
                 }
+                exec_tx_control(&sess_arc, &format!("SAVEPOINT {sp}")).await?;
+                None
             }
             SavepointAction::Release => {
-                if let Some(idx) = s.savepoints.iter().rposition(|x| x == &sp) {
-                    s.savepoints.truncate(idx);
-                }
+                let idx = savepoint_index(&sess_arc, &sp)?;
+                exec_tx_control(&sess_arc, &format!("RELEASE SAVEPOINT {sp}")).await?;
+                Some(idx)
             }
+        };
+        let mut s = sess_arc.lock().unwrap();
+        if let Some(idx) = release {
+            if s.engine == EngineKind::Mysql {
+                s.savepoints.remove(idx);
+                s.boundaries.remove(idx);
+            } else {
+                s.savepoints.truncate(idx);
+                s.boundaries.truncate(idx);
+            }
+        } else {
+            let boundary = s.pending.len();
+            s.savepoints.push(sp);
+            s.boundaries.push(boundary);
         }
         Ok(SqlTxStatusResponse {
             active: true,
@@ -779,12 +879,15 @@ impl SqlTransactionManager {
         registry: &ConnectionRegistry,
         capabilities: &dyn CapabilityStore,
         masking: &dyn MaskingPolicy,
-        audit_sink: &dyn AuditSink,
+        audit_sink: Arc<dyn AuditSink>,
         request: SqlTxExecRequest,
     ) -> Result<SqlTxExecResponse, ApiError> {
         let sql = request.sql.trim();
         if sql.is_empty() {
-            return Err(ApiError::new(ErrorCode::InvalidSql, "SQL statement must not be empty"));
+            return Err(ApiError::new(
+                ErrorCode::InvalidSql,
+                "SQL statement must not be empty",
+            ));
         }
 
         let lease = ConnectionLease {
@@ -799,19 +902,8 @@ impl SqlTransactionManager {
             generation: request.generation,
             owner_id: request.owner_id.clone(),
         };
-        let sess_arc = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| {
-                ApiError::new(
-                    ErrorCode::InvalidRequest,
-                    "no active transaction; call sql_tx_begin first",
-                )
-            })?;
-
+        let (sess_arc, _operation) = self.acquire(&key).await?;
+        let transaction_id = sess_arc.lock().unwrap().transaction_id.clone();
         let dialect = match cfg.engine {
             EngineKind::Sqlite => SqlDialect::Sqlite,
             EngineKind::Mysql => SqlDialect::Mysql,
@@ -830,6 +922,13 @@ impl SqlTransactionManager {
             .first()
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidSql, "no executable SQL statement"))?;
 
+        if cfg.engine == EngineKind::Mysql && (stmt.is_ddl || stmt.kind == StatementKind::Truncate)
+        {
+            return Err(ApiError::new(
+                ErrorCode::SqlWriteBlocked,
+                "MySQL 结构变更可能隐式提交，请在手动事务外执行",
+            ));
+        }
         if stmt.kind == StatementKind::Transaction {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
@@ -986,6 +1085,7 @@ impl SqlTransactionManager {
                     "statementKind": format!("{:?}", stmt.kind),
                     "engine": format!("{:?}", cfg.engine),
                     "inTransaction": true,
+                    "transactionId": transaction_id,
                 }),
                 status: AuditStatus::Pending,
             })
@@ -1003,6 +1103,11 @@ impl SqlTransactionManager {
             }
         };
 
+        sess_arc
+            .lock()
+            .unwrap()
+            .pending
+            .push((audit_sink.clone(), audit_id.clone()));
         let after_bytes = serde_json::to_vec(&serde_json::json!({
             "rowsAffected": rows_affected,
             "elapsedMs": elapsed_ms,
@@ -1014,7 +1119,7 @@ impl SqlTransactionManager {
             .seal_payload(&after_bytes)
             .map_err(ApiError::from)?;
         audit_sink
-            .update_status(&audit_id, AuditStatus::Committed, Some(sealed_after))
+            .update_status(&audit_id, AuditStatus::Pending, Some(sealed_after))
             .map_err(ApiError::from)?;
         audit_sink.flush().map_err(ApiError::from)?;
 
@@ -1057,36 +1162,111 @@ enum EitherBackend {
     Mysql(Arc<tokio::sync::Mutex<sqlx::pool::PoolConnection<sqlx::MySql>>>),
 }
 
-fn cleanup_session_rollback(sess_arc: Arc<Mutex<ActiveTxSession>>) {
-    let backend = {
-        let s = sess_arc.lock().unwrap();
-        match &s.backend {
-            TxBackendSession::Sqlite(h) => {
-                h.rollback_silently();
-                return;
-            }
-            TxBackendSession::Postgres(c) => EitherBackend::Postgres(Arc::clone(c)),
-            TxBackendSession::Mysql(c) => EitherBackend::Mysql(Arc::clone(c)),
-        }
-    };
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            match backend {
-                EitherBackend::Postgres(c) => {
-                    let mut conn = c.lock().await;
-                    let _ = (&mut **conn).execute("ROLLBACK").await;
-                }
-                EitherBackend::Mysql(c) => {
-                    let mut conn = c.lock().await;
-                    let _ = (&mut **conn).execute("ROLLBACK").await;
-                }
-                EitherBackend::Sqlite(_) => {}
-            }
-        });
-    }
+fn savepoint_index(session: &Mutex<ActiveTxSession>, name: &str) -> Result<usize, ApiError> {
+    session
+        .lock()
+        .unwrap()
+        .savepoints
+        .iter()
+        .position(|sp| sp.eq_ignore_ascii_case(name))
+        .ok_or_else(|| ApiError::new(ErrorCode::InvalidRequest, "unknown savepoint"))
 }
 
-async fn exec_tx_control(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> Result<(), ApiError> {
+fn finish_audit(
+    session: &Mutex<ActiveTxSession>,
+    boundary: usize,
+    status: AuditStatus,
+) -> Result<(), ApiError> {
+    let records = session.lock().unwrap().pending.split_off(boundary);
+    let mut failed = false;
+    for (sink, id) in records {
+        if sink.update_status(&id, status, None).is_err() || sink.flush().is_err() {
+            failed = true;
+        }
+    }
+    if failed {
+        return Err(match status {
+            AuditStatus::Committed => write_outcome::audit_failure(),
+            AuditStatus::Failed => ApiError::new(
+                ErrorCode::AuditWriteFailed,
+                "数据库拒绝提交，审计状态更新失败。",
+            ),
+            _ => ApiError::new(
+                ErrorCode::AuditWriteFailed,
+                "数据库已回滚，审计状态未能全部更新，请核对。",
+            ),
+        });
+    }
+    Ok(())
+}
+
+async fn rollback_session(session: &Arc<Mutex<ActiveTxSession>>) -> Result<(), ApiError> {
+    let backend = {
+        let s = session.lock().unwrap();
+        match &s.backend {
+            TxBackendSession::Sqlite(h) => {
+                h.interrupt.interrupt();
+                let (tx, rx) = mpsc::channel();
+                h.tx.send(SqliteWorkerCmd::Rollback { reply: tx })
+                    .map_err(|_| {
+                        ApiError::new(
+                            ErrorCode::ConnectionClosed,
+                            "SQLite worker closed before rollback",
+                        )
+                    })?;
+                EitherBackend::Sqlite(rx)
+            }
+            TxBackendSession::Postgres(c) => EitherBackend::Postgres(c.clone()),
+            TxBackendSession::Mysql(c) => EitherBackend::Mysql(c.clone()),
+        }
+    };
+    let unknown = || ApiError::new(ErrorCode::Internal, "未能确认回滚结果，请核对数据库");
+    match backend {
+        EitherBackend::Sqlite(rx) => tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|_| unknown())?
+            .map_err(|_| unknown())??,
+        EitherBackend::Postgres(c) => {
+            (&mut **c.lock().await)
+                .execute("ROLLBACK")
+                .await
+                .map_err(|_| unknown())?;
+        }
+        EitherBackend::Mysql(c) => {
+            (&mut **c.lock().await)
+                .execute("ROLLBACK")
+                .await
+                .map_err(|_| unknown())?;
+        }
+    }
+    finish_audit(session, 0, AuditStatus::Compensated)
+}
+
+fn cleanup_session_rollback(session: Arc<Mutex<ActiveTxSession>>) {
+    let op = session.lock().unwrap().operation.clone();
+    // Revoke idle SQLite sessions synchronously, including during application shutdown.
+    if let Ok(_guard) = op.try_lock() {
+        let confirmed = match &session.lock().unwrap().backend {
+            TxBackendSession::Sqlite(h) => Some(h.rollback_confirmed()),
+            _ => None,
+        };
+        if let Some(done) = confirmed {
+            if done {
+                let _ = finish_audit(&session, 0, AuditStatus::Compensated);
+            }
+            return;
+        }
+    }
+    tauri::async_runtime::spawn(async move {
+        let _guard = op.lock().await;
+        let _ = rollback_session(&session).await;
+    });
+}
+
+async fn exec_tx_control(
+    sess_arc: &Arc<Mutex<ActiveTxSession>>,
+    sql: &str,
+) -> Result<(), ApiError> {
     let sql_owned = sql.to_string();
     let backend = {
         let s = sess_arc.lock().unwrap();
@@ -1097,7 +1277,9 @@ async fn exec_tx_control(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> R
                     sql: sql_owned.clone(),
                     reply: rtx,
                 })
-                .map_err(|_| ApiError::new(ErrorCode::ConnectionClosed, "SQLite tx worker closed"))?;
+                .map_err(|_| {
+                    ApiError::new(ErrorCode::ConnectionClosed, "SQLite tx worker closed")
+                })?;
                 EitherBackend::Sqlite(rrx)
             }
             TxBackendSession::Postgres(c) => EitherBackend::Postgres(Arc::clone(c)),
@@ -1106,8 +1288,9 @@ async fn exec_tx_control(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> R
     };
     match backend {
         EitherBackend::Sqlite(rrx) => tokio::task::spawn_blocking(move || {
-            rrx.recv()
-                .map_err(|_| ApiError::new(ErrorCode::Internal, "SQLite tx worker channel closed"))?
+            rrx.recv().map_err(|_| {
+                ApiError::new(ErrorCode::Internal, "SQLite tx worker channel closed")
+            })?
         })
         .await
         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?,
@@ -1117,7 +1300,12 @@ async fn exec_tx_control(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> R
                 .execute(sql_owned.as_str())
                 .await
                 .map(|_| ())
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, format!("PostgreSQL tx control failed: {e}")))
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::InvalidSql,
+                        format!("PostgreSQL tx control failed: {e}"),
+                    )
+                })
         }
         EitherBackend::Mysql(c) => {
             let mut conn = c.lock().await;
@@ -1125,7 +1313,12 @@ async fn exec_tx_control(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> R
                 .execute(sql_owned.as_str())
                 .await
                 .map(|_| ())
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, format!("MySQL tx control failed: {e}")))
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::InvalidSql,
+                        format!("MySQL tx control failed: {e}"),
+                    )
+                })
         }
     }
 }
@@ -1146,7 +1339,9 @@ async fn exec_tx_write(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> Res
                     sql: sql_owned.clone(),
                     reply: rtx,
                 })
-                .map_err(|_| ApiError::new(ErrorCode::ConnectionClosed, "SQLite tx worker closed"))?;
+                .map_err(|_| {
+                    ApiError::new(ErrorCode::ConnectionClosed, "SQLite tx worker closed")
+                })?;
                 WriteTarget::Sqlite(rrx)
             }
             TxBackendSession::Postgres(c) => WriteTarget::Postgres(Arc::clone(c)),
@@ -1155,8 +1350,9 @@ async fn exec_tx_write(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> Res
     };
     match target {
         WriteTarget::Sqlite(rrx) => tokio::task::spawn_blocking(move || {
-            rrx.recv()
-                .map_err(|_| ApiError::new(ErrorCode::Internal, "SQLite tx worker channel closed"))?
+            rrx.recv().map_err(|_| {
+                ApiError::new(ErrorCode::Internal, "SQLite tx worker channel closed")
+            })?
         })
         .await
         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?,
@@ -1194,10 +1390,10 @@ async fn exec_tx_read(
     sess_arc: &Arc<Mutex<ActiveTxSession>>,
     sql: &str,
     row_limit: usize,
-) -> Result<(Vec<ColumnMeta>, Vec<Vec<ValueEnvelopeV2>>, bool), ApiError> {
+) -> TxReadResult {
     let sql_owned = sql.to_string();
     enum ReadTarget {
-        Sqlite(mpsc::Receiver<Result<(Vec<ColumnMeta>, Vec<Vec<ValueEnvelopeV2>>, bool), ApiError>>),
+        Sqlite(mpsc::Receiver<TxReadResult>),
         Postgres(Arc<tokio::sync::Mutex<sqlx::pool::PoolConnection<sqlx::Postgres>>>),
         Mysql(Arc<tokio::sync::Mutex<sqlx::pool::PoolConnection<sqlx::MySql>>>),
     }
@@ -1212,7 +1408,9 @@ async fn exec_tx_read(
                     row_limit,
                     reply: rtx,
                 })
-                .map_err(|_| ApiError::new(ErrorCode::ConnectionClosed, "SQLite tx worker closed"))?;
+                .map_err(|_| {
+                    ApiError::new(ErrorCode::ConnectionClosed, "SQLite tx worker closed")
+                })?;
                 ReadTarget::Sqlite(rrx)
             }
             TxBackendSession::Postgres(c) => ReadTarget::Postgres(Arc::clone(c)),
@@ -1222,15 +1420,18 @@ async fn exec_tx_read(
 
     match target {
         ReadTarget::Sqlite(rrx) => tokio::task::spawn_blocking(move || {
-            rrx.recv()
-                .map_err(|_| ApiError::new(ErrorCode::Internal, "SQLite tx worker channel closed"))?
+            rrx.recv().map_err(|_| {
+                ApiError::new(ErrorCode::Internal, "SQLite tx worker channel closed")
+            })?
         })
         .await
         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?,
         ReadTarget::Postgres(c) => {
             let mut conn = c.lock().await;
             let rows = sqlx::query(sql_owned.as_str())
-                .fetch_all(&mut **conn)
+                .fetch(&mut **conn)
+                .take(row_limit + 1)
+                .try_collect::<Vec<_>>()
                 .await
                 .map_err(|e| {
                     let s = super::query::StructuredDbError::from_postgres_sqlx(e);
@@ -1241,7 +1442,11 @@ async fn exec_tx_read(
                     .with_details(s.to_api_error_details(false))
                 })?;
             let truncated = rows.len() > row_limit;
-            let slice = if truncated { &rows[..row_limit] } else { &rows[..] };
+            let slice = if truncated {
+                &rows[..row_limit]
+            } else {
+                &rows[..]
+            };
             let columns: Vec<ColumnMeta> = slice
                 .first()
                 .map(|r| {
@@ -1269,7 +1474,9 @@ async fn exec_tx_read(
         ReadTarget::Mysql(c) => {
             let mut conn = c.lock().await;
             let rows = sqlx::query(sql_owned.as_str())
-                .fetch_all(&mut **conn)
+                .fetch(&mut **conn)
+                .take(row_limit + 1)
+                .try_collect::<Vec<_>>()
                 .await
                 .map_err(|e| {
                     let s = super::query::StructuredDbError::from_mysql_sqlx(e);
@@ -1280,7 +1487,11 @@ async fn exec_tx_read(
                     .with_details(s.to_api_error_details(false))
                 })?;
             let truncated = rows.len() > row_limit;
-            let slice = if truncated { &rows[..row_limit] } else { &rows[..] };
+            let slice = if truncated {
+                &rows[..row_limit]
+            } else {
+                &rows[..]
+            };
             let columns: Vec<ColumnMeta> = slice
                 .first()
                 .map(|r| {
@@ -1327,7 +1538,12 @@ pub async fn sql_tx_begin(
     request: SqlTxBaseRequest,
 ) -> Result<SqlTxStatusResponse, ApiError> {
     tx_mgr
-        .begin(window.label(), registry.as_ref(), capabilities.as_ref(), request)
+        .begin(
+            window.label(),
+            registry.as_ref(),
+            capabilities.as_ref(),
+            request,
+        )
         .await
 }
 
@@ -1374,7 +1590,7 @@ pub async fn sql_tx_exec(
             registry.as_ref(),
             capabilities.as_ref(),
             masking.as_ref(),
-            audit_store.as_ref(),
+            audit_store.inner().clone(),
             request,
         )
         .await

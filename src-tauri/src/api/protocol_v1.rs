@@ -41,6 +41,8 @@ pub enum ErrorCode {
     ImportConflict,
     MigrationInvalid,
     AuditWriteFailed,
+    CommitOutcomeUnknown,
+    OperationTimeout,
     Internal,
 }
 

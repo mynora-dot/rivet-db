@@ -1,3 +1,4 @@
+use super::write_outcome::{self, RemoteTx};
 use crate::api::protocol_v1::{ApiError, ErrorCode, ValueEnvelopeV2};
 use crate::drivers::sqlite::ensure_writable_envelope_v2;
 use crate::drivers::{ConnectionGeneration, ConnectionLease, EngineKind};
@@ -1517,7 +1518,8 @@ pub async fn execute_remote_grid_commit(
     let mut committed = 0usize;
     let mut conflicts: Vec<RowConflict> = Vec::new();
 
-    let run_res: Result<(), ApiError> = match driver {
+    let run_res: Result<(), ApiError> = async {
+        match driver {
         crate::drivers::EngineDriver::Postgres(pg) => {
             let pool = pg.query_pool(&lease.conn_id).ok_or_else(|| {
                 ApiError::new(
@@ -1525,8 +1527,7 @@ pub async fn execute_remote_grid_commit(
                     format!("PostgreSQL pool closed for '{}'", lease.conn_id),
                 )
             })?;
-            let mut tx = pool
-                .begin()
+            let mut tx = RemoteTx::begin(&pool)
                 .await
                 .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
             for (change, (sql, params)) in request.changes.iter().zip(compiled.iter()) {
@@ -1545,12 +1546,7 @@ pub async fn execute_remote_grid_commit(
                         committed += 1;
                     }
                     Ok(done) if done.rows_affected() > 1 => {
-                        let _ = sqlx::Executor::execute(
-                            &mut *tx,
-                            "ROLLBACK TO SAVEPOINT rivet_grid_row",
-                        )
-                        .await;
-                        let _ = tx.rollback().await;
+                        tx.rollback().await.map_err(|_| write_outcome::unknown("rollback"))?;
                         return Err(ApiError::new(
                             ErrorCode::Conflict,
                             format!(
@@ -1560,9 +1556,8 @@ pub async fn execute_remote_grid_commit(
                         ));
                     }
                     Ok(_) => {
-                        let _ =
-                            sqlx::Executor::execute(&mut *tx, "RELEASE SAVEPOINT rivet_grid_row")
-                                .await;
+                        sqlx::Executor::execute(&mut *tx, "RELEASE SAVEPOINT rivet_grid_row")
+                                .await.map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
                         conflicts.push(RowConflict {
                             primary_key: change.primary_key.clone(),
                             reason: if change.version_column.is_some() {
@@ -1574,35 +1569,29 @@ pub async fn execute_remote_grid_commit(
                         });
                     }
                     Err(e) => {
-                        let _ = sqlx::Executor::execute(
-                            &mut *tx,
-                            "ROLLBACK TO SAVEPOINT rivet_grid_row",
-                        )
-                        .await;
-                        let msg = e.to_string();
-                        if change.insert && msg.to_ascii_lowercase().contains("duplicate") {
+                        if change.insert && e.as_database_error().is_some_and(|db| db.is_unique_violation()) {
+                            sqlx::Executor::execute(&mut *tx, "ROLLBACK TO SAVEPOINT rivet_grid_row").await
+                                .map_err(|_| write_outcome::unknown("rollback"))?;
                             conflicts.push(RowConflict {
                                 primary_key: change.primary_key.clone(),
                                 reason: ConflictReason::DuplicateKey,
                                 current_values: None,
                             });
                         } else {
-                            let _ = tx.rollback().await;
+                            tx.rollback().await.map_err(|_| write_outcome::unknown("rollback"))?;
                             return Err(ApiError::new(
                                 ErrorCode::Internal,
-                                format!("PostgreSQL grid mutation failed: {msg}"),
+                                format!("PostgreSQL grid mutation failed: {e}"),
                             ));
                         }
                     }
                 }
             }
             if !conflicts.is_empty() && request.atomic {
-                let _ = tx.rollback().await;
+                tx.rollback().await.map_err(|_| write_outcome::unknown("rollback"))?;
                 committed = 0;
             } else {
-                tx.commit()
-                    .await
-                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                tx.commit().await?;
             }
             Ok(())
         }
@@ -1613,8 +1602,7 @@ pub async fn execute_remote_grid_commit(
                     format!("MySQL pool closed for '{}'", lease.conn_id),
                 )
             })?;
-            let mut tx = pool
-                .begin()
+            let mut tx = RemoteTx::begin(&pool)
                 .await
                 .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
             for (change, (sql, params)) in request.changes.iter().zip(compiled.iter()) {
@@ -1633,12 +1621,7 @@ pub async fn execute_remote_grid_commit(
                         committed += 1;
                     }
                     Ok(done) if done.rows_affected() > 1 => {
-                        let _ = sqlx::Executor::execute(
-                            &mut *tx,
-                            "ROLLBACK TO SAVEPOINT rivet_grid_row",
-                        )
-                        .await;
-                        let _ = tx.rollback().await;
+                        tx.rollback().await.map_err(|_| write_outcome::unknown("rollback"))?;
                         return Err(ApiError::new(
                             ErrorCode::Conflict,
                             format!(
@@ -1648,9 +1631,8 @@ pub async fn execute_remote_grid_commit(
                         ));
                     }
                     Ok(_) => {
-                        let _ =
-                            sqlx::Executor::execute(&mut *tx, "RELEASE SAVEPOINT rivet_grid_row")
-                                .await;
+                        sqlx::Executor::execute(&mut *tx, "RELEASE SAVEPOINT rivet_grid_row")
+                                .await.map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
                         conflicts.push(RowConflict {
                             primary_key: change.primary_key.clone(),
                             reason: if change.version_column.is_some() {
@@ -1662,45 +1644,42 @@ pub async fn execute_remote_grid_commit(
                         });
                     }
                     Err(e) => {
-                        let _ = sqlx::Executor::execute(
-                            &mut *tx,
-                            "ROLLBACK TO SAVEPOINT rivet_grid_row",
-                        )
-                        .await;
-                        let msg = e.to_string();
-                        if change.insert && msg.to_ascii_lowercase().contains("duplicate") {
+                        if change.insert && e.as_database_error().is_some_and(|db| db.is_unique_violation()) {
+                            sqlx::Executor::execute(&mut *tx, "ROLLBACK TO SAVEPOINT rivet_grid_row").await
+                                .map_err(|_| write_outcome::unknown("rollback"))?;
                             conflicts.push(RowConflict {
                                 primary_key: change.primary_key.clone(),
                                 reason: ConflictReason::DuplicateKey,
                                 current_values: None,
                             });
                         } else {
-                            let _ = tx.rollback().await;
+                            tx.rollback().await.map_err(|_| write_outcome::unknown("rollback"))?;
                             return Err(ApiError::new(
                                 ErrorCode::Internal,
-                                format!("MySQL grid mutation failed: {msg}"),
+                                format!("MySQL grid mutation failed: {e}"),
                             ));
                         }
                     }
                 }
             }
             if !conflicts.is_empty() && request.atomic {
-                let _ = tx.rollback().await;
+                tx.rollback().await.map_err(|_| write_outcome::unknown("rollback"))?;
                 committed = 0;
             } else {
-                tx.commit()
-                    .await
-                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                tx.commit().await?;
             }
             Ok(())
         }
         crate::drivers::EngineDriver::Sqlite(_) => unreachable!(),
-    };
-
+        }
+    }.await;
     if let Err(err) = run_res {
-        let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
-        let _ = audit_sink.flush();
-        return Err(err);
+        return Err(write_outcome::failed(
+            audit_sink,
+            &audit_id,
+            lease.generation.0,
+            err,
+        ));
     }
 
     if !conflicts.is_empty() && request.atomic {
@@ -1720,14 +1699,13 @@ pub async fn execute_remote_grid_commit(
         "conflictCount": conflicts.len(),
     }))
     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-    let after_sealed = audit_sink
-        .seal_payload(&after_bytes)
-        .map_err(ApiError::from)?;
-    audit_sink
-        .update_status(&audit_id, AuditStatus::Committed, Some(after_sealed))
-        .map_err(ApiError::from)?;
-    audit_sink.flush().map_err(ApiError::from)?;
-
+    write_outcome::finish(
+        audit_sink,
+        &audit_id,
+        lease.generation.0,
+        &after_bytes,
+        false,
+    )?;
     Ok(CommitResult {
         audit_id,
         committed,

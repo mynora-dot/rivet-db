@@ -285,12 +285,18 @@ impl ConnectionRegistry {
 
     pub fn list_connections(&self) -> Vec<ConnectionSummary> {
         let map = self.entries.lock().unwrap();
-        let mut out: Vec<ConnectionSummary> = map.values().map(ConnectionEntry::to_summary).collect();
+        let mut out: Vec<ConnectionSummary> =
+            map.values().map(ConnectionEntry::to_summary).collect();
         out.sort_by(|a, b| {
             b.favorite
                 .cmp(&a.favorite)
                 .then_with(|| a.sort_order.cmp(&b.sort_order))
-                .then_with(|| a.name.as_deref().unwrap_or(&a.conn_id).cmp(b.name.as_deref().unwrap_or(&b.conn_id)))
+                .then_with(|| {
+                    a.name
+                        .as_deref()
+                        .unwrap_or(&a.conn_id)
+                        .cmp(b.name.as_deref().unwrap_or(&b.conn_id))
+                })
                 .then_with(|| a.conn_id.cmp(&b.conn_id))
         });
         out
@@ -558,7 +564,7 @@ impl ConnectionRegistry {
             }
             let next_gen = cur + 1;
             entry.generation.store(next_gen, Ordering::SeqCst);
-            let prev_driver = std::mem::replace(&mut entry.driver, Some(Arc::clone(&new_driver)));
+            let prev_driver = entry.driver.replace(Arc::clone(&new_driver));
             entry.name = name;
             entry.config = config.sanitized();
             entry.environment = environment;
@@ -595,7 +601,10 @@ impl ConnectionRegistry {
     }
 
     /// Removes a connection entry completely and fires revocation hooks.
-    pub fn remove(&self, conn_id: &str) -> Result<(Option<Arc<EngineDriver>>, ConnectionLease), ApiError> {
+    pub fn remove(
+        &self,
+        conn_id: &str,
+    ) -> Result<(Option<Arc<EngineDriver>>, ConnectionLease), ApiError> {
         let removed = {
             let mut map = self.entries.lock().unwrap();
             map.remove(conn_id)

@@ -314,7 +314,12 @@ pub fn compute_full_schema_hash(
             .unwrap_or("")
             .cmp(b.schema.as_deref().unwrap_or(""))
             .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.arguments.as_deref().unwrap_or("").cmp(b.arguments.as_deref().unwrap_or("")))
+            .then_with(|| {
+                a.arguments
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.arguments.as_deref().unwrap_or(""))
+            })
     });
     for r in &sorted_routines {
         feed(b"r");

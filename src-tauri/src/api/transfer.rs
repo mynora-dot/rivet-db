@@ -73,6 +73,8 @@ impl Default for CsvImportOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub conn_id: String,
     pub generation: u64,
     pub owner_id: String,
@@ -122,6 +124,8 @@ fn default_csv_null_token() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub conn_id: String,
     pub generation: u64,
     pub owner_id: String,

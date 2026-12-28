@@ -420,7 +420,11 @@ fn cleanup_all_keyring_refs(
     ssh: &SshConfig,
     proxy: &ProxyConfig,
 ) {
-    delete_keyring_ref(credentials, CredentialKind::DatabasePassword, credential_ref);
+    delete_keyring_ref(
+        credentials,
+        CredentialKind::DatabasePassword,
+        credential_ref,
+    );
     delete_keyring_ref(
         credentials,
         CredentialKind::TlsClientKey,
@@ -1043,16 +1047,29 @@ pub async fn update_connection_with_stores(
         Some(t) => resolve_tls(Some(t), request.use_tls),
         None => existing_meta
             .as_ref()
-            .map(|m| resolve_tls(Some(TlsConfig::from_json_compat(&m.tls_config_json)), request.use_tls))
+            .map(|m| {
+                resolve_tls(
+                    Some(TlsConfig::from_json_compat(&m.tls_config_json)),
+                    request.use_tls,
+                )
+            })
             .unwrap_or_else(|| TlsConfig::from_legacy_flag(request.use_tls)),
     };
     let mut ssh = request
         .ssh
-        .or_else(|| existing_meta.as_ref().map(|m| SshConfig::from_json_compat(&m.ssh_config_json)))
+        .or_else(|| {
+            existing_meta
+                .as_ref()
+                .map(|m| SshConfig::from_json_compat(&m.ssh_config_json))
+        })
         .unwrap_or_default();
     let mut proxy = request
         .proxy
-        .or_else(|| existing_meta.as_ref().map(|m| ProxyConfig::from_json_compat(&m.proxy_config_json)))
+        .or_else(|| {
+            existing_meta
+                .as_ref()
+                .map(|m| ProxyConfig::from_json_compat(&m.proxy_config_json))
+        })
         .unwrap_or_default();
 
     // Preserve existing Keyring refs if omitted by caller
@@ -1163,7 +1180,9 @@ pub async fn update_connection_with_stores(
             tls_client_key_pem: new_tls_key.clone().or(existing_secrets.tls_client_key_pem),
             ssh_password: new_ssh_pwd.clone().or(existing_secrets.ssh_password),
             ssh_private_key_pem: new_ssh_key.clone().or(existing_secrets.ssh_private_key_pem),
-            ssh_passphrase: new_ssh_passphrase.clone().or(existing_secrets.ssh_passphrase),
+            ssh_passphrase: new_ssh_passphrase
+                .clone()
+                .or(existing_secrets.ssh_passphrase),
             proxy_password: new_proxy_pwd.clone().or(existing_secrets.proxy_password),
         },
     };
@@ -1417,7 +1436,9 @@ pub async fn duplicate_connection_with_stores(
     credentials: &dyn CredentialStore,
     request: DuplicateConnectionRequest,
 ) -> Result<ConnectionSummary, ApiError> {
-    let source = meta.get_connection(&request.conn_id).map_err(ApiError::from)?;
+    let source = meta
+        .get_connection(&request.conn_id)
+        .map_err(ApiError::from)?;
     let tls = TlsConfig::from_json_compat(&source.tls_config_json);
     let ssh = SshConfig::from_json_compat(&source.ssh_config_json);
     let proxy = ProxyConfig::from_json_compat(&source.proxy_config_json);
@@ -1514,7 +1535,8 @@ pub fn reorder_connections_with_stores(
     meta: &MetaStore,
     ordered_ids: &[String],
 ) -> Result<Vec<ConnectionSummary>, ApiError> {
-    meta.reorder_connections(ordered_ids).map_err(ApiError::from)?;
+    meta.reorder_connections(ordered_ids)
+        .map_err(ApiError::from)?;
     registry.apply_sort_orders(ordered_ids);
     Ok(registry.list_connections())
 }
@@ -1545,17 +1567,21 @@ pub async fn delete_connection_with_stores(
 
     let existing_meta = meta.get_connection(conn_id).ok();
 
-    if let Ok((driver_opt, old_lease)) = registry.remove(conn_id) {
-        if let Some(driver) = driver_opt {
-            let _ = driver.as_driver().disconnect(old_lease).await;
-        }
+    if let Ok((Some(driver), old_lease)) = registry.remove(conn_id) {
+        let _ = driver.as_driver().disconnect(old_lease).await;
     }
 
     if let Some(ref em) = existing_meta {
         let tls = TlsConfig::from_json_compat(&em.tls_config_json);
         let ssh = SshConfig::from_json_compat(&em.ssh_config_json);
         let proxy = ProxyConfig::from_json_compat(&em.proxy_config_json);
-        cleanup_all_keyring_refs(credentials, em.credential_ref.as_deref(), &tls, &ssh, &proxy);
+        cleanup_all_keyring_refs(
+            credentials,
+            em.credential_ref.as_deref(),
+            &tls,
+            &ssh,
+            &proxy,
+        );
         meta.delete_connection(conn_id).map_err(ApiError::from)?;
     }
     Ok(())
@@ -1857,7 +1883,7 @@ pub fn unlock_prod_with_audit_and_redis(
 }
 
 #[tauri::command]
-pub fn conn_unlock_prod(
+pub async fn conn_unlock_prod(
     window: WebviewWindow,
     registry: State<'_, Arc<ConnectionRegistry>>,
     redis_reg: State<'_, Arc<RedisWorkbenchRegistry>>,
@@ -1866,6 +1892,19 @@ pub fn conn_unlock_prod(
     audit_store: State<'_, Arc<SqliteAuditStore>>,
     request: UnlockProdRequest,
 ) -> Result<WriteCapabilityResponse, ApiError> {
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    validate_relational_or_redis_lease(&registry, Some(redis_reg.as_ref()), &lease)?;
+    let prompt = format!(
+        "Rivet：确认临时解锁连接 {}，工单 {}",
+        request.conn_id, request.ticket
+    );
+    let mut request = request;
+    crate::security::reauth::verify(&window, prompt).await?;
+    request.reauth_token = Uuid::new_v4().to_string();
+    // Recheck lease and Keyring after the OS dialog, before issuing a scoped grant.
     unlock_prod_with_audit_and_redis(
         window.label(),
         registry.as_ref(),

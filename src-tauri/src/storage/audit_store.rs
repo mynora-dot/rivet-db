@@ -420,22 +420,43 @@ impl SqliteAuditStore {
             .map_err(|e| AuditError::WriteFailed(e.to_string()))?;
 
         let record = AuditRecordRow {
-            id: r.get(0).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
-            conn_id: r.get(1).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            id: r
+                .get(0)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            conn_id: r
+                .get(1)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
             generation: r
                 .get::<_, i64>(2)
-                .map_err(|e| AuditError::WriteFailed(e.to_string()))? as u64,
-            owner_id_hash: r.get(3).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
-            action: r.get(4).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
-            request_hash: r.get(5).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
-            target_object: r.get(6).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
-            metadata_json: r.get(7).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?
+                as u64,
+            owner_id_hash: r
+                .get(3)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            action: r
+                .get(4)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            request_hash: r
+                .get(5)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            target_object: r
+                .get(6)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            metadata_json: r
+                .get(7)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
             encryption_key_ref: key_ref.clone(),
             has_before_payload: before_ct.is_some(),
             has_after_payload: after_ct.is_some(),
-            status: r.get(11).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
-            created_at: r.get(12).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
-            expires_at: r.get(13).map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            status: r
+                .get(11)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            created_at: r
+                .get(12)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
+            expires_at: r
+                .get(13)
+                .map_err(|e| AuditError::WriteFailed(e.to_string()))?,
         };
 
         let aad_ref = key_ref.unwrap_or_else(|| self.key_ref.clone());

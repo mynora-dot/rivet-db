@@ -1488,9 +1488,9 @@ pub fn split_sql_statements_with_spans(
     sql: &str,
 ) -> Result<Vec<SqlStatementSpan>, SqlSpanError> {
     let mut spans = Vec::new();
-    let mut chars_iter = sql.char_indices().peekable();
+    let chars_iter = sql.char_indices().peekable();
     let mut pos_chars: Vec<(usize, char)> = Vec::new();
-    while let Some(pair) = chars_iter.next() {
+    for pair in chars_iter {
         pos_chars.push(pair);
     }
     let len = pos_chars.len();
@@ -1876,7 +1876,10 @@ pub fn analyze_sql_for_console(
                         diagnostics.push(SqlDiagnostic {
                             severity: SqlDiagnosticSeverity::Warning,
                             code: "DANGEROUS_SQL_CONFIRMATION_REQUIRED".into(),
-                            message: format!("高危语句（{}）：执行前需要输入目标对象名确认", stmt.summary),
+                            message: format!(
+                                "高危语句（{}）：执行前需要输入目标对象名确认",
+                                stmt.summary
+                            ),
                             from_utf16: span.from_utf16,
                             to_utf16: span.to_utf16,
                             line: span.start_line,

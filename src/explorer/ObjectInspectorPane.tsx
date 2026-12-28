@@ -1,3 +1,4 @@
+import { writeNotice } from '../ipc/writeOutcome';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconActivity,
@@ -172,6 +173,7 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
 
   const [detail, setDetail] = useState<SchemaObjectDetailDto | null>(null);
   const [loading, setLoading] = useState(false);
+  const [verifyBeforeSave, setVerifyBeforeSave] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -267,6 +269,7 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
         });
         setDetail(res);
         hydrateFromDetail(res);
+        setVerifyBeforeSave(null);
         onDetailLoadedRef.current?.(res);
         if (notify) toast.success(`已刷新对象「${name}」`);
       } catch (err) {
@@ -452,7 +455,7 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
 
   // Unified Save for View, Index, Trigger, and Function/Procedure
   const handleSaveObject = useCallback(async () => {
-    if (!isDirty || saving) return;
+    if (!isDirty || saving || verifyBeforeSave) return;
     if (readOnly) {
       toast.warn('当前连接为只读或生产保护状态，请先解锁后再保存对象');
       return;
@@ -549,7 +552,11 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
       onSaved?.();
       await load(false);
     } catch (err) {
-      toast.error(`保存失败: ${formatIpcError(err)}`);
+      const notice = writeNotice(err, true);
+      if (notice) {
+        setVerifyBeforeSave(notice.message);
+        toast.warn(notice.message);
+      } else toast.error(`保存失败: ${formatIpcError(err)}`);
     } finally {
       setSaving(false);
     }
@@ -571,6 +578,7 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
     readOnly,
     routineDraft,
     saving,
+    verifyBeforeSave,
     triggerDraft,
     viewDraft,
     writeCapability,
@@ -876,7 +884,7 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
             <button
               type="button"
               className={`rv-grid-tb-btn ${isDirty ? 'is-primary' : ''}`}
-              disabled={!isDirty || saving || readOnly}
+              disabled={!isDirty || saving || readOnly || !!verifyBeforeSave}
               onClick={() => void handleSaveObject()}
               title={
                 readOnly
@@ -1034,6 +1042,7 @@ export const ObjectInspectorPane: React.FC<ObjectInspectorPaneProps> = ({
           >
             <IconRefresh size={12} />
           </button>
+          {verifyBeforeSave && <span role="alert" className="rv-error-banner">{verifyBeforeSave}</span>}
           {onRequestDrop && detail && (
             <>
               <span className="rv-grid-tb-sep" aria-hidden="true" />

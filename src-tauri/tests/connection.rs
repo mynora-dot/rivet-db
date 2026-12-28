@@ -189,11 +189,11 @@ async fn p0a_connection_lifecycle_org_duplicate_recovery_and_prod_invariant() {
         classify_connection_error, DiagnosticCategory, ProxyConfig, SshConfig, TlsConfig, TlsMode,
     };
     use rivet_db_lib::commands::connection::{
-        create_connection_with_stores, delete_connection_with_stores,
-        discover_catalog_with_stores, duplicate_connection_with_stores,
-        reconnect_connection_with_stores, reorder_connections_with_stores,
-        test_connection_with_stores, update_connection_meta_with_stores, CreateConnectionRequest,
-        DuplicateConnectionRequest, TestConnectionRequest, UpdateConnectionMetaRequest,
+        create_connection_with_stores, delete_connection_with_stores, discover_catalog_with_stores,
+        duplicate_connection_with_stores, reconnect_connection_with_stores,
+        reorder_connections_with_stores, test_connection_with_stores,
+        update_connection_meta_with_stores, CreateConnectionRequest, DuplicateConnectionRequest,
+        TestConnectionRequest, UpdateConnectionMetaRequest,
     };
     use rivet_db_lib::drivers::lease::ConnectionState;
     use rivet_db_lib::security::keyring::InMemoryCredentialStore;
@@ -225,7 +225,11 @@ async fn p0a_connection_lifecycle_org_duplicate_recovery_and_prod_invariant() {
             engine: EngineKind::Sqlite,
             host: None,
             port: None,
-            database: dir.path().join("does_not_exist.db").to_string_lossy().into_owned(),
+            database: dir
+                .path()
+                .join("does_not_exist.db")
+                .to_string_lossy()
+                .into_owned(),
             default_schema: None,
             username: None,
             password: None,
@@ -404,24 +408,38 @@ async fn p0a_connection_lifecycle_org_duplicate_recovery_and_prod_invariant() {
     let bad_tls = TlsConfig {
         enabled: true,
         mode: TlsMode::VerifyCa,
-        ca_cert_path: Some(dir.path().join("missing-ca.pem").to_string_lossy().into_owned()),
+        ca_cert_path: Some(
+            dir.path()
+                .join("missing-ca.pem")
+                .to_string_lossy()
+                .into_owned(),
+        ),
         ..Default::default()
     };
-    assert_eq!(bad_tls.validate().unwrap_err().code, ErrorCode::TlsConfigInvalid);
+    assert_eq!(
+        bad_tls.validate().unwrap_err().code,
+        ErrorCode::TlsConfigInvalid
+    );
 
     let bad_ssh = SshConfig {
         enabled: true,
         host: Some("".into()),
         ..Default::default()
     };
-    assert_eq!(bad_ssh.validate().unwrap_err().code, ErrorCode::SshTunnelFailed);
+    assert_eq!(
+        bad_ssh.validate().unwrap_err().code,
+        ErrorCode::SshTunnelFailed
+    );
 
     let bad_proxy = ProxyConfig {
         enabled: true,
         host: Some("".into()),
         ..Default::default()
     };
-    assert_eq!(bad_proxy.validate().unwrap_err().code, ErrorCode::ProxyFailed);
+    assert_eq!(
+        bad_proxy.validate().unwrap_err().code,
+        ErrorCode::ProxyFailed
+    );
 
     let diag_scrub = classify_connection_error(
         "connect",
@@ -463,7 +481,9 @@ async fn p0a_real_http_connect_and_socks5_proxy_tunnels_forward_tcp_and_reject_b
         while let Ok((mut client, _)) = http_listener.accept().await {
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
-                let Ok(n) = client.read(&mut buf).await else { return };
+                let Ok(n) = client.read(&mut buf).await else {
+                    return;
+                };
                 let req = String::from_utf8_lossy(&buf[..n]);
                 // Base64("ops:p@ss") == "b3BzOnBAc3M="
                 if !req.contains("Proxy-Authorization: Basic b3BzOnBAc3M=") {
@@ -472,7 +492,8 @@ async fn p0a_real_http_connect_and_socks5_proxy_tunnels_forward_tcp_and_reject_b
                         .await;
                     return;
                 }
-                let Ok(mut target) = tokio::net::TcpStream::connect(("127.0.0.1", echo_port)).await else {
+                let Ok(mut target) = tokio::net::TcpStream::connect(("127.0.0.1", echo_port)).await
+                else {
                     return;
                 };
                 let _ = client
@@ -544,7 +565,8 @@ async fn p0a_real_http_connect_and_socks5_proxy_tunnels_forward_tcp_and_reject_b
                 if client.read_exact(&mut req).await.is_err() {
                     return;
                 }
-                let Ok(mut target) = tokio::net::TcpStream::connect(("127.0.0.1", echo_port)).await else {
+                let Ok(mut target) = tokio::net::TcpStream::connect(("127.0.0.1", echo_port)).await
+                else {
                     return;
                 };
                 let _ = client
@@ -600,7 +622,8 @@ async fn closed_startup_connection_can_be_edited_manually_connected_and_closed_c
     let db_path = tmp.join("manual.db");
     {
         let c = rusqlite::Connection::open(&db_path).unwrap();
-        c.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY);").unwrap();
+        c.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY);")
+            .unwrap();
     }
 
     let rec = meta
@@ -646,7 +669,10 @@ async fn closed_startup_connection_can_be_edited_manually_connected_and_closed_c
             None,
         )
         .unwrap();
-    assert_eq!(registry.get_summary(&rec.id).unwrap().state, ConnectionState::Closed);
+    assert_eq!(
+        registry.get_summary(&rec.id).unwrap().state,
+        ConnectionState::Closed
+    );
     assert_eq!(
         registry.validate_lease(&lease1).unwrap_err().code,
         ErrorCode::ConnectionClosed

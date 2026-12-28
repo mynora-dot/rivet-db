@@ -621,12 +621,12 @@ pub fn classify_connection_error(
             DiagnosticCategory::PermissionDenied,
             ErrorCode::Forbidden,
             "访问权限不足".to_string(),
-            vec![
-                match engine {
-                    EngineKind::Sqlite => "确认当前系统用户对 SQLite 文件及所在目录具有读写权限".to_string(),
-                    _ => "确认数据库账号拥有 CONNECT / SELECT 权限".to_string(),
-                },
-            ],
+            vec![match engine {
+                EngineKind::Sqlite => {
+                    "确认当前系统用户对 SQLite 文件及所在目录具有读写权限".to_string()
+                }
+                _ => "确认数据库账号拥有 CONNECT / SELECT 权限".to_string(),
+            }],
             false,
         )
     } else if lower.contains("dns")

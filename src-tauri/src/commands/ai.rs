@@ -74,11 +74,13 @@ pub fn ai_profile_delete(
     ai_store.delete_profile(credentials.as_ref(), &request.profile_id)
 }
 
+type ProbeParams = (AiProvider, String, String, Option<String>, u64, bool, bool);
+
 fn resolve_probe_params(
     ai_store: &AiConfigStore,
     credentials: &dyn CredentialStore,
     request: Option<AiConnectionProbeRequest>,
-) -> Result<(AiProvider, String, String, Option<String>, u64, bool, bool), ApiError> {
+) -> Result<ProbeParams, ApiError> {
     let view = ai_store.get_view(credentials);
     let req = request.unwrap_or(AiConnectionProbeRequest {
         profile_id: None,
@@ -205,11 +207,8 @@ pub async fn generate_ai_sql_with_stores(
         ));
     }
 
-    let endpoint_host = validate_ai_endpoint_with_options(
-        cfg.provider,
-        &cfg.endpoint_url,
-        cfg.allow_private_http,
-    )?;
+    let endpoint_host =
+        validate_ai_endpoint_with_options(cfg.provider, &cfg.endpoint_url, cfg.allow_private_http)?;
 
     let lease = ConnectionLease {
         conn_id: request.conn_id.clone(),
@@ -293,7 +292,10 @@ pub async fn generate_ai_sql_with_stores(
                 .get(CredentialKind::AiApiKey, &cref)
                 .map_err(ApiError::from)?;
             let api_key = String::from_utf8(secret.as_bytes().to_vec()).map_err(|_| {
-                ApiError::new(ErrorCode::Internal, "OS Keyring 中保存的 API Key 不是有效 UTF-8")
+                ApiError::new(
+                    ErrorCode::Internal,
+                    "OS Keyring 中保存的 API Key 不是有效 UTF-8",
+                )
             })?;
 
             let raw = call_openai_compatible_chat(
@@ -350,17 +352,11 @@ pub async fn inline_complete_sql_with_stores(
     let started = Instant::now();
     let cfg = ai_store.get_view(credentials);
     if !cfg.enabled {
-        return Err(ApiError::new(
-            ErrorCode::Forbidden,
-            "AI 助手未启用",
-        ));
+        return Err(ApiError::new(ErrorCode::Forbidden, "AI 助手未启用"));
     }
 
-    let _host = validate_ai_endpoint_with_options(
-        cfg.provider,
-        &cfg.endpoint_url,
-        cfg.allow_private_http,
-    )?;
+    let _host =
+        validate_ai_endpoint_with_options(cfg.provider, &cfg.endpoint_url, cfg.allow_private_http)?;
 
     let lease = ConnectionLease {
         conn_id: request.conn_id.clone(),

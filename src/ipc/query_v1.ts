@@ -39,6 +39,8 @@ export type ErrorCode =
   | 'IMPORT_CONFLICT'
   | 'MIGRATION_INVALID'
   | 'AUDIT_WRITE_FAILED'
+  | 'COMMIT_OUTCOME_UNKNOWN'
+  | 'OPERATION_TIMEOUT'
   | 'INTERNAL';
 
 export interface ApiErrorShape {
@@ -201,7 +203,6 @@ export interface UnlockProdRequest {
   ownerId: string;
   reason: string;
   ticket: string;
-  reauthToken: string;
   scopes?: CapabilityScopeDto;
   ttlSeconds?: number;
 }
@@ -918,8 +919,8 @@ export async function stageImportCsvBytes(fileName: string, content: string): Pr
   return invoke<string>('transfer_stage_import_bytes', { fileName, content });
 }
 
-export async function cancelTransferTask(taskId?: string): Promise<boolean> {
-  return invoke<boolean>('transfer_cancel', { taskId: taskId ?? null });
+export async function cancelTransferTask(taskId: string): Promise<boolean> {
+  return invoke<boolean>('transfer_cancel', { taskId });
 }
 
 export async function startImport(
@@ -1452,6 +1453,7 @@ export async function execRedisCommand(request: {
 // ============================================================================
 
 export interface BackupRequestDto {
+  taskId?: string;
   connId: string;
   generation: number;
   ownerId: string;
@@ -1635,6 +1637,7 @@ export async function previewLogicalRestore(request: {
 }
 
 export async function executeLogicalRestore(request: {
+  taskId?: string;
   connId: string;
   generation: number;
   ownerId: string;
@@ -1730,6 +1733,7 @@ export interface DataDiffSampleRowDto {
 }
 
 export interface DataDiffPreviewResponseDto {
+  revision: string;
   sourceEngine: 'sqlite' | 'mysql' | 'postgres';
   targetEngine: 'sqlite' | 'mysql' | 'postgres';
   keyColumns: string[];
@@ -1782,6 +1786,8 @@ export async function previewDataDiff(request: {
 }
 
 export async function executeDataSync(request: {
+  revision: string;
+  taskId?: string;
   sourceConnId: string;
   sourceGeneration: number;
   sourceTable: { schema?: string | null; name: string };

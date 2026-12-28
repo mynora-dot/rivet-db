@@ -1,7 +1,9 @@
+import { writeNotice } from './ipc/writeOutcome';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
-import { AiAssistantModal } from './ai/AiAssistantModal';
+import type { AiChatTurn } from './ai/chatUtils';
 import { CommandPalette } from './components/CommandPalette';
+import { ConnectionDiagnosticsPopover } from './components/ConnectionDiagnosticsPopover';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
 import {
   RightInspectorPanel,
@@ -208,6 +210,7 @@ import './styles/navicat-objects.css';
 import './styles/navicat-workbench.css';
 import './styles/navicat-connection-modal.css';
 import './styles/navicat-ops.css';
+import './styles/navicat-ai.css';
 
 const isTauriRuntime =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in (window as unknown as Record<string, unknown>);
@@ -1350,6 +1353,10 @@ function GridTabPane({
   const handleCommitStaged = useCallback(
     async (opts?: { skipReload?: boolean }): Promise<boolean> => {
       if (committing) return false;
+      if (gridState.verificationRequired) {
+        toast.warn('请核对目标数据，放弃旧草稿并刷新表格后再编辑。');
+        return false;
+      }
       if (stagedChangesResult.error) {
         toast.error(stagedChangesResult.error);
         return false;
@@ -1392,7 +1399,9 @@ function GridTabPane({
         }
         return true;
       } catch (err) {
-        toast.error(`提交失败: ${formatIpcError(err)}`);
+        const notice = writeNotice(err);
+        if (notice) updateTabGridState(tab.id, (prev) => ({ ...prev, verificationRequired: notice.message }));
+        else toast.error(`提交失败: ${formatIpcError(err)}`);
         return false;
       } finally {
         setCommitting(false);
@@ -1401,6 +1410,8 @@ function GridTabPane({
     [
     capability?.token,
     clearStaging,
+    gridState.verificationRequired,
+    updateTabGridState,
     committing,
     effectiveUseIntegerKeyset,
     generation,
@@ -1741,6 +1752,11 @@ function GridTabPane({
         <div className="rv-error-banner mono">Error: {tab.result.lastError}</div>
       )}
 
+      {gridState.verificationRequired && (
+        <div className="rv-error-banner" role="alert">
+          {gridState.verificationRequired} 请核对目标数据，放弃旧草稿并刷新表格后再编辑。
+        </div>
+      )}
       {reconciledWarnings.length > 0 && (
         <div className="rv-error-banner mono">
           暂存行状态提示：{reconciledWarnings[0]!.reason}（共 {reconciledWarnings.length} 处）
@@ -1755,7 +1771,7 @@ function GridTabPane({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={committing}
+            disabled={committing || !!gridState.verificationRequired}
             onClick={() => {
               const action = pendingNavGuard.run;
               void handleCommitStaged({ skipReload: true }).then((ok) => {
@@ -1809,7 +1825,7 @@ function GridTabPane({
           staleHint={staleHint}
           pageState={effectivePageState}
           isLoading={isLoading}
-          editable={!readOnly}
+          editable={!readOnly && !gridState.verificationRequired}
           stagedRowsByKey={stagedRows}
           insertedRows={insertedRows}
           selectedRowIndex={selectedRowIndex}
@@ -1851,7 +1867,7 @@ function GridTabPane({
             foreignKeys={tableMeta?.foreignKeys}
             row={inspectedRow}
             stagedRow={inspectedStagedRow}
-            editable={!readOnly}
+            editable={!readOnly && !gridState.verificationRequired}
             onStageCellEdit={handleStageCellEdit}
             onFkJump={onFkJump}
             onClose={() => setInspectorOpen(false)}
@@ -1892,7 +1908,7 @@ function GridTabPane({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={committing}
+            disabled={committing || !!gridState.verificationRequired}
             onClick={() => void handleCommitStaged()}
           >
             <IconCheck size={12} />
@@ -2115,6 +2131,13 @@ function SchemaTabPane({
         onTableCreated?.(tableName);
       }
     } catch (err) {
+      const notice = writeNotice(err);
+      if (notice) {
+        setPlan(null);
+        setStatusMsg({ kind: 'err', text: notice.message });
+        onSchemaChanged();
+        return;
+      }
       const recovery = extractDdlFailureRecovery(err);
       setFailureRecovery(recovery);
       if (!recovery.planRetained) {
@@ -2233,6 +2256,14 @@ function App() {
     useState<SettingsSectionId>('updates');
   const [rightInspectorOpen, setRightInspectorOpen] = useState(true);
   const [rightInspectorTab, setRightInspectorTab] = useState<RightInspectorTab>('info');
+  const [aiTurnsByConnId, setAiTurnsByConnId] = useState<Record<string, AiChatTurn[]>>({});
+  const [aiExternalPrompt, setAiExternalPrompt] = useState<{
+    id: number;
+    prompt: string;
+    attachSql?: boolean;
+    attachError?: boolean;
+  } | null>(null);
+  const aiPromptSeqRef = useRef(0);
   const [objectsViewActive, setObjectsViewActive] = useState(false);
   const [objectsCategory, setObjectsCategory] = useState<ObjectsCategory>('tables');
   const [objectsSelectedTable, setObjectsSelectedTable] = useState<string | null>(null);
@@ -2301,6 +2332,33 @@ function App() {
   const [connSortMode, setConnSortMode] = useState<ConnectionSortMode>('manual');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [statusConnPopoverOpen, setStatusConnPopoverOpen] = useState(false);
+  const statusConnWrapRef = useRef<HTMLDivElement | null>(null);
+  const statusConnBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!statusConnPopoverOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (
+        statusConnWrapRef.current &&
+        !statusConnWrapRef.current.contains(e.target as Node)
+      ) {
+        setStatusConnPopoverOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setStatusConnPopoverOpen(false);
+        statusConnBtnRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [statusConnPopoverOpen]);
   const [collapsedSchemas, setCollapsedSchemas] = useState<Record<string, boolean>>({});
   const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({});
   const [loadingCatByKey, setLoadingCatByKey] = useState<Record<string, boolean>>({});
@@ -2353,6 +2411,7 @@ function App() {
     edge: 'before' | 'after';
   } | null>(null);
   const tabsHydratedRef = useRef<boolean>(!isTauriRuntime);
+  const transferTaskId = useRef('');
   const transferSessionIdRef = useRef(0);
   const transferStageSeqRef = useRef(0);
   const exportTargetSeqRef = useRef(0);
@@ -2866,7 +2925,8 @@ function App() {
           openSettingsModal('appearance');
         }
       } else if (action === 'OPEN_INLINE_AI') {
-        openModal('ai');
+        setRightInspectorTab('ai');
+        setRightInspectorOpen(true);
       } else if (action === 'EXECUTE_SQL') {
         setExecuteSignal((n) => n + 1);
       } else if (action === 'CLOSE_MODAL_OR_CANCEL') {
@@ -2918,9 +2978,36 @@ function App() {
   const showUnlockModal = modalStack[modalStack.length - 1] === 'unlockProd';
   const showConnectionModal = modalStack[modalStack.length - 1] === 'connection';
   const showTransferModal = modalStack[modalStack.length - 1] === 'export';
-  const showAiModal = modalStack[modalStack.length - 1] === 'ai';
   const showSettingsModal = modalStack[modalStack.length - 1] === 'settings';
-  const [aiInitialPrompt, setAiInitialPrompt] = useState<string>('');
+
+  const openDockedAiAssistant = useCallback(
+    (prompt?: string, opts?: { toggleIfAlreadyOpen?: boolean }) => {
+      if (
+        opts?.toggleIfAlreadyOpen &&
+        !prompt &&
+        rightInspectorOpen &&
+        rightInspectorTab === 'ai'
+      ) {
+        setRightInspectorOpen(false);
+        return;
+      }
+      setRightInspectorTab('ai');
+      setRightInspectorOpen(true);
+      if (prompt && prompt.trim()) {
+        aiPromptSeqRef.current += 1;
+        const looksLikeErrorFix = /报错|错误|修复|error/i.test(prompt);
+        setAiExternalPrompt({
+          id: aiPromptSeqRef.current,
+          prompt: prompt.trim(),
+          attachSql: activeTab?.kind === 'sql' && Boolean(activeTab.sqlText.trim()),
+          attachError:
+            looksLikeErrorFix ||
+            (activeTab?.kind === 'sql' && Boolean(activeTab.result.lastError)),
+        });
+      }
+    },
+    [activeTab, rightInspectorOpen, rightInspectorTab],
+  );
 
   // R4-02 & R4-03: Unified transfer modal lifecycle cleanup across ALL close/switch paths
   useEffect(() => {
@@ -3379,7 +3466,13 @@ function App() {
       setDropObjectInput('');
       void refreshSchemaForConn(conn.id, generation, true);
     } catch (err) {
-      toast.error(`删除对象失败: ${formatIpcError(err)}`);
+      const notice = writeNotice(err, true);
+      if (notice) {
+        setDropObjectInput('');
+        setDropObjectModal(null);
+        toast.warn(notice.message);
+        void refreshSchemaForConn(dropObjectModal.conn.id, dropObjectModal.generation, true);
+      } else toast.error(`删除对象失败: ${formatIpcError(err)}`);
     } finally {
       setDropObjectRunning(false);
     }
@@ -3466,7 +3559,13 @@ function App() {
       setTableActionInput('');
       void refreshSchemaForConn(conn.id, generation, true);
     } catch (err) {
-      toast.error(`表操作失败: ${formatIpcError(err)}`);
+      const notice = writeNotice(err, true);
+      if (notice) {
+        setTableActionModal(null);
+        setTableActionInput('');
+        toast.warn(notice.message);
+        void refreshSchemaForConn(conn.id, generation, true);
+      } else toast.error(`表操作失败: ${formatIpcError(err)}`);
     } finally {
       setTableActionRunning(false);
     }
@@ -3844,9 +3943,10 @@ function App() {
 
           <button
             type="button"
-            className="rv-nv-util-pill is-ai"
-            onClick={() => openModal('ai')}
-            title="AI SQL 助手（Schema-Only）"
+            className={`rv-nv-util-pill is-ai ${rightInspectorOpen && rightInspectorTab === 'ai' ? 'is-active' : ''}`}
+            onClick={() => openDockedAiAssistant(undefined, { toggleIfAlreadyOpen: true })}
+            title="切换右侧 AI SQL 多轮助手（Schema-Only）"
+            aria-pressed={rightInspectorOpen && rightInspectorTab === 'ai'}
           >
             <IconSparkles size={13} />
             <span>AI</span>
@@ -6150,6 +6250,7 @@ function App() {
               />
             ) : activeTab.kind === 'sql' ? (
               <SqlConsole
+                onOpenAudit={() => openOpsTab('audit')}
                 key={activeTab.id}
                 tab={activeTab}
                 engine={activeConn?.engine ?? 'sqlite'}
@@ -6249,8 +6350,7 @@ function App() {
                   }
                 }}
                 onOpenAiAssistant={(prompt) => {
-                  setAiInitialPrompt(prompt ?? '');
-                  openModal('ai');
+                  openDockedAiAssistant(prompt);
                 }}
                 onSchemaChanged={() => {
                   if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, true);
@@ -6483,16 +6583,44 @@ function App() {
               }}
             />
             <RightInspectorPanel
-              width={rightSidebarWidth}
+              width={
+                rightInspectorTab === 'ai'
+                  ? Math.max(rightSidebarWidth, 356)
+                  : rightSidebarWidth
+              }
               activeTabKind={rightInspectorTab}
-            onChangeTabKind={setRightInspectorTab}
-            onClose={() => setRightInspectorOpen(false)}
-            activeConn={activeConn}
-            generation={activeGen}
-            activeWorkspaceTab={activeTab}
-            selectedObjectTableName={objectsViewActive ? objectsSelectedTable : null}
-            schemaSnapshot={activeConn ? schemasByConnId[activeConn.id] ?? null : null}
-            onInsertSnippet={(sql, label) => {
+              onChangeTabKind={setRightInspectorTab}
+              onClose={() => setRightInspectorOpen(false)}
+              activeConn={activeConn}
+              activeConnState={activeConnState}
+              generation={activeGen}
+              activeWorkspaceTab={activeTab}
+              selectedObjectTableName={objectsViewActive ? objectsSelectedTable : null}
+              schemaSnapshot={activeConn ? schemasByConnId[activeConn.id] ?? null : null}
+              aiTurns={activeConn ? aiTurnsByConnId[activeConn.id] ?? [] : []}
+              aiExternalPrompt={aiExternalPrompt}
+              onChangeAiTurns={
+                activeConn
+                  ? (updater) =>
+                      setAiTurnsByConnId((prev) => ({
+                        ...prev,
+                        [activeConn.id]: updater(prev[activeConn.id] ?? []),
+                      }))
+                  : undefined
+              }
+              onConnectConnection={
+                activeConn ? () => void handleReconnect(activeConn) : undefined
+              }
+              onOpenAiSettings={() => openSettingsModal('ai')}
+              onInsertAiNewTab={(sql) =>
+                openTab({
+                  kind: 'sql',
+                  title: 'AI 生成 SQL',
+                  connId: activeConn?.id ?? 'sqlite-default',
+                  sqlText: sql,
+                })
+              }
+              onInsertSnippet={(sql, label) => {
               if (activeTab?.kind === 'sql') {
                 const nextSql = activeTab.sqlText.trim()
                   ? `${activeTab.sqlText.trimEnd()}\n\n${sql}`
@@ -6537,10 +6665,14 @@ function App() {
       <footer className="rv-statusbar mono">
         <div className="rv-statusbar-left">
           {activeConn ? (
-            <div className="rv-status-conn-wrap">
+            <div className="rv-status-conn-wrap" ref={statusConnWrapRef}>
               <button
+                ref={statusConnBtnRef}
                 type="button"
-                className="rv-status-conn-btn"
+                className={`rv-status-conn-btn ${statusConnPopoverOpen ? 'is-open' : ''}`}
+                aria-expanded={statusConnPopoverOpen}
+                aria-haspopup="dialog"
+                aria-controls="rv-status-conn-dialog"
                 onClick={() => setStatusConnPopoverOpen((v) => !v)}
                 title={[
                   `连接: ${activeConn.name} (${activeConn.engine.toUpperCase()})`,
@@ -6593,49 +6725,28 @@ function App() {
               </button>
 
               {statusConnPopoverOpen && (
-                <div
-                  className="rv-status-conn-popover"
-                  role="dialog"
-                  aria-label="连接状态详情"
-                >
-                  <div className="rv-status-conn-pop-head">
-                    <strong>连接诊断信息</strong>
-                    <button
-                      type="button"
-                      className="rv-icon-btn-xs"
-                      onClick={() => setStatusConnPopoverOpen(false)}
-                      aria-label="关闭"
-                    >
-                      <IconX size={11} />
-                    </button>
-                  </div>
-                  <div className="rv-status-conn-pop-row">
-                    <span className="rv-muted">连接名称</span>
-                    <span>{activeConn.name}</span>
-                  </div>
-                  <div className="rv-status-conn-pop-row">
-                    <span className="rv-muted">连接 ID</span>
-                    <span className="mono">{activeConn.id}</span>
-                  </div>
-                  <div className="rv-status-conn-pop-row">
-                    <span className="rv-muted">连接代次</span>
-                    <span className="mono">#{activeGen}</span>
-                  </div>
-                  {schemasByConnId[activeConn.id] && (
-                    <div className="rv-status-conn-pop-row">
-                      <span className="rv-muted">已加载表元数据</span>
-                      <span className="mono">
-                        {schemasByConnId[activeConn.id]!.tables.length} 张表
-                      </span>
-                    </div>
-                  )}
-                  {lastSecurityNotice && (
-                    <div className="rv-status-conn-pop-row">
-                      <span className="rv-muted">最近事件</span>
-                      <span>{lastSecurityNotice}</span>
-                    </div>
-                  )}
-                </div>
+                <ConnectionDiagnosticsPopover
+                  id="rv-status-conn-dialog"
+                  connection={activeConn}
+                  connectionState={activeConnState}
+                  generation={activeGen}
+                  effectiveReadOnly={effectiveReadOnly}
+                  isProdUnlocked={isProdUnlocked}
+                  schemaSnapshot={schemasByConnId[activeConn.id]}
+                  lastSecurityNotice={lastSecurityNotice}
+                  onClose={() => {
+                    setStatusConnPopoverOpen(false);
+                    statusConnBtnRef.current?.focus();
+                  }}
+                  onRefreshSchema={() =>
+                    void refreshSchemaForConn(activeConn.id, activeGen, false)
+                  }
+                  onReconnect={() => void handleReconnect(activeConn)}
+                  onEditConnection={() =>
+                    openEditConnectionModal(activeConn, activeGen)
+                  }
+                  onCopySuccess={(msg) => toast.success(msg)}
+                />
               )}
             </div>
           ) : (
@@ -6702,7 +6813,7 @@ function App() {
         const tabCap = capabilityByConnId[closingTab.connId];
 
         const handleCommitAndClose = async () => {
-          if (closingTabCommitting) return;
+          if (closingTabCommitting || closingTab.gridState?.verificationRequired) return;
           const ins = buildInsertChangesFromDrafts(insertedRows, closingTab.connId, tabGen, tabTable, tabPkCols);
           if (ins.error) {
             toast.error(ins.error);
@@ -6745,7 +6856,11 @@ function App() {
             setPendingCloseTabId(null);
             await closeTab(closingTab.id);
           } catch (err) {
-            toast.error(`提交失败（已保留标签与草稿）: ${formatIpcError(err)}`);
+            const notice = writeNotice(err);
+            if (notice) {
+              updateTabGridState(closingTab.id, (prev) => ({ ...prev, verificationRequired: notice.message }));
+              toast.warn(notice.message);
+            } else toast.error(`提交失败（已保留标签与草稿）: ${formatIpcError(err)}`);
             setPendingCloseTabId(null);
           } finally {
             setClosingTabCommitting(false);
@@ -6810,7 +6925,7 @@ function App() {
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={closingTabCommitting}
+                  disabled={closingTabCommitting || !!closingTab.gridState?.verificationRequired}
                   onClick={() => void handleCommitAndClose()}
                 >
                   {closingTabCommitting ? '提交中...' : '先提交并关闭'}
@@ -7205,6 +7320,7 @@ function App() {
 
         return (
           <TransferWizard
+            canImport={activeConn.engine === 'sqlite'}
             key={`${activeConn.id}:${targetTableName}:${transferSessionKey}`}
             tableName={targetTableName}
             tableColumns={targetCols}
@@ -7279,11 +7395,13 @@ function App() {
               const reqSession = transferSessionIdRef.current;
               setTransferRunning(true);
               setTransferErrors([]);
+              transferTaskId.current = crypto.randomUUID();
               void startImport({
+                taskId: transferTaskId.current,
                 connId: activeConn.id,
                 generation: activeGen,
                 ownerId: activeTab?.id ?? 'main',
-                table: { schema: null, name: targetTableName },
+                table: { schema: targetTableMeta?.schema ?? null, name: targetTableName },
                 format: 'csv',
                 sourceHandle: opts.scopedHandle,
                 conflict: opts.conflict,
@@ -7321,11 +7439,13 @@ function App() {
               const reqSession = transferSessionIdRef.current;
               setExportDestHandle(null);
               setTransferRunning(true);
+              transferTaskId.current = crypto.randomUUID();
               void startExport({
+                taskId: transferTaskId.current,
                 connId: activeConn.id,
                 generation: activeGen,
                 ownerId: activeTab?.id ?? 'main',
-                table: { schema: null, name: targetTableName },
+                table: { schema: targetTableMeta?.schema ?? null, name: targetTableName },
                 destinationHandle: opts.scopedHandle,
                 format: opts.format,
                 maskMode: opts.maskMode,
@@ -7354,7 +7474,7 @@ function App() {
                 .finally(() => setTransferRunning(false));
             }}
             onCancelTask={() => {
-              void cancelTransferTask()
+              void cancelTransferTask(transferTaskId.current)
                 .then((cancelled) => {
                   const msg = cancelled ? '已向 Rust 后端发送传输取消信号' : '当前无运行中的传输任务';
                   setTransferProgress(msg);
@@ -7366,40 +7486,6 @@ function App() {
           />
         );
       })()}
-
-      {showAiModal && activeConn && (
-        <AiAssistantModal
-          connId={activeConn.id}
-          connName={activeConn.name}
-          connectionState={activeConnState}
-          generation={activeGen}
-          availableTables={activeConnTables}
-          initialQuestion={aiInitialPrompt}
-          canInsertIntoActiveEditor={activeTab?.kind === 'sql'}
-          onConnectConnection={() => void handleReconnect(activeConn)}
-          onOpenAiSettings={() => openSettingsModal('ai')}
-          onInsertIntoActiveEditor={(sql) => {
-            if (activeTab?.kind === 'sql') {
-              const prev = activeTab.sqlText.trimEnd();
-              const nextSql = prev ? `${prev}\n\n${sql}` : sql;
-              updateTabSql(activeTab.id, nextSql);
-              toast.success('已插入到当前 SQL 编辑器');
-            }
-          }}
-          onInsertSql={(sql) =>
-            openTab({
-              kind: 'sql',
-              title: 'AI 生成 SQL',
-              connId: activeConn.id,
-              sqlText: sql,
-            })
-          }
-          onClose={() => {
-            setAiInitialPrompt('');
-            closeTopModal();
-          }}
-        />
-      )}
 
       {showSettingsModal && (
         <SettingsModal
@@ -7490,7 +7576,7 @@ function App() {
               connId: activeConn?.id ?? 'sqlite-default',
             })
           }
-          onOpenAiAssistant={() => openModal('ai')}
+          onOpenAiAssistant={() => openDockedAiAssistant()}
           onOpenRedisWorkbench={() =>
             openTab({
               kind: 'redis',

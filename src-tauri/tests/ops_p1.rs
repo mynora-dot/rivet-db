@@ -30,12 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 
-fn register_sqlite(
-    registry: &ConnectionRegistry,
-    conn_id: &str,
-    db_path: &Path,
-    env: Environment,
-) {
+fn register_sqlite(registry: &ConnectionRegistry, conn_id: &str, db_path: &Path, env: Environment) {
     let drv = SqliteDriver::new();
     drv.register_local_path(conn_id, db_path.to_path_buf());
     registry
@@ -112,6 +107,7 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
         &scoped,
         &transfers,
         BackupRequest {
+            task_id: None,
             conn_id: "src-dev".into(),
             generation: 1,
             owner_id: "ops-tab".into(),
@@ -131,7 +127,10 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
     assert_eq!(masked_res.tables_backed_up, 1);
     assert_eq!(masked_res.rows_written, 1);
     assert_eq!(
-        audit.record_status(&masked_res.audit_id).unwrap().as_deref(),
+        audit
+            .record_status(&masked_res.audit_id)
+            .unwrap()
+            .as_deref(),
         Some("committed")
     );
     let masked_sql = std::fs::read_to_string(masked_res.destination_path.unwrap()).unwrap();
@@ -160,6 +159,7 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
         &scoped,
         &transfers,
         BackupRequest {
+            task_id: None,
             conn_id: "src-dev".into(),
             generation: 1,
             owner_id: "ops-tab".into(),
@@ -176,6 +176,14 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
     .expect_err("unmasked backup without capability must be denied");
     assert_eq!(err.code, ErrorCode::PiiRevealDenied);
 
+    // More rows than the historical 25,000 statement ceiling must round-trip.
+    rusqlite::Connection::open(&src_db)
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE ids(n) AS (SELECT 3 UNION ALL SELECT n+1 FROM ids WHERE n<25002)
+         INSERT INTO users SELECT n,'a','b','多行;测试' FROM ids;",
+        )
+        .unwrap();
     // 3. Unmasked backup SUCCEEDS with valid export_unmasked WriteCapability
     let src_cap = capabilities
         .issue(UnlockRequest {
@@ -209,6 +217,7 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
         &scoped,
         &transfers,
         BackupRequest {
+            task_id: None,
             conn_id: "src-dev".into(),
             generation: 1,
             owner_id: "ops-tab".into(),
@@ -266,6 +275,7 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
         &scoped,
         &transfers,
         RestoreExecuteRequest {
+            task_id: None,
             conn_id: "dst-prod".into(),
             generation: 1,
             owner_id: "ops-tab".into(),
@@ -306,6 +316,7 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
         &scoped,
         &transfers,
         RestoreExecuteRequest {
+            task_id: None,
             conn_id: "dst-prod".into(),
             generation: 1,
             owner_id: "ops-tab".into(),
@@ -327,6 +338,7 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
         &scoped,
         &transfers,
         RestoreExecuteRequest {
+            task_id: None,
             conn_id: "dst-prod".into(),
             generation: 1,
             owner_id: "ops-tab".into(),
@@ -340,7 +352,10 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
     assert!(!restore_ok.cancelled);
     assert!(restore_ok.statements_executed >= 4);
     assert_eq!(
-        audit.record_status(&restore_ok.audit_id).unwrap().as_deref(),
+        audit
+            .record_status(&restore_ok.audit_id)
+            .unwrap()
+            .as_deref(),
         Some("committed")
     );
 
@@ -354,6 +369,10 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
     assert_eq!(email, "alice@example.com");
     assert_eq!(balance, "99999999999999999999.123456789");
 
+    let last: String = verify_conn
+        .query_row("SELECT balance FROM users WHERE id=25002", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(last, "多行;测试");
     // 8. Transactional rollback test: valid INSERT followed by duplicate PK failure rolls back BOTH
     let bad_path = export_root.join("backups/bad_restore.sql");
     std::fs::write(
@@ -377,6 +396,7 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
         &scoped,
         &transfers,
         RestoreExecuteRequest {
+            task_id: None,
             conn_id: "dst-prod".into(),
             generation: 1,
             owner_id: "ops-tab".into(),
@@ -393,7 +413,7 @@ async fn p1_logical_backup_and_transactional_restore_enforce_masking_prod_guard_
         .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
         .unwrap();
     assert_eq!(
-        count_after_rb, 1,
+        count_after_rb, 25001,
         "row id=2 must be rolled back when statement #2 fails"
     );
 }
@@ -405,7 +425,9 @@ fn p1_aead_audit_viewer_verifies_tags_and_detects_tampering() {
     let audit = SqliteAuditStore::open(&meta_db, 30).unwrap();
 
     let before_sealed = audit
-        .seal_payload(br#"{"sql":"UPDATE users SET email='alice@example.com'","token":"sk-secret999"}"#)
+        .seal_payload(
+            br#"{"sql":"UPDATE users SET email='alice@example.com'","token":"sk-secret999"}"#,
+        )
         .unwrap();
     let after_sealed = audit.seal_payload(br#"{"affected":1}"#).unwrap();
     audit
@@ -589,15 +611,11 @@ async fn p1_activity_monitor_captures_sqlite_telemetry_open_transactions_and_can
         )
         .await
         .expect("begin tx");
-    let cancel_flag = transfers.register_with_meta("backup-test-1", "backup", Some("act-dev".into()));
+    let cancel_flag =
+        transfers.register_with_meta("backup-test-1", "backup", Some("act-dev".into()));
 
     let snap = capture_activity_snapshot_with_stores(
-        &registry,
-        &task_mgr,
-        &transfers,
-        &tx_mgr,
-        "act-dev",
-        1,
+        &registry, &task_mgr, &transfers, &tx_mgr, "act-dev", 1,
     )
     .await
     .expect("capture activity snapshot");
@@ -671,7 +689,8 @@ fn p1_audit_compliance_report_export_verifies_aead_and_redacts_secrets() {
     for (id, payload) in [
         (
             "audit-exp-1",
-            br#"{"sql":"UPDATE users SET email='secret@corp.com'","token":"sk-leak-001"}"#.as_slice(),
+            br#"{"sql":"UPDATE users SET email='secret@corp.com'","token":"sk-leak-001"}"#
+                .as_slice(),
         ),
         (
             "audit-exp-2",

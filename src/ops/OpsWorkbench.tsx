@@ -1,3 +1,4 @@
+import { writeNotice } from '../ipc/writeOutcome';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   cancelActivitySession,
@@ -177,13 +178,16 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   );
   const [backupAllTables, setBackupAllTables] = useState(true);
   const [selectedTables, setSelectedTables] = useState<string[]>([]);
+  const taskIds = useRef({ backup: '', restore: '', sync: '' });
   const backupMasterCheckRef = useRef<HTMLInputElement | null>(null);
   const [backupFileName, setBackupFileName] = useState<string>(() =>
     makeBackupFilename(conn.name, conn.database, conn.engine),
   );
-  const [includeSchema, setIncludeSchema] = useState(true);
+  const [wantSchema, setIncludeSchema] = useState(true);
+  const includeSchema = conn.engine === 'sqlite' && wantSchema;
   const [includeData, setIncludeData] = useState(true);
-  const [dropIfExists, setDropIfExists] = useState(false);
+  const [wantDrop, setDropIfExists] = useState(false);
+  const dropIfExists = includeSchema && wantDrop;
   const [maskMode, setMaskMode] = useState<'masked' | 'unmaskedAuthorized'>('masked');
   const [backupRunning, setBackupRunning] = useState(false);
   const [backupResult, setBackupResult] = useState<BackupResultDto | null>(null);
@@ -414,7 +418,10 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
     try {
       const srcMeta = syncSourceTables.find((t) => t.name === syncSourceTable);
       const dstMeta = syncTargetTables.find((t) => t.name === syncTargetTable);
+      taskIds.current.sync = crypto.randomUUID();
       const res = await executeDataSync({
+        taskId: taskIds.current.sync,
+        revision: syncPreview.revision,
         sourceConnId: syncSourceConnId,
         sourceGeneration: generationById?.[syncSourceConnId] ?? generation,
         sourceTable: { schema: srcMeta?.schema ?? null, name: syncSourceTable },
@@ -439,9 +446,16 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
         onSchemaChanged?.();
       }
     } catch (err) {
+      const notice = writeNotice(err);
+      if (notice) {
+        setSyncPreview(null);
+        setSyncConfirmInput('');
+        setSyncError(`${notice.message} 请重新比对目标数据。`);
+        return;
+      }
       const msg = formatIpcError(err);
       setSyncError(msg);
-      toast.error(`数据同步失败并已回滚: ${msg}`);
+      toast.error(`数据同步未完成，请核对目标状态: ${msg}`);
     } finally {
       setSyncRunning(false);
     }
@@ -534,7 +548,9 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
     try {
       const trimmedName = backupFileName.trim() || `backups/${conn.id}.sql`;
       const destHandle = await registerScopedTransferFile(trimmedName);
+      taskIds.current.backup = crypto.randomUUID();
       const res = await startLogicalBackup({
+        taskId: taskIds.current.backup,
         connId: conn.id,
         generation,
         ownerId,
@@ -563,10 +579,10 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
     }
   };
 
-  const handleCancelBackupOrRestore = async () => {
+  const handleCancelTransfer = async (kind: 'backup' | 'restore' | 'sync') => {
     try {
-      const ok = await cancelTransferTask();
-      toast.info(ok ? '已发送取消信号到 Rust 后端' : '当前无运行中的备份/恢复任务');
+      const ok = await cancelTransferTask(taskIds.current[kind]);
+      toast.info(ok ? '已发送取消信号到 Rust 后端' : '该任务尚未开始或已结束');
     } catch (err) {
       toast.error(`取消失败: ${formatIpcError(err)}`);
     }
@@ -581,7 +597,8 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
     setRestoreHandle(null);
     setRestoreConfirmInput('');
     try {
-      const content = await file.text();
+      if (file.size > 64 * 1024 * 1024) throw new Error('脚本超过 64 MiB，请分表处理');
+      const content = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
       const handle = await stageImportCsvBytes(file.name, content);
       setRestoreHandle(handle);
       const preview = await previewLogicalRestore({
@@ -628,7 +645,9 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
     setRestoreError(null);
     setRestoreResult(null);
     try {
+      taskIds.current.restore = crypto.randomUUID();
       const res = await executeLogicalRestore({
+        taskId: taskIds.current.restore,
         connId: conn.id,
         generation,
         ownerId,
@@ -645,9 +664,17 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
         onSchemaChanged?.();
       }
     } catch (err) {
+      const notice = writeNotice(err);
+      if (notice) {
+        setRestorePreview(null);
+        setRestoreHandle(null);
+        setRestoreConfirmInput('');
+        setRestoreError(`${notice.message} 请核对目标表后重新预检。`);
+        return;
+      }
       const msg = formatIpcError(err);
       setRestoreError(msg);
-      toast.error(`恢复失败并已回滚: ${msg}`);
+      toast.error(`恢复未完成，请核对目标状态: ${msg}`);
     } finally {
       setRestoreRunning(false);
     }
@@ -1008,6 +1035,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                         <label className="rv-nv-check-item">
                           <input
                             type="checkbox"
+                            disabled={conn.engine !== 'sqlite'}
                             checked={includeSchema}
                             onChange={(e) => setIncludeSchema(e.target.checked)}
                           />
@@ -1024,6 +1052,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                         <label className="rv-nv-check-item">
                           <input
                             type="checkbox"
+                            disabled={!includeSchema}
                             checked={dropIfExists}
                             onChange={(e) => setDropIfExists(e.target.checked)}
                           />
@@ -1032,6 +1061,11 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                       </div>
                     </div>
 
+                    <span className="rv-nv-form-label">适用范围</span>
+                    <div className="rv-nv-form-field">
+                      {conn.engine === 'sqlite' ? '支持表结构和数据。' : '仅导出表数据，恢复前须具备匹配的表结构。完整备份请使用数据库原生工具。'}
+                      文件上限 64 MiB、25 万条语句。脱敏副本不能还原原值。
+                    </div>
                     <span className="rv-nv-form-label">脱敏策略</span>
                     <div className="rv-nv-form-field">
                       <div className="rv-nv-inline-group">
@@ -1048,7 +1082,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                             className={`rv-nv-ops-seg-btn ${maskMode === 'unmaskedAuthorized' ? 'is-active' : ''}`}
                             onClick={() => setMaskMode('unmaskedAuthorized')}
                           >
-                            明文完整备份
+                            保留原值
                           </button>
                         </div>
                         <span className="rv-nv-inline-caption">
@@ -1252,7 +1286,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                     <button
                       type="button"
                       className="btn btn-danger rv-nv-ctrl-btn"
-                      onClick={() => void handleCancelBackupOrRestore()}
+                      onClick={() => void handleCancelTransfer('backup')}
                     >
                       取消备份
                     </button>
@@ -1318,7 +1352,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                             ? '正在暂存并通过 SQL Guard 预检...'
                             : '选择或拖拽 .sql / .txt 备份文件到此执行恢复'}
                         </strong>
-                        <span>文件仅暂存于受控沙箱，经 SQL Guard 风险预检后在单一事务内原子执行</span>
+                        <span>仅限 UTF-8，最大 64 MiB、25 万条语句。MySQL 仅支持事务表的 INSERT、UPDATE 和 DELETE。</span>
                       </div>
                     </div>
                     <button
@@ -1368,7 +1402,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                   <span className="rv-nv-pipeline-arrow">→</span>
                   <span className="rv-nv-pipeline-step">
                     <span className="rv-nv-pipeline-num mono">3</span>
-                    <span>单事务原子提交（异常自动回滚并审计）</span>
+                    <span>事务执行并记录审计</span>
                   </span>
                 </div>
 
@@ -1484,7 +1518,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                     <button
                       type="button"
                       className="btn btn-danger rv-nv-ctrl-btn"
-                      onClick={() => void handleCancelBackupOrRestore()}
+                      onClick={() => void handleCancelTransfer('restore')}
                     >
                       取消并回滚
                     </button>
@@ -1492,12 +1526,12 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                   <button
                     type="button"
                     className="btn btn-primary rv-nv-ctrl-btn"
-                    disabled={!restorePreview || restoreRunning || !restoreGate.allowed}
+                    disabled={!restoreHandle || !restorePreview || restoreRunning || !restoreGate.allowed}
                     title={restoreGate.reason}
                     onClick={() => void handleExecuteRestore()}
                   >
                     <IconRotateCcw size={12} />
-                    <span>{restoreRunning ? '事务恢复中...' : '原子执行恢复'}</span>
+                    <span>{restoreRunning ? '事务恢复中...' : '执行恢复'}</span>
                   </button>
                 </div>
               </footer>
@@ -2017,7 +2051,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                 <button
                   type="button"
                   className="btn btn-danger rv-nv-ctrl-btn"
-                  onClick={() => void handleCancelBackupOrRestore()}
+                  onClick={() => void handleCancelTransfer('sync')}
                 >
                   取消并回滚
                 </button>
@@ -2341,8 +2375,9 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
                 >
                   <option value="">全部状态</option>
                   <option value="committed">已提交</option>
-                  <option value="failed">失败/回滚</option>
-                  <option value="pending">进行中</option>
+                  <option value="failed">失败</option>
+                  <option value="pending">待确认</option>
+                  <option value="compensated">已回滚</option>
                 </select>
                 <div className="rv-ops-search-input">
                   <IconSearch size={13} />

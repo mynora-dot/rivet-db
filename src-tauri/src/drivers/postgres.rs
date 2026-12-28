@@ -1,6 +1,4 @@
-use crate::api::connection::{
-    validate_schema_identifier, CatalogDiscoveryResponse, TlsMode,
-};
+use crate::api::connection::{validate_schema_identifier, CatalogDiscoveryResponse, TlsMode};
 use crate::api::protocol_v1::{ApiError, ErrorCode, FloatSpecial, ValueEnvelopeV2};
 use crate::api::schema::compute_full_schema_hash;
 use crate::drivers::cancel::{
@@ -465,10 +463,11 @@ impl PostgresDriver {
         lease: &ConnectionLease,
     ) -> Result<CatalogDiscoveryResponse, DriverError> {
         let (pool, _) = self.resolve_pools(lease)?;
-        let current_database: Option<String> = sqlx::query_scalar("SELECT current_database()::text")
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
+        let current_database: Option<String> =
+            sqlx::query_scalar("SELECT current_database()::text")
+                .fetch_optional(&pool)
+                .await
+                .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
         let current_schema: Option<String> = sqlx::query_scalar("SELECT current_schema()::text")
             .fetch_optional(&pool)
             .await
@@ -562,10 +561,9 @@ impl PostgresDriver {
         match kind {
             SchemaObjectKind::Table => {
                 let tables = collect_pg_tables(&pool, filter_schema).await?;
-                let tbl = tables
-                    .into_iter()
-                    .find(|t| t.name == name)
-                    .ok_or_else(|| DriverError::InvalidRequest(format!("table '{name}' not found")))?;
+                let tbl = tables.into_iter().find(|t| t.name == name).ok_or_else(|| {
+                    DriverError::InvalidRequest(format!("table '{name}' not found"))
+                })?;
                 let ddl = synthesize_pg_table_ddl(&tbl);
                 Ok(SchemaObjectDetail {
                     conn_id: lease.conn_id.clone(),
@@ -584,18 +582,25 @@ impl PostgresDriver {
             }
             SchemaObjectKind::View => {
                 let views = collect_pg_views(&pool, filter_schema).await?;
-                let v = views
-                    .into_iter()
-                    .find(|v| v.name == name)
-                    .ok_or_else(|| DriverError::InvalidRequest(format!("view '{name}' not found")))?;
-                let kw = if v.is_materialized { "MATERIALIZED VIEW" } else { "VIEW" };
+                let v = views.into_iter().find(|v| v.name == name).ok_or_else(|| {
+                    DriverError::InvalidRequest(format!("view '{name}' not found"))
+                })?;
+                let kw = if v.is_materialized {
+                    "MATERIALIZED VIEW"
+                } else {
+                    "VIEW"
+                };
                 let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
                 let qual = match v.schema.as_deref() {
                     Some(sc) => format!("{}.{}", q(sc), q(&v.name)),
                     None => q(&v.name),
                 };
                 let body = v.definition_sql.clone().unwrap_or_default();
-                let ddl = if body.trim_start().to_ascii_uppercase().starts_with("CREATE ") {
+                let ddl = if body
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("CREATE ")
+                {
                     body
                 } else {
                     format!("CREATE {kw} {qual} AS\n{}", body.trim())
@@ -623,7 +628,9 @@ impl PostgresDriver {
                         i.name == name
                             && table_name.is_none_or(|t| t.is_empty() || i.table_name == t)
                     })
-                    .ok_or_else(|| DriverError::InvalidRequest(format!("index '{name}' not found")))?;
+                    .ok_or_else(|| {
+                        DriverError::InvalidRequest(format!("index '{name}' not found"))
+                    })?;
                 let ddl = idx.definition_sql.clone().unwrap_or_default();
                 Ok(SchemaObjectDetail {
                     conn_id: lease.conn_id.clone(),
@@ -734,9 +741,15 @@ async fn collect_pg_tables(
 
     let mut pk_set: HashSet<(String, String, String)> = HashSet::new();
     for row in pk_rows {
-        let s: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let t: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let c: String = row.try_get(2).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let s: String = row
+            .try_get(0)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let t: String = row
+            .try_get(1)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let c: String = row
+            .try_get(2)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
         pk_set.insert((s, t, c));
     }
 
@@ -766,11 +779,26 @@ async fn collect_pg_tables(
 
     let mut fks_by_table: HashMap<(String, String), Vec<ForeignKeyMeta>> = HashMap::new();
     for row in fk_rows {
-        let s: String = match row.try_get(0) { Ok(v) => v, Err(_) => continue };
-        let t: String = match row.try_get(1) { Ok(v) => v, Err(_) => continue };
-        let fc: String = match row.try_get(2) { Ok(v) => v, Err(_) => continue };
-        let tt: String = match row.try_get(3) { Ok(v) => v, Err(_) => continue };
-        let tc: String = match row.try_get(4) { Ok(v) => v, Err(_) => continue };
+        let s: String = match row.try_get(0) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let t: String = match row.try_get(1) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let fc: String = match row.try_get(2) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let tt: String = match row.try_get(3) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let tc: String = match row.try_get(4) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
         let upd: Option<String> = row.try_get(5).ok();
         let del: Option<String> = row.try_get(6).ok();
         let ord: i64 = row.try_get(7).unwrap_or(0);
@@ -810,11 +838,21 @@ async fn collect_pg_tables(
 
     let mut grouped: BTreeMap<(String, String), Vec<ColumnMeta>> = BTreeMap::new();
     for row in col_rows {
-        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let table: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let col_name: String = row.try_get(2).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let data_type: String = row.try_get(3).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let nullable: bool = row.try_get(4).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let schema: String = row
+            .try_get(0)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let table: String = row
+            .try_get(1)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let col_name: String = row
+            .try_get(2)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let data_type: String = row
+            .try_get(3)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let nullable: bool = row
+            .try_get(4)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
         let is_primary_key = pk_set.contains(&(schema.clone(), table.clone(), col_name.clone()));
 
         grouped
@@ -889,10 +927,18 @@ async fn collect_pg_views(
 
     let mut cols_by_view: HashMap<(String, String), Vec<ColumnMeta>> = HashMap::new();
     for crow in col_rows {
-        let Ok(schema) = crow.try_get::<String, _>(0) else { continue };
-        let Ok(view_name) = crow.try_get::<String, _>(1) else { continue };
-        let Ok(col_name) = crow.try_get::<String, _>(2) else { continue };
-        let Ok(data_type) = crow.try_get::<String, _>(3) else { continue };
+        let Ok(schema) = crow.try_get::<String, _>(0) else {
+            continue;
+        };
+        let Ok(view_name) = crow.try_get::<String, _>(1) else {
+            continue;
+        };
+        let Ok(col_name) = crow.try_get::<String, _>(2) else {
+            continue;
+        };
+        let Ok(data_type) = crow.try_get::<String, _>(3) else {
+            continue;
+        };
         let nullable: bool = crow.try_get::<bool, _>(4).unwrap_or(true);
         cols_by_view
             .entry((schema, view_name))
@@ -907,8 +953,12 @@ async fn collect_pg_views(
 
     let mut out = Vec::with_capacity(view_rows.len());
     for row in view_rows {
-        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let name: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let schema: String = row
+            .try_get(0)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let name: String = row
+            .try_get(1)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
         let def: Option<String> = row.try_get(2).ok();
         let is_materialized: bool = row.try_get(3).unwrap_or(false);
         let columns = cols_by_view
@@ -954,9 +1004,15 @@ async fn collect_pg_indexes(
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let name: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let table_name: String = row.try_get(2).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let schema: String = row
+            .try_get(0)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let name: String = row
+            .try_get(1)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let table_name: String = row
+            .try_get(2)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
         let unique: bool = row.try_get(3).unwrap_or(false);
         let is_primary: bool = row.try_get(4).unwrap_or(false);
         let method: Option<String> = row.try_get(5).ok();
@@ -999,9 +1055,15 @@ async fn collect_pg_triggers(
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let name: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let table_name: String = row.try_get(2).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let schema: String = row
+            .try_get(0)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let name: String = row
+            .try_get(1)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let table_name: String = row
+            .try_get(2)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
         let definition_sql: Option<String> = row.try_get(3).ok();
         let upper = definition_sql.as_deref().unwrap_or("").to_ascii_uppercase();
         let timing = if upper.contains(" INSTEAD OF ") {
@@ -1059,8 +1121,12 @@ async fn collect_pg_routines(
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let schema: String = row.try_get(0).map_err(|e| DriverError::Internal(e.to_string()))?;
-        let name: String = row.try_get(1).map_err(|e| DriverError::Internal(e.to_string()))?;
+        let schema: String = row
+            .try_get(0)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
+        let name: String = row
+            .try_get(1)
+            .map_err(|e| DriverError::Internal(e.to_string()))?;
         let prokind: String = row.try_get(2).unwrap_or_else(|_| "f".into());
         let language: Option<String> = row.try_get(3).ok();
         let return_type: Option<String> = row.try_get(4).ok();
@@ -1132,9 +1198,21 @@ impl RivetDriver for PostgresDriver {
 
     fn connect(&self, cfg: DriverConnectionConfig) -> DriverFuture<'_, ConnectionLease> {
         Box::pin(async move {
-            let has_custom_tls = cfg.tls.ca_cert_path.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || cfg.tls.client_cert_path.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || cfg.tls.client_key_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+            let has_custom_tls = cfg
+                .tls
+                .ca_cert_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || cfg
+                    .tls
+                    .client_cert_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || cfg
+                    .tls
+                    .client_key_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
                 || cfg.resolved_secrets.tls_client_key_pem.is_some()
                 || matches!(cfg.tls.mode, TlsMode::VerifyCa | TlsMode::VerifyFull);
             let needs_tunnel = cfg.ssh.enabled || cfg.proxy.enabled;

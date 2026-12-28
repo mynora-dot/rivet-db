@@ -119,10 +119,9 @@ fn p0e_three_engine_planner_supports_composite_pk_indexes_unique_checks_fks_and_
         .statements
         .iter()
         .any(|s| s.sql.contains("WHERE amount > 0")));
-    assert!(pg_plan
-        .statements
-        .iter()
-        .any(|s| s.sql.contains("COMMENT ON TABLE \"public\".\"tenant_orders\"")));
+    assert!(pg_plan.statements.iter().any(|s| s
+        .sql
+        .contains("COMMENT ON TABLE \"public\".\"tenant_orders\"")));
     assert!(pg_plan.diff_summary.len() >= 4);
 
     // 2. MySQL CREATE TABLE + UNIQUE KEY + CHECK + charset/collation/comment
@@ -159,7 +158,8 @@ fn p0e_three_engine_planner_supports_composite_pk_indexes_unique_checks_fks_and_
     assert!(my_sql.contains("PRIMARY KEY (`tenant_id`, `order_id`)"));
     assert!(my_sql.contains("UNIQUE KEY `uq_tenant_sku` (`tenant_id`, `sku`)"));
     assert!(my_sql.contains("CONSTRAINT `chk_amount_non_neg` CHECK (amount >= 0)"));
-    assert!(my_sql.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Tenant orders'"));
+    assert!(my_sql
+        .contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Tenant orders'"));
 
     // 3. Invalid CHECK injection or index referencing non-existent column rejected fail-closed
     let bad_chk = plan_ddl_migration(&MigrationPlanRequest {
@@ -293,8 +293,13 @@ fn p0e_sqlite_end_to_end_create_with_constraints_failure_retains_plan_audit_and_
     )
     .unwrap_err();
     assert_eq!(no_cap_err.code, ErrorCode::Forbidden);
-    assert!(plans.contains_plan(&plan.plan_id), "failed pre-check MUST retain plan");
-    let details = no_cap_err.details.expect("failure must include recovery details");
+    assert!(
+        plans.contains_plan(&plan.plan_id),
+        "failed pre-check MUST retain plan"
+    );
+    let details = no_cap_err
+        .details
+        .expect("failure must include recovery details");
     assert_eq!(details["planRetained"], true);
     assert!(!details["recoverySteps"].as_array().unwrap().is_empty());
 
@@ -334,7 +339,10 @@ fn p0e_sqlite_end_to_end_create_with_constraints_failure_retains_plan_audit_and_
     )
     .unwrap();
     assert_eq!(ok.executed_statements, 2); // CREATE TABLE + CREATE UNIQUE INDEX
-    assert!(!plans.contains_plan(&plan.plan_id), "committed plan must be consumed");
+    assert!(
+        !plans.contains_plan(&plan.plan_id),
+        "committed plan must be consumed"
+    );
 
     // 4. Plan destructive DROP INDEX -> requires exact table confirmation; when DB execution fails, plan + failed audit are retained
     let bad_drop_plan = plan_ddl_with_stores(
@@ -400,7 +408,10 @@ fn p0e_sqlite_end_to_end_create_with_constraints_failure_retains_plan_audit_and_
         },
     )
     .unwrap_err();
-    assert_eq!(confirm_err.code, ErrorCode::DangerousSqlConfirmationRequired);
+    assert_eq!(
+        confirm_err.code,
+        ErrorCode::DangerousSqlConfirmationRequired
+    );
     assert!(plans.contains_plan(&bad_drop_plan.plan_id));
 
     // Confirm with exact table name -> SQLite DROP INDEX fails (index doesn't exist) -> plan retained + audit failed + recoverySteps!
@@ -426,7 +437,9 @@ fn p0e_sqlite_end_to_end_create_with_constraints_failure_retains_plan_audit_and_
         plans.contains_plan(&bad_drop_plan.plan_id),
         "failed DB execution MUST retain plan for inspection/retry"
     );
-    let fail_details = exec_fail.details.expect("failed execution must return details");
+    let fail_details = exec_fail
+        .details
+        .expect("failed execution must return details");
     let failed_audit_id = fail_details["auditId"].as_str().unwrap();
     assert_eq!(
         audit.record_status(failed_audit_id).unwrap().as_deref(),

@@ -1,5 +1,4 @@
 use crate::api::protocol_v1::{ApiError, ErrorCode};
-use crate::security::audit::redact_log_message;
 use crate::storage::meta::Environment;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -327,6 +326,51 @@ fn read_resp2_value_boxed<'a, R: AsyncBufReadExt + AsyncReadExt + Unpin + Send>(
     })
 }
 
+const REDIS_CONNECT: Duration = Duration::from_secs(5);
+const REDIS_INIT: Duration = Duration::from_secs(8);
+const REDIS_COMMAND: Duration = Duration::from_secs(8);
+
+fn redis_failure(phase: &str, timed_out: bool) -> ApiError {
+    let code = if timed_out {
+        ErrorCode::OperationTimeout
+    } else {
+        ErrorCode::ConnectionFailed
+    };
+    let reason = if timed_out { "超时" } else { "失败" };
+    let outcome = if phase == "command" {
+        "unknown"
+    } else {
+        "notSent"
+    };
+    let note = if phase == "command" {
+        "，命令可能已执行。请核对结果，勿重复执行。"
+    } else {
+        "，业务命令未发送。"
+    };
+    ApiError::new(code, format!("Redis {phase} {reason}{note}"))
+        .with_details(serde_json::json!({"phase":phase,"outcome":outcome,"retryable":false}))
+}
+
+async fn exchange(
+    reader: &mut BufReader<TcpStream>,
+    deadline: tokio::time::Instant,
+    phase: &str,
+    args: &[String],
+) -> Result<Resp2Value, ApiError> {
+    tokio::time::timeout_at(deadline, async {
+        reader
+            .get_mut()
+            .write_all(&encode_resp2_command(args))
+            .await
+            .map_err(|_| redis_failure(phase, false))?;
+        read_resp2_value_boxed(reader, 0)
+            .await
+            .map_err(|_| redis_failure(phase, false))
+    })
+    .await
+    .map_err(|_| redis_failure(phase, true))?
+}
+
 /// Executes a single short-lived RESP2 TCP round-trip (with optional AUTH + SELECT DB) over Tokio.
 pub async fn run_live_redis_resp2(
     host: &str,
@@ -335,67 +379,37 @@ pub async fn run_live_redis_resp2(
     password: Option<&str>,
     args: &[String],
 ) -> Result<Resp2Value, ApiError> {
-    let addr = format!("{host}:{port}");
-    let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+    let stream = tokio::time::timeout(REDIS_CONNECT, TcpStream::connect((host, port)))
         .await
-        .map_err(|_| {
-            ApiError::new(
-                ErrorCode::ConnectionFailed,
-                format!("Redis connect timed out ({addr})"),
-            )
-        })?
-        .map_err(|e| {
-            ApiError::new(
-                ErrorCode::ConnectionFailed,
-                format!("Redis connect failed ({addr}): {e}"),
-            )
-        })?;
-
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-
-    if let Some(pwd) = password {
-        if !pwd.is_empty() {
-            let auth_cmd = encode_resp2_command(&["AUTH".into(), pwd.to_string()]);
-            write_half
-                .write_all(&auth_cmd)
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            let resp = read_resp2_value_boxed(&mut reader, 0).await?;
-            if let Resp2Value::Error(e) = resp {
-                return Err(ApiError::new(
-                    ErrorCode::ConnectionFailed,
-                    format!("Redis AUTH failed: {}", redact_log_message(&e)),
-                ));
-            }
+        .map_err(|_| redis_failure("connect", true))?
+        .map_err(|_| redis_failure("connect", false))?;
+    let mut reader = BufReader::new(stream);
+    let init = tokio::time::Instant::now() + REDIS_INIT;
+    if let Some(pwd) = password.filter(|p| !p.is_empty()) {
+        let reply = exchange(&mut reader, init, "auth", &["AUTH".into(), pwd.into()]).await?;
+        if !matches!(reply, Resp2Value::SimpleString(ref s) if s=="OK") {
+            return Err(redis_failure("auth", false));
         }
     }
-
     if db > 0 {
-        let sel_cmd = encode_resp2_command(&["SELECT".into(), db.to_string()]);
-        write_half
-            .write_all(&sel_cmd)
-            .await
-            .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-        let resp = read_resp2_value_boxed(&mut reader, 0).await?;
-        if let Resp2Value::Error(e) = resp {
-            return Err(ApiError::new(
-                ErrorCode::ConnectionFailed,
-                format!("Redis SELECT {db} failed: {e}"),
-            ));
+        let reply = exchange(
+            &mut reader,
+            init,
+            "select",
+            &["SELECT".into(), db.to_string()],
+        )
+        .await?;
+        if !matches!(reply, Resp2Value::SimpleString(ref s) if s=="OK") {
+            return Err(redis_failure("select", false));
         }
     }
-
-    let raw = encode_resp2_command(args);
-    tokio::time::timeout(Duration::from_secs(8), async {
-        write_half
-            .write_all(&raw)
-            .await
-            .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-        read_resp2_value_boxed(&mut reader, 0).await
-    })
+    exchange(
+        &mut reader,
+        tokio::time::Instant::now() + REDIS_COMMAND,
+        "command",
+        args,
+    )
     .await
-    .map_err(|_| ApiError::new(ErrorCode::ConnectionFailed, "Redis command timed out"))?
 }
 
 #[derive(Debug, Clone)]

@@ -4,6 +4,46 @@ use crate::api::protocol_v1::ApiError;
 use crate::api::protocol_v1::ErrorCode;
 use std::path::Path;
 
+/// Called before the webview can be used. Only static recovery guidance is shown.
+pub(crate) fn retry_startup(message: &'static str) -> bool {
+    eprintln!("Rivet 启动失败：{message}");
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                r#"on run argv
+                    set resultButton to button returned of (display dialog (item 1 of argv) with title "Rivet 启动失败" buttons {"退出", "重试"} default button "重试" cancel button "退出" with icon stop)
+                    return resultButton
+                end run"#,
+                message,
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "重试")
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDRETRY, MB_ICONERROR, MB_RETRYCANCEL,
+        };
+        let body: Vec<_> = message.encode_utf16().chain([0]).collect();
+        let title: Vec<_> = "Rivet 启动失败".encode_utf16().chain([0]).collect();
+        // SAFETY: both buffers are NUL-terminated and live until the modal dialog closes.
+        unsafe {
+            MessageBoxW(
+                0,
+                body.as_ptr(),
+                title.as_ptr(),
+                MB_RETRYCANCEL | MB_ICONERROR,
+            ) == IDRETRY
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
 fn build_response(path_str: String) -> PickFileResponse {
     let p = Path::new(&path_str);
     let exists = p.exists();
@@ -12,10 +52,7 @@ fn build_response(path_str: String) -> PickFileResponse {
     } else {
         None
     };
-    let file_name = p
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_string);
+    let file_name = p.file_name().and_then(|n| n.to_str()).map(str::to_string);
     PickFileResponse {
         cancelled: false,
         path: Some(path_str),
@@ -91,11 +128,17 @@ pub fn pick_native_file(request: PickFileRequest) -> Result<PickFileResponse, Ap
 
     let filter_pairs: &[(&str, &str)] = match request.kind {
         PickFileKind::SqliteDb => &[
-            ("SQLite Database (*.db;*.sqlite;*.sqlite3;*.db3)", "*.db;*.sqlite;*.sqlite3;*.db3"),
+            (
+                "SQLite Database (*.db;*.sqlite;*.sqlite3;*.db3)",
+                "*.db;*.sqlite;*.sqlite3;*.db3",
+            ),
             ("All Files (*.*)", "*.*"),
         ],
         PickFileKind::TlsCaCert | PickFileKind::TlsClientCert => &[
-            ("PEM / X.509 Certificate (*.pem;*.crt;*.cer)", "*.pem;*.crt;*.cer"),
+            (
+                "PEM / X.509 Certificate (*.pem;*.crt;*.cer)",
+                "*.pem;*.crt;*.cer",
+            ),
             ("All Files (*.*)", "*.*"),
         ],
         PickFileKind::TlsClientKey => &[
@@ -185,7 +228,10 @@ pub fn pick_native_file(request: PickFileRequest) -> Result<PickFileResponse, Ap
         });
     }
 
-    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let len = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
     let chosen = OsString::from_wide(&file_buf[..len])
         .to_string_lossy()
         .into_owned();
@@ -258,7 +304,8 @@ pub fn pick_native_file(request: PickFileRequest) -> Result<PickFileResponse, Ap
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_title(request.kind, request.allow_create));
     let mut cmd = Command::new("zenity");
-    cmd.arg("--file-selection").arg(format!("--title={title_str}"));
+    cmd.arg("--file-selection")
+        .arg(format!("--title={title_str}"));
     if request.allow_create && request.kind == PickFileKind::SqliteDb {
         cmd.arg("--save");
     }

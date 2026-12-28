@@ -1,3 +1,4 @@
+use super::write_outcome::{self, RemoteTx};
 use crate::api::protocol_v1::{ApiError, ErrorCode};
 use crate::api::schema::{MigrationPlan, MigrationPlanRequest};
 use crate::drivers::lease::ConnectionRegistry;
@@ -54,13 +55,22 @@ impl DdlPlanStore {
     }
 
     /// Verifies a previously previewed plan (`conn_id`, `generation`, and TTL) WITHOUT removing
-    /// it yet, so if pre-flight checks or DB execution fails, the plan remains retained for
-    /// user inspection and safe retry (P0-E).
+    /// it yet. Remote execution claims it atomically after all pre-flight checks.
     pub fn verify_retained(
         &self,
         plan_id: &str,
         conn_id: &str,
         generation: u64,
+    ) -> Result<StoredDdlPlan, ApiError> {
+        self.lookup(plan_id, conn_id, generation, false)
+    }
+
+    fn lookup(
+        &self,
+        plan_id: &str,
+        conn_id: &str,
+        generation: u64,
+        consume: bool,
     ) -> Result<StoredDdlPlan, ApiError> {
         let mut map = self.plans.lock().unwrap();
         let Some(entry) = map.get(plan_id).cloned() else {
@@ -91,6 +101,9 @@ impl DdlPlanStore {
                 ),
             ));
         }
+        if consume {
+            map.remove(plan_id);
+        }
         Ok(entry)
     }
 
@@ -111,9 +124,7 @@ impl DdlPlanStore {
         conn_id: &str,
         generation: u64,
     ) -> Result<StoredDdlPlan, ApiError> {
-        let entry = self.verify_retained(plan_id, conn_id, generation)?;
-        self.consume(plan_id);
-        Ok(entry)
+        self.lookup(plan_id, conn_id, generation, true)
     }
 
     pub fn revoke_conn(&self, conn_id: &str) {
@@ -624,96 +635,63 @@ pub async fn execute_ddl_async(
         .map_err(ApiError::from)?;
     audit_sink.flush().map_err(ApiError::from)?;
 
-    let exec_result: Result<(), ApiError> = match driver.as_ref() {
-        EngineDriver::Postgres(pg) => {
-            let pool = pg.query_pool(&lease.conn_id).ok_or_else(|| {
-                ApiError::new(
-                    ErrorCode::ConnectionClosed,
-                    format!("PostgreSQL pool closed for '{}'", lease.conn_id),
-                )
-            })?;
-            let mut conn = pool
-                .acquire()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            sqlx::Executor::execute(&mut *conn, "BEGIN")
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            let mut res = Ok(());
-            for sql in &runnable {
-                if let Err(e) = sqlx::Executor::execute(&mut *conn, sql.as_str()).await {
-                    let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
-                    res = Err(ApiError::new(
-                        ErrorCode::MigrationInvalid,
-                        format!("PostgreSQL DDL failed and rolled back: {e}"),
-                    ));
-                    break;
+    // Claim the plan once, before sending any statement. A lost reply or a
+    // partial MySQL migration must never leave the original plan executable.
+    let exec_result: Result<(), ApiError> = async {
+        plans.take_verified(&plan.plan_id, &lease.conn_id, lease.generation.0)?;
+        let closed = || ApiError::new(ErrorCode::ConnectionClosed, "DDL connection closed");
+        match driver.as_ref() {
+            EngineDriver::Postgres(pg) => {
+                let pool = pg.query_pool(&lease.conn_id).ok_or_else(closed)?;
+                let mut tx = RemoteTx::begin(&pool).await.map_err(|_| closed())?;
+                for sql in &runnable {
+                    if let Err(e) = sqlx::Executor::execute(&mut *tx, sql.as_str()).await {
+                        tx.rollback()
+                            .await
+                            .map_err(|_| write_outcome::unknown("rollback"))?;
+                        return Err(ApiError::new(
+                            ErrorCode::MigrationInvalid,
+                            format!("PostgreSQL DDL failed and rolled back: {e}"),
+                        ));
+                    }
                 }
+                tx.commit().await
             }
-            if res.is_ok() {
-                if let Err(e) = sqlx::Executor::execute(&mut *conn, "COMMIT").await {
-                    res = Err(ApiError::new(ErrorCode::Internal, e.to_string()));
+            EngineDriver::Mysql(my) => {
+                let pool = my.query_pool(&lease.conn_id).ok_or_else(closed)?;
+                let mut conn = pool.acquire().await.map_err(|_| closed())?;
+                for (index, sql) in runnable.iter().enumerate() {
+                    write_outcome::implicit_ddl(&mut conn, sql, index).await?;
                 }
+                Ok(())
             }
-            res
+            EngineDriver::Sqlite(_) => unreachable!(),
         }
-        EngineDriver::Mysql(my) => {
-            let pool = my.query_pool(&lease.conn_id).ok_or_else(|| {
-                ApiError::new(
-                    ErrorCode::ConnectionClosed,
-                    format!("MySQL pool closed for '{}'", lease.conn_id),
-                )
-            })?;
-            let mut conn = pool
-                .acquire()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            let mut res = Ok(());
-            for sql in &runnable {
-                if let Err(e) = sqlx::Executor::execute(&mut *conn, sql.as_str()).await {
-                    res = Err(ApiError::new(
-                        ErrorCode::MigrationInvalid,
-                        format!("MySQL DDL failed: {e}"),
-                    ));
-                    break;
-                }
-            }
-            res
-        }
-        EngineDriver::Sqlite(_) => unreachable!(),
-    };
-
-    if let Err(err) = exec_result {
-        let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
-        let _ = audit_sink.flush();
-        return Err(err.with_details(serde_json::json!({
-            "planId": plan.plan_id,
-            "planRetained": true,
-            "auditId": audit_id,
-            "auditStatus": "failed",
-            "recoverySteps": [
-                "PostgreSQL 事务已自动回滚（MySQL 隐式提交 DDL 请先刷新对象树确认当前状态）",
-                format!("失败审计记录 {audit_id} 已持久化（状态: failed）"),
-                format!("原迁移计划 {} 已保留，修复冲突后可重试或重新 Dry-Run", plan.plan_id)
-            ],
-        })));
     }
-
-    plans.consume(&plan.plan_id);
+    .await;
+    if let Err(err) = exec_result {
+        let mut err = write_outcome::failed(audit_sink, &audit_id, lease.generation.0, err);
+        let details = err.details.get_or_insert_with(|| serde_json::json!({}));
+        details["planId"] = serde_json::json!(plan.plan_id);
+        details["planRetained"] = serde_json::json!(false);
+        details["auditId"] = serde_json::json!(audit_id);
+        details["recoverySteps"] =
+            serde_json::json!(["刷新目标对象并核对实际结构，再重新生成迁移计划。"]);
+        return Err(err);
+    }
 
     let after_bytes = serde_json::to_vec(&serde_json::json!({
         "executedStatements": runnable.len(),
         "planId": plan.plan_id,
     }))
     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-    let sealed_after = audit_sink
-        .seal_payload(&after_bytes)
-        .map_err(ApiError::from)?;
-    audit_sink
-        .update_status(&audit_id, AuditStatus::Committed, Some(sealed_after))
-        .map_err(ApiError::from)?;
-    audit_sink.flush().map_err(ApiError::from)?;
-
+    write_outcome::finish(
+        audit_sink,
+        &audit_id,
+        lease.generation.0,
+        &after_bytes,
+        false,
+    )?;
     Ok(DdlExecuteResponse {
         audit_id,
         plan_id: plan.plan_id,

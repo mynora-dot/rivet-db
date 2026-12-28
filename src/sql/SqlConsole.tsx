@@ -1,3 +1,4 @@
+import { writeNotice } from '../ipc/writeOutcome';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from '../components/ContextMenu';
 import {
@@ -137,6 +138,7 @@ export interface SqlConsoleProps {
   onSelectConnection?: (nextConnId: string) => void;
   onSwitchDatabaseOrSchema?: (nextValue: string) => Promise<void>;
   onSaveQuery?: (title: string, sqlText: string, saveAsNew?: boolean) => Promise<void>;
+  onOpenAudit?: () => void;
   onOpenAiAssistant?: (initialPrompt?: string) => void;
   onSchemaChanged?: () => void;
   onRequestUnlockProd?: () => void;
@@ -333,6 +335,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   onSwitchDatabaseOrSchema,
   onSaveQuery,
   onOpenAiAssistant,
+  onOpenAudit,
   onSchemaChanged,
   onRequestUnlockProd,
 }) => {
@@ -467,6 +470,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const endTaskStart = useWorkspaceStore((s) => s.endTaskStart);
   const registerTask = useWorkspaceStore((s) => s.registerTask);
   const handleStreamEvent = useWorkspaceStore((s) => s.handleStreamEvent);
+  const setWriteNotice = useWorkspaceStore((s) => s.setWriteNotice);
   const setTabError = useWorkspaceStore((s) => s.setTabError);
   const recordHistory = useWorkspaceStore((s) => s.recordHistory);
   const storeHistory = useWorkspaceStore((s) => s.history);
@@ -786,6 +790,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       confirmedTargetName?: string,
       mode: 'single' | 'script' | 'transaction' = txStatus.active ? 'transaction' : 'single',
     ) => {
+      if (tab.writeNotice) { toast.warn(tab.writeNotice.message); return; }
       const inTx = mode === 'transaction';
       setWritingExec(true);
       setTabError(tab.id, null);
@@ -904,6 +909,13 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           onSchemaChanged?.();
         }
       } catch (err) {
+        const notice = writeNotice(err);
+        if (notice) {
+          setDangerousConfirm(null);
+          setExecutionRun(null);
+          setWriteNotice(tab.id, notice);
+          return;
+        }
         const apiErr = err as Partial<ApiErrorShape> | null;
         if (apiErr && apiErr.code === 'DANGEROUS_SQL_CONFIRMATION_REQUIRED') {
           const targetName =
@@ -957,6 +969,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       tab.connId,
       tab.id,
       txStatus.active,
+      tab.writeNotice,
+      setWriteNotice,
     ],
   );
 
@@ -1630,6 +1644,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   // Explicit transaction actions
   const handleToggleAutoCommit = async () => {
     if (txBusy) return;
+    if (tab.writeNotice) { toast.warn(tab.writeNotice.message); return; }
     if (autoCommit) {
       setTxBusy(true);
       try {
@@ -1668,7 +1683,14 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       toast.success('事务已 COMMIT 提交');
       onSchemaChanged?.();
     } catch (err) {
-      toast.error(`COMMIT 失败: ${formatIpcError(err)}`);
+      const notice = writeNotice(err);
+      if (notice) setWriteNotice(tab.id, notice);
+      else toast.error(formatIpcError(err));
+      // A failed precheck can leave the session open for rollback. Never
+      // leave controls active based on stale state after a lost COMMIT reply.
+      const current = await getSqlTxStatus(tab.connId, generation, tab.id).catch(() => null);
+      setTxStatus(current ?? { ...txStatus, active: false, startedAt: null, statementCount: 0, savepoints: [] });
+      setAutoCommit(!current?.active);
     } finally {
       setTxBusy(false);
     }
@@ -1754,6 +1776,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     setExportModalOpen(true);
   };
 
+  const exportTaskId = useRef('');
   const handleStartDirectExport = async () => {
     const sqlToExport = (activeResultSet?.sql || tab.sqlText).trim();
     if (!sqlToExport || exportRunning) return;
@@ -1762,7 +1785,9 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     try {
       const safeRel = exportFileName.trim() || `query_result.${exportFormat}`;
       const handle = await registerScopedTransferFile(safeRel);
+      exportTaskId.current = crypto.randomUUID();
       const res = await startExport({
+        taskId: exportTaskId.current,
         connId: tab.connId,
         generation,
         ownerId: tab.id,
@@ -2142,6 +2167,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   }, []);
 
   const handleCommitResultEdits = useCallback(async () => {
+    if (tab.writeNotice) { toast.warn(tab.writeNotice.message); return; }
     if (committingResultEdits || !editTarget.editable || !editTarget.tableMeta) return;
     const tableName = editTarget.tableMeta.name;
     const ins = buildInsertChangesFromDrafts(
@@ -2197,7 +2223,9 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       setResultInsertedRows([]);
       void executeQuery(activeResultSql);
     } catch (err) {
-      toast.error(`提交更改失败: ${formatIpcError(err)}`);
+      const notice = writeNotice(err);
+      if (notice) setWriteNotice(tab.id, notice);
+      else toast.error(`提交更改失败: ${formatIpcError(err)}`);
     } finally {
       setCommittingResultEdits(false);
     }
@@ -2205,6 +2233,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     activeResultSql,
     capabilityToken,
     committingResultEdits,
+    tab.writeNotice,
+    setWriteNotice,
     editTarget,
     executeQuery,
     generation,
@@ -2887,6 +2917,21 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         </div>
       </div>
 
+      {tab.writeNotice && (
+        <div role="alert" className="rv-error-banner" style={{ overflowWrap: 'anywhere', maxHeight: 120, overflowY: 'auto' }}>
+          {tab.writeNotice.message}{' '}
+          <button type="button" className="btn btn-ghost" onClick={() => {
+            if (!navigator.clipboard) { toast.warn('请手动复制请求号'); return; }
+            void navigator.clipboard.writeText(tab.writeNotice!.requestId).catch(() => toast.warn('复制失败，请手动复制请求号'));
+          }}>复制请求号</button>
+          <button type="button" className="btn btn-ghost" onClick={onOpenAudit}>查看审计</button>
+          <button type="button" className="btn btn-ghost" onClick={() => {
+            setResultStagedRows({});
+            setResultInsertedRows([]);
+            setWriteNotice(tab.id);
+          }}>{resultStagedCounts.total ? '已核对，放弃结果草稿' : '已核对'}</button>
+        </div>
+      )}
       {/* Contextual Active Transaction Strip (only rendered when an explicit transaction is active) */}
       {txStatus.active && (
         <div className="rv-sql-tx-strip">
@@ -3516,7 +3561,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                 <button
                   type="button"
                   className="btn btn-danger"
-                  onClick={() => void cancelTransferTask()}
+                  onClick={() => void cancelTransferTask(exportTaskId.current)}
                 >
                   取消导出
                 </button>

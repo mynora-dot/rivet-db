@@ -282,3 +282,12 @@ fn conn_unlock_prod_flow_enforces_keyring_generation_and_token_reverification() 
         .unwrap_err();
     assert_eq!(ApiError::from(after_reconnect).code, ErrorCode::Forbidden);
 }
+
+#[test]
+fn desktop_unlock_request_never_deserializes_an_identity_assertion() {
+    use rivet_db_lib::security::capability::UnlockProdRequest;
+    let req: UnlockProdRequest = serde_json::from_value(serde_json::json!({
+        "connId":"prod", "generation":1, "ownerId":"tab", "reason":"change", "ticket":"T-001", "reauthToken":"legacy-input"
+    })).unwrap();
+    assert!(req.reauth_token.is_empty());
+}

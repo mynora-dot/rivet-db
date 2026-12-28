@@ -12,11 +12,35 @@ use crate::security::masking::{MaskAction, MaskingContext, MaskingPolicy, OwnedR
 use crate::security::sql_guard::QualifiedName;
 use crate::storage::audit_store::SqliteAuditStore;
 use crate::storage::paths::{AtomicTempFile, ScopedExportPath, ScopedFilePurpose};
+use futures_util::{FutureExt, Stream, StreamExt};
+use sqlx::{Column, Executor, Row, TypeInfo};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+const EXPORT_FIRST: Duration = Duration::from_secs(60);
+const EXPORT_IDLE: Duration = Duration::from_secs(30);
+
+fn export_timeout(phase: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::OperationTimeout,
+        "导出等待数据库响应超时，原文件未更改。",
+    )
+    .with_details(serde_json::json!({"phase":phase}))
+}
+
+fn cancelled_export(rows_written: usize, bytes_written: u64) -> ExportResult {
+    ExportResult {
+        rows_written,
+        bytes_written,
+        cancelled: true,
+        destination_path: None,
+    }
+}
 
 const MAX_CSV_FIELD_BYTES: usize = 4 * 1024 * 1024; // 4 MiB safety ceiling per field
 const MAX_CSV_COLUMNS: usize = 2048;
@@ -926,6 +950,36 @@ pub fn execute_atomic_export_stream<I>(
 where
     I: IntoIterator<Item = Result<Vec<ValueEnvelopeV2>, ApiError>>,
 {
+    // A synchronous iterator can never return Poll::Pending. Do not start a nested runtime.
+    write_export(
+        window_label,
+        engine,
+        allowed_export_root,
+        capabilities,
+        masking,
+        columns,
+        futures_util::stream::iter(rows),
+        request,
+        cancel_flag,
+        None,
+    )
+    .now_or_never()
+    .expect("iterator-backed export is synchronous")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_export(
+    window_label: &str,
+    engine: EngineKind,
+    allowed_export_root: &Path,
+    capabilities: &dyn CapabilityStore,
+    masking: &dyn MaskingPolicy,
+    columns: &[ColumnMeta],
+    rows: impl Stream<Item = Result<Vec<ValueEnvelopeV2>, ApiError>>,
+    request: &ExportRequest,
+    cancel_flag: &AtomicBool,
+    remote: Option<&TransferRegistration<'_>>,
+) -> Result<ExportResult, ApiError> {
     // 1. Enforce dialog/scoped filesystem boundary
     let scoped_dest = ScopedExportPath::resolve_under(
         allowed_export_root,
@@ -1019,18 +1073,33 @@ where
         .collect();
     let col_list = quoted_cols?.join(", ");
 
-    for (idx, row_res) in rows.into_iter().enumerate() {
+    futures_util::pin_mut!(rows);
+    loop {
         if cancel_flag.load(Ordering::SeqCst) {
-            // Dropping `tmp` automatically unlinks temp file without touching destination!
-            drop(tmp);
-            return Ok(ExportResult {
-                rows_written,
-                bytes_written,
-                cancelled: true,
-                destination_path: None,
-            });
+            return Ok(cancelled_export(rows_written, bytes_written));
         }
-
+        let next = if let Some(task) = remote {
+            // Most rows are already buffered. Only allocate a timer and subscribe
+            // to cancellation when the pinned stream actually needs to wait.
+            if let Some(ready) = rows.next().now_or_never() {
+                ready
+            } else {
+                let (budget, phase) = if rows_written == 0 {
+                    (EXPORT_FIRST, "firstRow")
+                } else {
+                    (EXPORT_IDLE, "idle")
+                };
+                tokio::select! {
+                    biased;
+                    _ = task.cancelled() => return Ok(cancelled_export(rows_written, bytes_written)),
+                    row = tokio::time::timeout(budget, rows.next()) => row.map_err(|_| export_timeout(phase))?,
+                }
+            }
+        } else {
+            rows.next().await
+        };
+        let Some(row_res) = next else { break };
+        let idx = rows_written;
         let raw_cells = row_res?;
         // Refuse silent BLOB truncation before writing a single byte for this row
         for cell in &raw_cells {
@@ -1089,13 +1158,7 @@ where
     }
 
     if cancel_flag.load(Ordering::SeqCst) {
-        drop(tmp);
-        return Ok(ExportResult {
-            rows_written,
-            bytes_written,
-            cancelled: true,
-            destination_path: None,
-        });
+        return Ok(cancelled_export(rows_written, bytes_written));
     }
 
     let final_path = tmp.commit()?;
@@ -1201,6 +1264,7 @@ struct ActiveTransferEntry {
     conn_id: Option<String>,
     started_at: String,
     flag: Arc<AtomicBool>,
+    wake: Arc<Notify>,
 }
 
 /// Backend registry of active transfer/backup/restore cancellation flags (`task_id -> entry`)
@@ -1210,7 +1274,69 @@ pub struct TransferTaskRegistry {
     entries: Mutex<HashMap<String, ActiveTransferEntry>>,
 }
 
+pub(crate) struct TransferRegistration<'a> {
+    registry: &'a TransferTaskRegistry,
+    pub(crate) id: String,
+    pub(crate) flag: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+impl TransferRegistration<'_> {
+    async fn cancelled(&self) {
+        // One waiter per task. notify_one stores a permit even between the
+        // atomic check and polling notified() for the first time.
+        if !self.flag.load(Ordering::SeqCst) {
+            self.wake.notified().await;
+        }
+    }
+}
+
+impl Drop for TransferRegistration<'_> {
+    fn drop(&mut self) {
+        self.registry.finish(&self.id);
+    }
+}
+
 impl TransferTaskRegistry {
+    pub(crate) fn start(
+        &self,
+        requested: Option<&str>,
+        kind: &str,
+        conn_id: &str,
+    ) -> Result<TransferRegistration<'_>, ApiError> {
+        let id = match requested {
+            Some(id) => uuid::Uuid::parse_str(id)
+                .map_err(|_| ApiError::new(ErrorCode::InvalidRequest, "invalid transfer ID"))?
+                .to_string(),
+            None => format!("{kind}-{}", uuid::Uuid::new_v4()),
+        };
+        let mut entries = self.entries.lock().unwrap();
+        if entries.contains_key(&id) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "transfer already running",
+            ));
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+        entries.insert(
+            id.clone(),
+            ActiveTransferEntry {
+                kind: kind.to_owned(),
+                conn_id: Some(conn_id.to_owned()),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                flag: flag.clone(),
+                wake: wake.clone(),
+            },
+        );
+        Ok(TransferRegistration {
+            registry: self,
+            id,
+            flag,
+            wake,
+        })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1235,6 +1361,7 @@ impl TransferTaskRegistry {
                 conn_id,
                 started_at: chrono::Utc::now().to_rfc3339(),
                 flag: Arc::clone(&flag),
+                wake: Arc::new(Notify::new()),
             },
         );
         flag
@@ -1263,6 +1390,7 @@ impl TransferTaskRegistry {
     pub fn cancel(&self, task_id: &str) -> bool {
         if let Some(entry) = self.entries.lock().unwrap().get(task_id) {
             entry.flag.store(true, Ordering::SeqCst);
+            entry.wake.notify_one();
             true
         } else {
             false
@@ -1273,6 +1401,7 @@ impl TransferTaskRegistry {
         let map = self.entries.lock().unwrap();
         for entry in map.values() {
             entry.flag.store(true, Ordering::SeqCst);
+            entry.wake.notify_one();
         }
         map.len()
     }
@@ -1493,11 +1622,9 @@ pub fn transfer_cancel(
     transfers: tauri::State<'_, Arc<TransferTaskRegistry>>,
     task_id: Option<String>,
 ) -> Result<bool, ApiError> {
-    if let Some(id) = task_id {
-        Ok(transfers.cancel(&id))
-    } else {
-        Ok(transfers.cancel_all() > 0)
-    }
+    let id = task_id
+        .ok_or_else(|| ApiError::new(ErrorCode::InvalidRequest, "请选择要取消的传输任务"))?;
+    Ok(transfers.cancel(&id))
 }
 
 /// Testable CSV import runner that wraps `execute_csv_import_with_policy` in full AEAD audit
@@ -1658,8 +1785,9 @@ pub async fn import_start(
     let cap_store = Arc::clone(capabilities.inner());
     let audit_arc = Arc::clone(audit_store.inner());
     let transfers_arc = Arc::clone(transfers.inner());
-    let task_id = format!("import-{}", uuid::Uuid::new_v4());
-    let cancel_flag = transfers_arc.register(task_id.clone());
+    let registration =
+        transfers_arc.start(request.task_id.as_deref(), "import", &request.conn_id)?;
+    let cancel_flag = registration.flag.clone();
 
     let join_res = tokio::task::spawn_blocking(move || {
         let conn = rusqlite::Connection::open(&db_path)
@@ -1708,7 +1836,6 @@ pub async fn import_start(
     })
     .await;
 
-    transfers_arc.finish(&task_id);
     join_res
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("import worker panicked: {e}")))?
 }
@@ -1843,12 +1970,35 @@ pub async fn export_start(
     transfers: tauri::State<'_, Arc<TransferTaskRegistry>>,
     request: ExportRequest,
 ) -> Result<ExportResult, ApiError> {
+    export_with_stores(
+        window.label().to_owned(),
+        registry.as_ref(),
+        Arc::clone(capabilities.inner()),
+        Arc::clone(masking.inner()),
+        scoped_files.as_ref(),
+        export_root.0.clone(),
+        transfers.as_ref(),
+        request,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_with_stores(
+    window_label: String,
+    registry: &crate::drivers::lease::ConnectionRegistry,
+    cap_store: Arc<dyn CapabilityStore>,
+    mask_policy: Arc<crate::security::masking::DefaultMaskingPolicy>,
+    scoped_files: &crate::storage::paths::ScopedFileRegistry,
+    root_path: std::path::PathBuf,
+    transfers: &TransferTaskRegistry,
+    request: ExportRequest,
+) -> Result<ExportResult, ApiError> {
     use crate::drivers::EngineDriver;
     use crate::security::sql_guard::{
         DefaultSqlGuard, SqlDialect, SqlExecutionMode, SqlGuard, SqlGuardRequest,
     };
 
-    let window_label = window.label().to_string();
     // Validate ExportDestination purpose AND consume handle atomically (single-use guarantee, R4-03 / P1-2)
     let scoped_dest = scoped_files.take_handle_for(
         &request.destination_handle,
@@ -1863,14 +2013,14 @@ pub async fn export_start(
     let mut resolved_req = request;
     resolved_req.destination_handle = scoped_dest.as_path().to_string_lossy().into_owned();
 
-    let cap_store = Arc::clone(capabilities.inner());
-    let mask_policy = Arc::clone(masking.inner());
-    let root_path = export_root.0.clone();
-    let transfers_arc = Arc::clone(transfers.inner());
-    let task_id = format!("export-{}", uuid::Uuid::new_v4());
-    let cancel_flag = transfers_arc.register(task_id.clone());
+    let registration = transfers.start(
+        resolved_req.task_id.as_deref(),
+        "export",
+        &resolved_req.conn_id,
+    )?;
+    let cancel_flag = registration.flag.clone();
 
-    let outcome = match driver.as_ref() {
+    match driver.as_ref() {
         EngineDriver::Sqlite(_) => {
             let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
             let cancel_c = Arc::clone(&cancel_flag);
@@ -1886,176 +2036,130 @@ pub async fn export_start(
                 )
             })
             .await
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("export worker panicked: {e}")))?
+            .map_err(|e| {
+                ApiError::new(ErrorCode::Internal, format!("export worker panicked: {e}"))
+            })?
         }
-        EngineDriver::Postgres(pg) => {
+        remote => {
+            let (engine, dialect) = match remote {
+                EngineDriver::Postgres(_) => (EngineKind::Postgres, SqlDialect::Postgres),
+                EngineDriver::Mysql(_) => (EngineKind::Mysql, SqlDialect::Mysql),
+                _ => unreachable!(),
+            };
             let sql = match resolved_req
                 .sql
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(s) => s.to_string(),
-                None => match &resolved_req.table.schema {
-                    Some(sch) => format!(
-                        "SELECT * FROM {}.{}",
-                        quote_ident_for_engine(EngineKind::Postgres, sch)?,
-                        quote_ident_for_engine(EngineKind::Postgres, &resolved_req.table.name)?
-                    ),
-                    None => format!(
-                        "SELECT * FROM {}",
-                        quote_ident_for_engine(EngineKind::Postgres, &resolved_req.table.name)?
-                    ),
-                },
+                Some(s) => s.to_owned(),
+                None => {
+                    let table = quote_ident_for_engine(engine, &resolved_req.table.name)?;
+                    match &resolved_req.table.schema {
+                        Some(schema) => format!(
+                            "SELECT * FROM {}.{table}",
+                            quote_ident_for_engine(engine, schema)?
+                        ),
+                        None => format!("SELECT * FROM {table}"),
+                    }
+                }
             };
             DefaultSqlGuard
                 .analyze(SqlGuardRequest {
-                    dialect: SqlDialect::Postgres,
+                    dialect,
                     sql: &sql,
                     mode: SqlExecutionMode::ReadOnly,
                     allow_multi_statement: false,
                 })
                 .map_err(ApiError::from)?;
-            let pool = pg.query_pool(&lease.conn_id).ok_or_else(|| {
-                ApiError::new(
-                    ErrorCode::ConnectionClosed,
-                    format!("PostgreSQL pool closed for '{}'", lease.conn_id),
-                )
-            })?;
-            let mut conn = pool
-                .acquire()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            let pg_rows = sqlx::query(&sql)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
-            use sqlx::{Column, Row, TypeInfo};
-            let columns: Vec<ColumnMeta> = pg_rows
-                .first()
-                .map(|r| {
-                    r.columns()
-                        .iter()
-                        .map(|c| ColumnMeta {
-                            name: c.name().to_string(),
-                            data_type: c.type_info().name().to_string(),
-                            nullable: true,
-                            is_primary_key: false,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut decoded = Vec::with_capacity(pg_rows.len());
-            for row in &pg_rows {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let mut cells = Vec::with_capacity(row.columns().len());
-                for idx in 0..row.columns().len() {
-                    cells.push(
-                        crate::drivers::postgres::pg_row_value_to_envelope_v2(row, idx)
-                            .map_err(ApiError::from)?,
-                    );
-                }
-                decoded.push(Ok(cells));
+            // Describe and stream on the same connection. No result-sized intermediate vectors,
+            // and even a zero-row CSV has column headings.
+            macro_rules! stream_remote {
+                ($driver:expr, $decode:path) => {{
+                    let pool = $driver.query_pool(&lease.conn_id).ok_or_else(|| {
+                        ApiError::new(ErrorCode::ConnectionClosed, "export connection closed")
+                    })?;
+                    let mut conn = tokio::select! {
+                        biased;
+                        _ = registration.cancelled() => return Ok(cancelled_export(0, 0)),
+                        acquired = pool.acquire() => acquired.map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?,
+                    };
+                    let result = async {
+                        let description = tokio::select! {
+                            biased;
+                            _ = registration.cancelled() => return Ok(cancelled_export(0, 0)),
+                            description = tokio::time::timeout(EXPORT_FIRST, (&mut *conn).describe(&sql)) => description
+                                .map_err(|_| export_timeout("describe"))?
+                                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?,
+                        };
+                        let columns: Vec<_> = description
+                            .columns()
+                            .iter()
+                            .map(|c| ColumnMeta {
+                                name: c.name().to_owned(),
+                                data_type: c.type_info().name().to_owned(),
+                                nullable: true,
+                                is_primary_key: false,
+                            })
+                            .collect();
+                        let rows = sqlx::query(&sql).fetch(&mut *conn).map(|result| {
+                            let row = result
+                                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
+                            (0..row.columns().len())
+                                .map(|i| $decode(&row, i).map_err(ApiError::from))
+                                .collect()
+                        });
+                        write_export(
+                            &window_label,
+                            engine,
+                            &root_path,
+                            cap_store.as_ref(),
+                            mask_policy.as_ref(),
+                            &columns,
+                            rows,
+                            &resolved_req,
+                            &cancel_flag,
+                            Some(&registration),
+                        ).await
+                    }.await;
+                    // No unread results may re-enter the pool. Detach synchronously
+                    // so an unresponsive peer cannot hold a pool permit on close.
+                    if !matches!(&result, Ok(done) if !done.cancelled) {
+                        drop(conn.detach());
+                    }
+                    result
+                }};
             }
-            execute_atomic_export_stream(
-                &window_label,
-                EngineKind::Postgres,
-                &root_path,
-                cap_store.as_ref(),
-                mask_policy.as_ref(),
-                &columns,
-                decoded.into_iter(),
-                &resolved_req,
-                &cancel_flag,
-            )
-        }
-        EngineDriver::Mysql(my) => {
-            let sql = match resolved_req
-                .sql
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(s) => s.to_string(),
-                None => match &resolved_req.table.schema {
-                    Some(sch) => format!(
-                        "SELECT * FROM {}.{}",
-                        quote_ident_for_engine(EngineKind::Mysql, sch)?,
-                        quote_ident_for_engine(EngineKind::Mysql, &resolved_req.table.name)?
-                    ),
-                    None => format!(
-                        "SELECT * FROM {}",
-                        quote_ident_for_engine(EngineKind::Mysql, &resolved_req.table.name)?
-                    ),
-                },
-            };
-            DefaultSqlGuard
-                .analyze(SqlGuardRequest {
-                    dialect: SqlDialect::Mysql,
-                    sql: &sql,
-                    mode: SqlExecutionMode::ReadOnly,
-                    allow_multi_statement: false,
-                })
-                .map_err(ApiError::from)?;
-            let pool = my.query_pool(&lease.conn_id).ok_or_else(|| {
-                ApiError::new(
-                    ErrorCode::ConnectionClosed,
-                    format!("MySQL pool closed for '{}'", lease.conn_id),
-                )
-            })?;
-            let mut conn = pool
-                .acquire()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            let my_rows = sqlx::query(&sql)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
-            use sqlx::{Column, Row, TypeInfo};
-            let columns: Vec<ColumnMeta> = my_rows
-                .first()
-                .map(|r| {
-                    r.columns()
-                        .iter()
-                        .map(|c| ColumnMeta {
-                            name: c.name().to_string(),
-                            data_type: c.type_info().name().to_string(),
-                            nullable: true,
-                            is_primary_key: false,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut decoded = Vec::with_capacity(my_rows.len());
-            for row in &my_rows {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    break;
+            match remote {
+                EngineDriver::Postgres(pg) => {
+                    stream_remote!(pg, crate::drivers::postgres::pg_row_value_to_envelope_v2)
                 }
-                let mut cells = Vec::with_capacity(row.columns().len());
-                for idx in 0..row.columns().len() {
-                    cells.push(
-                        crate::drivers::mysql::mysql_row_value_to_envelope_v2(row, idx)
-                            .map_err(ApiError::from)?,
-                    );
+                EngineDriver::Mysql(my) => {
+                    stream_remote!(my, crate::drivers::mysql::mysql_row_value_to_envelope_v2)
                 }
-                decoded.push(Ok(cells));
+                _ => unreachable!(),
             }
-            execute_atomic_export_stream(
-                &window_label,
-                EngineKind::Mysql,
-                &root_path,
-                cap_store.as_ref(),
-                mask_policy.as_ref(),
-                &columns,
-                decoded.into_iter(),
-                &resolved_req,
-                &cancel_flag,
-            )
         }
-    };
+    }
+}
 
-    transfers_arc.finish(&task_id);
-    outcome
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    #[test]
+    fn concurrent_transfers_cancel_independently_and_unregister_on_drop() {
+        let registry = TransferTaskRegistry::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let first = registry.start(Some(&id), "backup", "a").unwrap();
+        let second = registry.start(None, "export", "b").unwrap();
+        assert!(registry.start(Some(&id), "restore", "c").is_err());
+        assert!(registry.cancel(&id));
+        assert!(first.flag.load(Ordering::SeqCst));
+        assert!(!second.flag.load(Ordering::SeqCst));
+        drop(first);
+        assert!(!registry.cancel(&id));
+        assert_eq!(registry.list_active(None).len(), 1);
+        drop(second);
+        assert!(registry.list_active(None).is_empty());
+    }
 }

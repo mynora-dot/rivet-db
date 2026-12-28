@@ -125,6 +125,7 @@ describe('P1 Ops Workbench safety gates & workspace persistence', () => {
 
   it('enforces target PROD capability, PROD source unmasked capability, and mirror confirmation on Data Sync', () => {
     const diff: DataDiffPreviewResponseDto = {
+      revision: 'test-preview',
       sourceEngine: 'sqlite',
       targetEngine: 'sqlite',
       keyColumns: ['id'],
@@ -176,6 +177,9 @@ describe('P1 Ops Workbench safety gates & workspace persistence', () => {
       'accounts',
     );
     expect(mirrorOk.allowed).toBe(true);
+    expect(evaluateDataSyncExecutionGate(
+      { ...diff, truncated: true }, 'fullMirror', true, 'masked', true, true, 'accounts',
+    ).allowed).toBe(false);
   });
 
   it('organizes saved queries into pinned, folders, and unfiled buckets with search filtering', () => {

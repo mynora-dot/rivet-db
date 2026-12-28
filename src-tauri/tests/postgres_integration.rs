@@ -187,7 +187,7 @@ async fn postgres_high_precision_round_trip_fixture() {
             credential_ref: None,
             ephemeral_uri: Some(pg_url),
             read_only: false,
-                ..Default::default()
+            ..Default::default()
         })
         .await
         .expect("failed to connect to RIVET_TEST_PG_URL");

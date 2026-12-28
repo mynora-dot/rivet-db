@@ -69,6 +69,7 @@ fn atomic_export_supports_csv_json_sql_with_pii_masking_and_scoped_path_enforcem
         (ExportFormat::Sql, "users.sql"),
     ] {
         let req = ExportRequest {
+            task_id: None,
             conn_id: "prod-pg".into(),
             generation: 1,
             owner_id: "tab-export".into(),
@@ -117,6 +118,7 @@ fn atomic_export_supports_csv_json_sql_with_pii_masking_and_scoped_path_enforcem
 
     // Path traversal outside dialog root rejected with EXPORT_PATH_DENIED
     let bad_req = ExportRequest {
+        task_id: None,
         conn_id: "prod-pg".into(),
         generation: 1,
         owner_id: "tab-export".into(),
@@ -148,6 +150,7 @@ fn atomic_export_supports_csv_json_sql_with_pii_masking_and_scoped_path_enforcem
 
     // Unmasked export without WriteCapability rejected with FORBIDDEN
     let unmasked_req = ExportRequest {
+        task_id: None,
         destination_handle: "unmasked.csv".into(),
         mask_mode: ExportMaskMode::UnmaskedAuthorized,
         ..bad_req
@@ -178,6 +181,7 @@ fn cancelled_export_deletes_temp_file_and_preserves_existing_destination_atomica
     let (cols, rows) = sample_export_data();
 
     let req = ExportRequest {
+        task_id: None,
         conn_id: "prod-pg".into(),
         generation: 1,
         owner_id: "tab-export".into(),
@@ -321,6 +325,7 @@ fn export_refuses_truncated_blob_and_distinguishes_csv_null_from_empty_string() 
     ]];
 
     let req_trunc = ExportRequest {
+        task_id: None,
         conn_id: "pg-1".into(),
         generation: 1,
         owner_id: "tab-exp".into(),
@@ -376,6 +381,7 @@ fn export_refuses_truncated_blob_and_distinguishes_csv_null_from_empty_string() 
     ];
 
     let req_pg_sql = ExportRequest {
+        task_id: None,
         destination_handle: "full_pg.sql".into(),
         ..req_trunc.clone()
     };
@@ -395,6 +401,7 @@ fn export_refuses_truncated_blob_and_distinguishes_csv_null_from_empty_string() 
     assert!(pg_sql.contains("decode('deadbeef', 'hex')"));
 
     let req_sq_sql = ExportRequest {
+        task_id: None,
         destination_handle: "full_sq.sql".into(),
         ..req_trunc.clone()
     };
@@ -414,6 +421,7 @@ fn export_refuses_truncated_blob_and_distinguishes_csv_null_from_empty_string() 
     assert!(sq_sql.contains("X'deadbeef'"));
 
     let req_csv = ExportRequest {
+        task_id: None,
         destination_handle: "distinct.csv".into(),
         format: ExportFormat::Csv,
         ..req_trunc

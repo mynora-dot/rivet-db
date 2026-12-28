@@ -12,34 +12,28 @@ pub const DEFAULT_SHIPHUB_APP_ID: &str = "rivet-db";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum ThemePreference {
     System,
+    #[default]
     Light,
     Dark,
 }
 
-impl Default for ThemePreference {
-    fn default() -> Self {
-        Self::Light
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum UiDensity {
+    #[default]
     Standard,
     Compact,
 }
 
-impl Default for UiDensity {
-    fn default() -> Self {
-        Self::Standard
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum GridCopyFormatPref {
+    #[default]
     Tsv,
     Csv,
     Json,
@@ -47,37 +41,23 @@ pub enum GridCopyFormatPref {
     Sql,
 }
 
-impl Default for GridCopyFormatPref {
-    fn default() -> Self {
-        Self::Tsv
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum GridDatetimeFormatPref {
+    #[default]
     Raw,
     Local,
     Utc,
 }
 
-impl Default for GridDatetimeFormatPref {
-    fn default() -> Self {
-        Self::Raw
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum UpdateChannel {
+    #[default]
     Stable,
     Beta,
-}
-
-impl Default for UpdateChannel {
-    fn default() -> Self {
-        Self::Stable
-    }
 }
 
 impl UpdateChannel {
@@ -249,10 +229,7 @@ pub fn validate_shiphub_server_url(raw: &str) -> Result<String, ApiError> {
             "ShipHub 服务地址缺少主机名",
         ));
     }
-    if host.starts_with("169.254.")
-        || host == "metadata.google.internal"
-        || host == "metadata"
-    {
+    if host.starts_with("169.254.") || host == "metadata.google.internal" || host == "metadata" {
         return Err(ApiError::new(
             ErrorCode::Forbidden,
             "ShipHub 服务地址被 SSRF 防护策略拦截",
@@ -367,10 +344,9 @@ impl AppSettingsStore {
         let fallback_id = format!("rivet-{}", Uuid::new_v4());
         settings = settings
             .validate_and_normalize(&fallback_id)
-            .unwrap_or_else(|_| {
-                let mut def = AppSettings::default();
-                def.update_device_id = fallback_id;
-                def
+            .unwrap_or_else(|_| AppSettings {
+                update_device_id: fallback_id,
+                ..Default::default()
             });
 
         if needs_persist {
@@ -409,9 +385,10 @@ impl AppSettingsStore {
     /// so ShipHub beta whitelist / rollout identity remains stable.
     pub fn reset(&self) -> Result<AppSettings, ApiError> {
         let current_device_id = self.inner.lock().unwrap().update_device_id.clone();
-        let mut defaults = AppSettings::default();
-        defaults.update_device_id = current_device_id;
-        self.save(defaults)
+        self.save(AppSettings {
+            update_device_id: current_device_id,
+            ..Default::default()
+        })
     }
 }
 

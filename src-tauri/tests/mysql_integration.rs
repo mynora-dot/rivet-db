@@ -48,11 +48,15 @@ fn mysql_driver_is_object_safe_supports_unsigned_int_and_stable_schema_hash() {
     // MySQL JSON_UNQUOTE / utf8mb4_bin printable UTF-8 bytes decode as Text, while real binary stays Blob
     assert_eq!(
         decode_mysql_binary_or_utf8_text("上海".as_bytes()),
-        ValueEnvelopeV2::Text { text: "上海".into() }
+        ValueEnvelopeV2::Text {
+            text: "上海".into()
+        }
     );
     assert_eq!(
         decode_mysql_binary_or_utf8_text("北京\nline2".as_bytes()),
-        ValueEnvelopeV2::Text { text: "北京\nline2".into() }
+        ValueEnvelopeV2::Text {
+            text: "北京\nline2".into()
+        }
     );
     assert!(matches!(
         decode_mysql_binary_or_utf8_text(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),

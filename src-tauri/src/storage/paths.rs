@@ -286,6 +286,14 @@ impl AtomicTempFile {
         &self.temp_path
     }
 
+    pub(crate) fn flush_for_validation(&mut self) -> Result<(), ApiError> {
+        self.writer
+            .as_mut()
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "writer closed"))?
+            .flush()
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
+    }
+
     pub fn write_all_bytes(&mut self, bytes: &[u8]) -> Result<(), ApiError> {
         let w = self.writer.as_mut().ok_or_else(|| {
             ApiError::new(ErrorCode::Internal, "atomic temp writer already finalized")

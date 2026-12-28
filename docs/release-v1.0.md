@@ -1,10 +1,10 @@
 # Rivet v1.0 发布说明草案（DRAFT — 尚未发布 / 整改中）
 
-> **当前状态**：`BLOCKED / NO-GO`。根据 2026-12-25 对抗审计，当前版本正在进行批次 A/B/C/D 整改，尚未达到 `v1.0.0-rc.1` 发布准出条件（包括：桌面运行时全量命令接线、Windows 原子替换、真实 AEAD 审计、PG/MySQL 物理会话绑定取消，以及真实 PG/MySQL 与 macOS 打包实测）。
+> **当前状态：NO-GO。** 2026-12-28 已完成一轮[生产可靠性整改与本地回归](production-readiness.md)。正式发布仍需在线数据库、系统认证、双平台安装升级及故障恢复验收。以下为能力草案，支持边界以整改记录为准。
 
 - **草案日期**：2026-12-25
 - **技术栈**：Tauri 2 + Rust（`sqlx 0.8.6` / `rusqlite 0.32` / `bigdecimal 0.4.11` / `keyring 3.6.3`）+ React 19 / TypeScript / Zustand 5 / TanStack Table v9 + TanStack Virtual 3
-- **支持平台**：Windows x64（WebView2 + Credential Manager）与 macOS（WKWebView + Keychain）
+- **目标平台（待验收）**：Windows x64（WebView2 + Credential Manager）与 macOS（WKWebView + Keychain）
 
 ## 1. v1.0 核心能力总览
 
@@ -21,13 +21,13 @@
    - **统一脱敏管线**：`DefaultMaskingPolicy` 覆盖 Grid / SQL 结果 / 导出 / 剪贴板 / FK Peek / AI Context / Edit 全部出口，支持 JSON 嵌套 PII 识别；单行查看令牌严格限定 `MaskAction::Grid` + 短 TTL，绝不扩散。
    - **加密审计与凭证分离**：`rivet_meta.db` 采用 `BEGIN IMMEDIATE` + checksum 事务迁移，仅保存 `keyring://` 引用与加密审计密文；日志入库前经 `redact_log_message` 清理密码、Token、邮箱与 SQL 字面量。
 4. **流式导入导出与 DDL Migration Planner**
-   - 字节级 RFC-4180 流式 CSV 导入（BOM / CRLF / 引号逗号 / 转义双引号 / 引号内换行）与四态 `Missing / SqlNull / EmptyString / Value`，`UPSERT` 严格只更新显式列，中途取消整批回滚。
+   - SQLite 字节级 RFC-4180 流式 CSV 导入（BOM / CRLF / 引号逗号 / 转义双引号 / 引号内换行）与四态 `Missing / SqlNull / EmptyString / Value`，`UPSERT` 严格只更新显式列，中途取消整批回滚。
    - 流式原子导出（CSV / JSON / SQL），经 `ScopedExportPath` 防路径穿越、`MaskingPolicy` 脱敏、`AtomicTempFile` 同目录临时文件 `flush + sync_all` 后原子替换，取消/失败自动清理半成品。
    - 三引擎 DDL Migration Planner：同引擎方言转义与 dry-run 锁影响提示，`DROP` 默认注释并要求表名二次确认，跨引擎强制 `executable = false` 纯差异报告。
 
 ## 2. 发布前打包与签名清单（macOS / Windows）
 
-- **CI 闸门**：见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（`windows-latest` + `macos-latest` 双矩阵，无真实数据库时在线 PG/MySQL 测试显式 `[SKIPPED]`，其余全绿）。
+- **CI 闸门**：见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)。Windows / macOS 执行静态检查与基础测试，另设 Linux 真实数据库作业，缺少服务或检测到 `[SKIPPED]` 均失败。
 - **macOS 发布**：配置 Developer ID Application 证书与 `APPLE_ID` / `APPLE_TEAM_ID` / App-Specific Password 执行签名与 Notarization，构建 `.dmg` / `.app`。
 - **Windows 发布**：配置 EV/OV 代码签名证书（Authenticode）构建 MSI / NSIS 安装包，验证 WebView2 运行时与 Windows Credential Manager 交互。
 - **零敏感产物检查**：发布包与 Git 仓库严禁包含 `.env`、`*.db`/`*.sqlite*`、私钥/证书、临时构建目录（`target/`、`dist/`、`gen/schemas/`）。
@@ -79,10 +79,10 @@
 
 ## 4. P1 运维闭环整改记录（首轮已实现 — 待在线 PG/MySQL 实库复测）
 
-- **P1-A 逻辑备份与安全事务恢复**：新增 `backup_start`、`restore_preview`、`restore_execute`，打通受控 `ScopedFileRegistry` + `AtomicTempFile` 逻辑 SQL 备份（SQLite / PostgreSQL / MySQL 三引擎均已升级为逐行流式写盘，默认 `Masked` 脱敏、`UnmaskedAuthorized` 需 `WriteCapability`、无损保留 `BIGINT`/`DECIMAL`、支持取消与 AEAD 审计）与单事务原子恢复（Rust `DefaultSqlGuard` 预检、破坏性语句目标名确认、PROD `WriteCapability`、任一语句报错自动全量 `ROLLBACK`）。
+- **P1-A 逻辑备份与恢复**：SQLite 提供表结构和数据脚本；PostgreSQL / MySQL 仅提供表数据快照。上限 64 MiB、25 万条 SQL，发布文件前复用恢复解析器预检。MySQL 恢复仅接受 INSERT / UPDATE / DELETE，使用方须另行确认相关表支持事务。脱敏副本不保留原值，不可作为灾备。
 - **P1-B AEAD 审计日志浏览器、合规报告导出与自定义 PII 脱敏规则**：新增 `audit_list` / `audit_detail` / `audit_export`（支持多维筛选、Rust 端 ChaCha20-Poly1305 标签与 `key_ref` AAD 实时防篡改验签、紧凑 JSON 脱敏预览以及经单次 `ScopedExportPath` 原子导出的 CSV/JSON 合规报告）以及 `pii_rule_list` / `pii_rule_save` / `pii_rule_delete`（持久化至 `rivet_meta.db::pii_rules` 并实时同步到 `DefaultMaskingPolicy`，且不可降级内置 `Secret`/`Token` 检测）。
 - **P1-C 活动监控、会话取消与工作区持久化**：新增 `activity_snapshot` / `activity_cancel_session`（实时观测本地流式任务、传输/备份任务、未提交显式事务、SQLite 存储 PRAGMA 遥测与 PG `pg_stat_activity` / MySQL `processlist` 阻塞会话，支持安全取消与 `control_pool` `Kill Query`）；新增 [OpsWorkbench.tsx](file:///d:/project/github-project/rivet-db/src/ops/OpsWorkbench.tsx) 统一运维入口及无敏感信息的标签页工作区持久化恢复。
-- **P1-D 跨表/跨连接数据迁移与同步 + 可视化列映射 + 已保存查询文件夹树**：新增 `data_diff_preview` / `data_sync_execute`，支持同库或跨库（SQLite / PG / MySQL）基于 `ValueEnvelopeV2` 的无损数据差异预览（样本经 `DefaultMaskingPolicy` 脱敏）、可视化源列→目标列映射编辑器（自动同名匹配 + 跨列名重映射 + 重复目标列拦阻）与 `MigrateAppend` / `UpsertSync` / `FullMirror` 单事务原子同步（强制 PROD 源/目标 `WriteCapability`、跨环境脱敏保护与破坏性表名二次确认）；升级侧边栏已保存查询面板支持搜索、Pin 置顶与可折叠文件夹树。
+- **P1-D 数据同步**：`data_diff_preview` / `data_sync_execute` 支持列映射、脱敏样本及 `MigrateAppend` / `UpsertSync` / `FullMirror`。任一表超过比对上限（最多 50,000 行）时仅供预览。执行时重新比对并校验 `revision`，在目标端事务中写入。跨库不提供分布式事务，执行期间需避免并发修改。
 
 ## 5. 后续扩展（M4 路线图）
 

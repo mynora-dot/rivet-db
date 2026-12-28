@@ -1,0 +1,802 @@
+/* ============================================================================
+ * Navicat 17 Docked Right-Side Multi-Turn AI SQL Assistant
+ * - Edge-to-edge native right panel (zero modal backdrop blocking SQL editor)
+ * - Clean single-border controls (zero double-ring pills)
+ * - Compact Schema-Only privacy lock badge in composer footer
+ * - Syntax-highlighted SQL cards with SQL Guard status & prompt audit
+ * ============================================================================ */
+
+.rv-ai-dock {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+/* ---- 34px Compact Model Switcher Sub-Header ---- */
+.rv-ai-dock-subbar {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 10px 0 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.rv-ai-model-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rv-ai-sparkle-icon {
+  color: var(--nv-icon-ai);
+  flex-shrink: 0;
+}
+
+.rv-ai-model-select {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.rv-ai-model-select:hover:not(:disabled) {
+  border-color: var(--border-default);
+  background: var(--bg-surface);
+}
+
+.rv-ai-model-select:focus {
+  border-color: var(--accent);
+  background: var(--bg-input);
+  box-shadow: var(--focus-ring);
+}
+
+.rv-ai-model-static {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.rv-ai-dock-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* ---- Inline Notices (Disconnected / Disabled) ---- */
+.rv-ai-notice {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.rv-ai-notice.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.rv-ai-notice-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  line-height: 1.4;
+}
+
+.rv-ai-notice-row svg {
+  flex-shrink: 0;
+}
+
+.rv-ai-mini-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+/* ---- Conversation Stream ---- */
+.rv-ai-stream {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Empty State with Contextual Quick Starters */
+.rv-ai-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 16px;
+  padding: 8px 2px;
+}
+
+.rv-ai-empty-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+}
+
+.rv-ai-empty-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--nv-icon-ai) 13%, var(--bg-panel));
+  border: 1px solid color-mix(in srgb, var(--nv-icon-ai) 32%, var(--border-default));
+  color: var(--nv-icon-ai);
+  display: inline-grid;
+  place-items: center;
+}
+
+.rv-ai-empty-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.rv-ai-empty-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  max-width: 280px;
+}
+
+.rv-ai-empty-sub strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.rv-ai-starter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.rv-ai-starter-card {
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.rv-ai-starter-card:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+
+.rv-ai-starter-card.is-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.rv-ai-starter-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rv-ai-starter-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.rv-ai-starter-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+/* ---- Multi-Turn Thread Items ---- */
+.rv-ai-turns {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rv-ai-turn-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rv-ai-user-msg {
+  align-self: flex-end;
+  max-width: 92%;
+  padding: 8px 11px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rv-ai-user-text {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rv-ai-user-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--accent-text);
+  opacity: 0.88;
+}
+
+.rv-ai-meta-tag {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.rv-ai-meta-tag.is-err {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.rv-ai-assistant-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rv-ai-assistant-msg.is-loading {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.rv-ai-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+  animation: rvAiPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes rvAiPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
+.rv-ai-assistant-msg.is-error {
+  padding: 9px 11px;
+  border-radius: 6px;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
+  gap: 4px;
+}
+
+.rv-ai-error-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.rv-ai-error-body {
+  font-size: 11px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.rv-ai-explain {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.rv-ai-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rv-ai-warning-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.rv-ai-warning-item svg {
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
+/* ---- Syntax-Highlighted SQL Result Card ---- */
+.rv-ai-sql-card {
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-input);
+}
+
+.rv-ai-sql-card-bar {
+  height: 30px;
+  padding: 0 8px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rv-ai-guard-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.rv-ai-guard-pill.is-safe {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.rv-ai-guard-pill.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.rv-ai-guard-pill.is-blocked {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.rv-ai-sql-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.rv-ai-card-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-ai-card-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.rv-ai-card-btn.is-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.rv-ai-card-btn.is-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.rv-ai-sql-pre {
+  margin: 0;
+  padding: 10px 11px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  overflow-x: auto;
+  max-height: 260px;
+}
+
+.rv-ai-tok-kw {
+  color: var(--sql-keyword);
+  font-weight: 600;
+}
+
+.rv-ai-tok-str {
+  color: var(--sql-string);
+}
+
+.rv-ai-tok-num {
+  color: var(--sql-number);
+}
+
+.rv-ai-tok-comment {
+  color: var(--sql-comment);
+  font-style: italic;
+}
+
+.rv-ai-sql-card-foot {
+  height: 26px;
+  padding: 0 9px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.rv-ai-audit-toggle {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--accent-text);
+  font-family: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rv-ai-audit-toggle:hover {
+  text-decoration: underline;
+}
+
+.rv-ai-audit-box {
+  padding: 8px 9px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rv-ai-audit-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.rv-ai-audit-pre {
+  margin: 0;
+  padding: 7px 8px;
+  border-radius: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  max-height: 130px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Follow-up Quick Refinement Chips */
+.rv-ai-followups {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rv-ai-followup-pill {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--dur-fast) ease, color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.rv-ai-followup-pill:hover {
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+/* ---- Bottom Docked Composer ---- */
+.rv-ai-composer-dock {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border-default);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+/* Inline Table Scope Popover */
+.rv-ai-table-popover {
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.rv-ai-table-pop-head {
+  height: 28px;
+  padding: 0 8px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.rv-ai-table-pop-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rv-ai-table-pop-search {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.rv-ai-table-pop-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+
+.rv-ai-table-pop-list {
+  max-height: 136px;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rv-ai-table-pop-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.rv-ai-table-pop-row:hover {
+  background: var(--bg-hover);
+}
+
+.rv-ai-table-pop-row input {
+  margin: 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+/* Context Chips Strip */
+.rv-ai-ctx-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rv-ai-ctx-chip {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.rv-ai-ctx-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.rv-ai-ctx-chip.is-open,
+.rv-ai-ctx-chip.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.rv-ai-ctx-chip.is-err.is-active {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.rv-ai-ctx-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Single-Border Unified Composer Input */
+.rv-ai-input-box {
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  background: var(--bg-input);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.rv-ai-input-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.rv-ai-textarea {
+  width: 100%;
+  min-height: 52px;
+  max-height: 116px;
+  padding: 8px 10px 4px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.rv-ai-textarea::placeholder {
+  color: var(--text-muted);
+}
+
+.rv-ai-input-foot {
+  padding: 5px 8px 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rv-ai-privacy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  cursor: help;
+  user-select: none;
+}
+
+.rv-ai-privacy-badge svg {
+  color: var(--ok-text);
+  flex-shrink: 0;
+}
+
+.rv-ai-send-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* Active state for Topbar AI Utility Pill & 4th Inspector Tab */
+.rv-nv-util-pill.is-ai.is-active {
+  background: color-mix(in srgb, var(--nv-icon-ai) 16%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--nv-icon-ai) 52%, var(--border-default));
+  color: var(--text-primary);
+}
+
+.rv-inspector-tab-btn.is-ai-tab {
+  color: var(--nv-icon-ai);
+}
+
+.rv-inspector-tab-btn.is-ai-tab.is-active {
+  color: var(--nv-icon-ai);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rv-ai-pulse-dot {
+    animation: none;
+  }
+}

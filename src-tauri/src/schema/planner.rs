@@ -261,10 +261,7 @@ fn validate_index_draft(idx: &IndexDraft, desired_cols: &HashSet<String>) -> Res
         if !desired_cols.contains(&col.to_ascii_lowercase()) {
             return Err(ApiError::new(
                 ErrorCode::MigrationInvalid,
-                format!(
-                    "index '{}' references unknown column '{}'",
-                    idx.name, col
-                ),
+                format!("index '{}' references unknown column '{}'", idx.name, col),
             ));
         }
     }
@@ -433,7 +430,11 @@ pub fn build_draft_diff_summary(draft: &SchemaDraft) -> Vec<String> {
         .collect();
     for chk in &draft.desired_checks {
         match ex_chk.get(&chk.name.to_ascii_lowercase()) {
-            None => lines.push(format!("+ ADD CHECK {} ({})", chk.name, chk.expression.trim())),
+            None => lines.push(format!(
+                "+ ADD CHECK {} ({})",
+                chk.name,
+                chk.expression.trim()
+            )),
             Some(prev) if *prev != chk => lines.push(format!(
                 "~ MODIFY CHECK {} ({})",
                 chk.name,

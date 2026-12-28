@@ -19,7 +19,9 @@ use crate::security::sql_guard::{
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
-use sqlx::mysql::{MySql, MySqlConnectOptions, MySqlConnection, MySqlPoolOptions, MySqlRow, MySqlSslMode};
+use sqlx::mysql::{
+    MySql, MySqlConnectOptions, MySqlConnection, MySqlPoolOptions, MySqlRow, MySqlSslMode,
+};
 use sqlx::pool::PoolConnection;
 use sqlx::{Column, Connection as SqlxConnection, MySqlPool, Row, Type, TypeInfo, ValueRef};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -499,10 +501,9 @@ impl MysqlDriver {
         match kind {
             SchemaObjectKind::Table => {
                 let tables = collect_mysql_tables(&pool).await?;
-                let tbl = tables
-                    .into_iter()
-                    .find(|t| t.name == name)
-                    .ok_or_else(|| DriverError::InvalidRequest(format!("table '{name}' not found")))?;
+                let tbl = tables.into_iter().find(|t| t.name == name).ok_or_else(|| {
+                    DriverError::InvalidRequest(format!("table '{name}' not found"))
+                })?;
                 let show_sql = format!("SHOW CREATE TABLE {}", q(&tbl.name));
                 let ddl = sqlx::query(&show_sql)
                     .fetch_optional(&pool)
@@ -528,10 +529,9 @@ impl MysqlDriver {
             }
             SchemaObjectKind::View => {
                 let views = collect_mysql_views(&pool).await?;
-                let v = views
-                    .into_iter()
-                    .find(|v| v.name == name)
-                    .ok_or_else(|| DriverError::InvalidRequest(format!("view '{name}' not found")))?;
+                let v = views.into_iter().find(|v| v.name == name).ok_or_else(|| {
+                    DriverError::InvalidRequest(format!("view '{name}' not found"))
+                })?;
                 let show_sql = format!("SHOW CREATE VIEW {}", q(&v.name));
                 let ddl = sqlx::query(&show_sql)
                     .fetch_optional(&pool)
@@ -564,7 +564,9 @@ impl MysqlDriver {
                         i.name == name
                             && table_name.is_none_or(|t| t.is_empty() || i.table_name == t)
                     })
-                    .ok_or_else(|| DriverError::InvalidRequest(format!("index '{name}' not found")))?;
+                    .ok_or_else(|| {
+                        DriverError::InvalidRequest(format!("index '{name}' not found"))
+                    })?;
                 let cols = idx
                     .columns
                     .iter()
@@ -572,7 +574,10 @@ impl MysqlDriver {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let ddl = if idx.is_primary {
-                    format!("ALTER TABLE {} ADD PRIMARY KEY ({cols});", q(&idx.table_name))
+                    format!(
+                        "ALTER TABLE {} ADD PRIMARY KEY ({cols});",
+                        q(&idx.table_name)
+                    )
                 } else {
                     let uniq = if idx.unique { "UNIQUE " } else { "" };
                     format!(
@@ -852,10 +857,18 @@ async fn collect_mysql_views(pool: &MySqlPool) -> Result<Vec<ViewMeta>, DriverEr
 
     let mut cols_by_view: HashMap<(String, String), Vec<ColumnMeta>> = HashMap::new();
     for crow in col_rows {
-        let Ok(schema) = mysql_text(&crow, 0) else { continue };
-        let Ok(table) = mysql_text(&crow, 1) else { continue };
-        let Ok(col_name) = mysql_text(&crow, 2) else { continue };
-        let Ok(data_type) = mysql_text(&crow, 3) else { continue };
+        let Ok(schema) = mysql_text(&crow, 0) else {
+            continue;
+        };
+        let Ok(table) = mysql_text(&crow, 1) else {
+            continue;
+        };
+        let Ok(col_name) = mysql_text(&crow, 2) else {
+            continue;
+        };
+        let Ok(data_type) = mysql_text(&crow, 3) else {
+            continue;
+        };
         let nullable: bool = crow.try_get::<i64, _>(4).map(|n| n != 0).unwrap_or(true);
         cols_by_view
             .entry((schema, table))
@@ -981,9 +994,15 @@ async fn collect_mysql_routines(pool: &MySqlPool) -> Result<Vec<RoutineMeta>, Dr
 
     let mut params_by_routine: HashMap<(String, String, String), Vec<String>> = HashMap::new();
     for prow in param_rows {
-        let Ok(schema) = mysql_text(&prow, 0) else { continue };
-        let Ok(name) = mysql_text(&prow, 1) else { continue };
-        let rtype = mysql_optional_text(&prow, 2).unwrap_or_default().to_uppercase();
+        let Ok(schema) = mysql_text(&prow, 0) else {
+            continue;
+        };
+        let Ok(name) = mysql_text(&prow, 1) else {
+            continue;
+        };
+        let rtype = mysql_optional_text(&prow, 2)
+            .unwrap_or_default()
+            .to_uppercase();
         let mode = mysql_optional_text(&prow, 3).unwrap_or_default();
         let pname = mysql_optional_text(&prow, 4).unwrap_or_default();
         let dtype = mysql_optional_text(&prow, 5).unwrap_or_default();
@@ -1068,9 +1087,21 @@ impl RivetDriver for MysqlDriver {
 
     fn connect(&self, cfg: DriverConnectionConfig) -> DriverFuture<'_, ConnectionLease> {
         Box::pin(async move {
-            let has_custom_tls = cfg.tls.ca_cert_path.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || cfg.tls.client_cert_path.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || cfg.tls.client_key_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+            let has_custom_tls = cfg
+                .tls
+                .ca_cert_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || cfg
+                    .tls
+                    .client_cert_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || cfg
+                    .tls
+                    .client_key_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
                 || cfg.resolved_secrets.tls_client_key_pem.is_some()
                 || matches!(cfg.tls.mode, TlsMode::VerifyCa | TlsMode::VerifyFull);
             let needs_tunnel = cfg.ssh.enabled || cfg.proxy.enabled;

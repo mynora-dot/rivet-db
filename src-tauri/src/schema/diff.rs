@@ -484,49 +484,51 @@ pub fn diff_schema_snapshots(
     let mut removed_objects = 0usize;
     let mut modified_objects = 0usize;
 
-    let mut compare_named_objects = |kind: SchemaObjectKind,
-                                     src_items: BTreeMap<String, (Option<String>, String, String)>,
-                                     tgt_items: BTreeMap<String, (Option<String>, String, String)>| {
-        let all_keys: BTreeSet<String> = src_items.keys().chain(tgt_items.keys()).cloned().collect();
-        for k in all_keys {
-            match (src_items.get(&k), tgt_items.get(&k)) {
-                (Some((sc, name, def)), None) => {
-                    added_objects += 1;
-                    object_diffs.push(ObjectDiffEntry {
-                        kind,
-                        schema: sc.clone(),
-                        name: name.clone(),
-                        diff_kind: TableDiffKind::Added,
-                        source_detail: Some(def.clone()),
-                        target_detail: None,
-                    });
+    let mut compare_named_objects =
+        |kind: SchemaObjectKind,
+         src_items: BTreeMap<String, (Option<String>, String, String)>,
+         tgt_items: BTreeMap<String, (Option<String>, String, String)>| {
+            let all_keys: BTreeSet<String> =
+                src_items.keys().chain(tgt_items.keys()).cloned().collect();
+            for k in all_keys {
+                match (src_items.get(&k), tgt_items.get(&k)) {
+                    (Some((sc, name, def)), None) => {
+                        added_objects += 1;
+                        object_diffs.push(ObjectDiffEntry {
+                            kind,
+                            schema: sc.clone(),
+                            name: name.clone(),
+                            diff_kind: TableDiffKind::Added,
+                            source_detail: Some(def.clone()),
+                            target_detail: None,
+                        });
+                    }
+                    (None, Some((sc, name, def))) => {
+                        removed_objects += 1;
+                        object_diffs.push(ObjectDiffEntry {
+                            kind,
+                            schema: sc.clone(),
+                            name: name.clone(),
+                            diff_kind: TableDiffKind::Removed,
+                            source_detail: None,
+                            target_detail: Some(def.clone()),
+                        });
+                    }
+                    (Some((sc, name, sdef)), Some((_, _, tdef))) if sdef.trim() != tdef.trim() => {
+                        modified_objects += 1;
+                        object_diffs.push(ObjectDiffEntry {
+                            kind,
+                            schema: sc.clone(),
+                            name: name.clone(),
+                            diff_kind: TableDiffKind::Modified,
+                            source_detail: Some(sdef.clone()),
+                            target_detail: Some(tdef.clone()),
+                        });
+                    }
+                    _ => {}
                 }
-                (None, Some((sc, name, def))) => {
-                    removed_objects += 1;
-                    object_diffs.push(ObjectDiffEntry {
-                        kind,
-                        schema: sc.clone(),
-                        name: name.clone(),
-                        diff_kind: TableDiffKind::Removed,
-                        source_detail: None,
-                        target_detail: Some(def.clone()),
-                    });
-                }
-                (Some((sc, name, sdef)), Some((_, _, tdef))) if sdef.trim() != tdef.trim() => {
-                    modified_objects += 1;
-                    object_diffs.push(ObjectDiffEntry {
-                        kind,
-                        schema: sc.clone(),
-                        name: name.clone(),
-                        diff_kind: TableDiffKind::Modified,
-                        source_detail: Some(sdef.clone()),
-                        target_detail: Some(tdef.clone()),
-                    });
-                }
-                _ => {}
             }
-        }
-    };
+        };
 
     compare_named_objects(
         SchemaObjectKind::View,

@@ -22,12 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 
-fn register_sqlite(
-    registry: &ConnectionRegistry,
-    conn_id: &str,
-    db_path: &Path,
-    env: Environment,
-) {
+fn register_sqlite(registry: &ConnectionRegistry, conn_id: &str, db_path: &Path, env: Environment) {
     let drv = SqliteDriver::new();
     drv.register_local_path(conn_id, db_path.to_path_buf());
     registry
@@ -47,8 +42,8 @@ fn register_sqlite(
 }
 
 #[tokio::test]
-async fn p1_cross_connection_data_diff_and_sync_enforce_precision_masking_prod_and_mirror_confirmation()
-{
+async fn p1_cross_connection_data_diff_and_sync_enforce_precision_masking_prod_and_mirror_confirmation(
+) {
     let dir = tempdir().unwrap();
     let prod_db = dir.path().join("prod_source.db");
     let dev_db = dir.path().join("dev_target.db");
@@ -155,6 +150,8 @@ async fn p1_cross_connection_data_diff_and_sync_enforce_precision_masking_prod_a
         &audit,
         &transfers,
         DataSyncExecuteRequest {
+            task_id: None,
+            revision: preview.revision.clone(),
             source_conn_id: "conn-prod".into(),
             source_generation: 1,
             source_table: QualifiedName {
@@ -192,6 +189,8 @@ async fn p1_cross_connection_data_diff_and_sync_enforce_precision_masking_prod_a
         &audit,
         &transfers,
         DataSyncExecuteRequest {
+            task_id: None,
+            revision: preview.revision.clone(),
             source_conn_id: "conn-prod".into(),
             source_generation: 1,
             source_table: QualifiedName {
@@ -221,40 +220,92 @@ async fn p1_cross_connection_data_diff_and_sync_enforce_precision_masking_prod_a
     assert_eq!(err_confirm.code, ErrorCode::SqlWriteBlocked);
 
     // 4. Execute FullMirror PROD -> DEV in Masked mode with exact confirmation -> succeeds atomically!
-    let sync_ok = execute_data_sync_with_stores(
-        "main",
-        &registry,
-        &capabilities,
-        &masking,
-        &audit,
-        &transfers,
-        DataSyncExecuteRequest {
-            source_conn_id: "conn-prod".into(),
-            source_generation: 1,
-            source_table: QualifiedName {
-                schema: Some("main".into()),
-                name: "accounts".into(),
-            },
-            target_conn_id: "conn-dev".into(),
-            target_generation: 1,
-            target_table: QualifiedName {
-                schema: Some("main".into()),
-                name: "accounts".into(),
-            },
-            owner_id: "ops-tab".into(),
-            mode: DataSyncMode::FullMirror,
-            key_columns: vec![],
-            column_mappings: vec![],
-            truncate_target_first: false,
-            mask_mode: ExportMaskMode::Masked,
-            source_write_capability: None,
-            target_write_capability: None,
-            confirmed_target_name: Some("accounts".into()),
-            max_rows: None,
+    let mirror = DataSyncExecuteRequest {
+        task_id: None,
+        revision: preview.revision.clone(),
+        source_conn_id: "conn-prod".into(),
+        source_generation: 1,
+        source_table: QualifiedName {
+            schema: Some("main".into()),
+            name: "accounts".into(),
         },
-    )
-    .await
-    .expect("confirmed Masked FullMirror PROD->DEV should succeed");
+        target_conn_id: "conn-dev".into(),
+        target_generation: 1,
+        target_table: QualifiedName {
+            schema: Some("main".into()),
+            name: "accounts".into(),
+        },
+        owner_id: "ops-tab".into(),
+        mode: DataSyncMode::FullMirror,
+        key_columns: vec![],
+        column_mappings: vec![],
+        truncate_target_first: false,
+        mask_mode: ExportMaskMode::Masked,
+        source_write_capability: None,
+        target_write_capability: None,
+        confirmed_target_name: Some("accounts".into()),
+        max_rows: None,
+    };
+    let sync = |request| {
+        execute_data_sync_with_stores(
+            "main",
+            &registry,
+            &capabilities,
+            &masking,
+            &audit,
+            &transfers,
+            request,
+        )
+    };
+    // A confirmed mirror still must not use a partial or ambiguous comparison.
+    for (limit, keys, truncate) in [
+        (Some(1), vec![], true),
+        (Some(1), vec![], false),
+        (None, vec!["api_token".into()], true),
+    ] {
+        if !keys.is_empty() {
+            rusqlite::Connection::open(&prod_db)
+                .unwrap()
+                .execute("UPDATE accounts SET api_token='sk-prod-111' WHERE id=2", [])
+                .unwrap();
+        }
+        let err = sync(DataSyncExecuteRequest {
+            max_rows: limit,
+            key_columns: keys,
+            truncate_target_first: truncate,
+            ..mirror.clone()
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(transfers.list_active(None).is_empty());
+        let ids: String = rusqlite::Connection::open(&dev_db)
+            .unwrap()
+            .query_row(
+                "SELECT group_concat(id) FROM (SELECT id FROM accounts ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ids, "1,3");
+    }
+    rusqlite::Connection::open(&prod_db)
+        .unwrap()
+        .execute("UPDATE accounts SET api_token='sk-prod-222' WHERE id=2", [])
+        .unwrap();
+    // Same row count and keys, but one value changed since the preview.
+    let db = rusqlite::Connection::open(&prod_db).unwrap();
+    db.execute("UPDATE accounts SET balance='502.00' WHERE id=2", [])
+        .unwrap();
+    assert_eq!(
+        sync(mirror.clone()).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    db.execute("UPDATE accounts SET balance='500.00' WHERE id=2", [])
+        .unwrap();
+    let sync_ok = sync(mirror)
+        .await
+        .expect("confirmed Masked FullMirror PROD->DEV should succeed");
 
     assert!(!sync_ok.cancelled);
     assert_eq!(sync_ok.inserted, 1);
@@ -286,6 +337,31 @@ async fn p1_cross_connection_data_diff_and_sync_enforce_precision_masking_prod_a
     assert_eq!(tok1, "[MASKED_SECRET]");
 
     // 5. Reverse direction (DEV -> PROD) MUST be blocked without target WriteCapability, then succeed with it
+    let reverse = preview_data_diff_with_stores(
+        &registry,
+        &masking,
+        DataDiffPreviewRequest {
+            source_conn_id: "conn-dev".into(),
+            source_generation: 1,
+            source_table: QualifiedName {
+                schema: Some("main".into()),
+                name: "accounts".into(),
+            },
+            target_conn_id: "conn-prod".into(),
+            target_generation: 1,
+            target_table: QualifiedName {
+                schema: Some("main".into()),
+                name: "accounts".into(),
+            },
+            owner_id: "ops-tab".into(),
+            key_columns: vec![],
+            column_mappings: vec![],
+            max_rows: None,
+            sample_limit: None,
+        },
+    )
+    .await
+    .unwrap();
     let err_prod_target = execute_data_sync_with_stores(
         "main",
         &registry,
@@ -294,6 +370,8 @@ async fn p1_cross_connection_data_diff_and_sync_enforce_precision_masking_prod_a
         &audit,
         &transfers,
         DataSyncExecuteRequest {
+            task_id: None,
+            revision: reverse.revision.clone(),
             source_conn_id: "conn-dev".into(),
             source_generation: 1,
             source_table: QualifiedName {
@@ -348,6 +426,8 @@ async fn p1_cross_connection_data_diff_and_sync_enforce_precision_masking_prod_a
         &audit,
         &transfers,
         DataSyncExecuteRequest {
+            task_id: None,
+            revision: reverse.revision.clone(),
             source_conn_id: "conn-dev".into(),
             source_generation: 1,
             source_table: QualifiedName {
@@ -466,6 +546,8 @@ async fn p1_data_sync_supports_explicit_cross_column_name_mappings() {
         &audit,
         &transfers,
         DataSyncExecuteRequest {
+            task_id: None,
+            revision: diff.revision.clone(),
             source_conn_id: "remap-dev".into(),
             source_generation: 1,
             source_table: QualifiedName {

@@ -28,16 +28,12 @@ pub enum AiProvider {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum AiInlineCompletionMode {
     Off,
+    #[default]
     Manual,
     Auto,
-}
-
-impl Default for AiInlineCompletionMode {
-    fn default() -> Self {
-        Self::Manual
-    }
 }
 
 fn default_timeout_seconds() -> u64 {
@@ -426,7 +422,11 @@ impl AiConfigStore {
                         .is_ok()
                 });
                 if !parsed.profiles.is_empty() {
-                    if !parsed.profiles.iter().any(|p| p.id == parsed.active_profile_id) {
+                    if !parsed
+                        .profiles
+                        .iter()
+                        .any(|p| p.id == parsed.active_profile_id)
+                    {
                         parsed.active_profile_id = parsed.profiles[0].id.clone();
                     }
                     state = parsed;
@@ -524,7 +524,11 @@ impl AiConfigStore {
             None => next_state.active_profile_id.clone(),
         };
 
-        let existing = next_state.profiles.iter().find(|p| p.id == target_id).cloned();
+        let existing = next_state
+            .profiles
+            .iter()
+            .find(|p| p.id == target_id)
+            .cloned();
         let allow_insecure_tls = req
             .allow_insecure_tls
             .or_else(|| existing.as_ref().map(|e| e.allow_insecure_tls))
@@ -548,11 +552,10 @@ impl AiConfigStore {
             default_temperature()
         };
 
-        let _host =
-            validate_ai_endpoint_with_options(req.provider, &endpoint, allow_private_http)?;
+        let _host = validate_ai_endpoint_with_options(req.provider, &endpoint, allow_private_http)?;
 
-        let cref = CredentialRef::new(CredentialKind::AiApiKey, &target_id)
-            .map_err(ApiError::from)?;
+        let cref =
+            CredentialRef::new(CredentialKind::AiApiKey, &target_id).map_err(ApiError::from)?;
 
         if req.clear_api_key {
             let _ = credentials.delete(CredentialKind::AiApiKey, &cref);
@@ -731,7 +734,10 @@ pub fn validate_ai_endpoint_with_options(
         ));
     }
 
-    let is_loopback = matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    let is_loopback = matches!(
+        host_only.as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    );
 
     match provider {
         AiProvider::Ollama => {
@@ -871,6 +877,7 @@ fn format_reqwest_error(err: &reqwest::Error, endpoint: &str, allow_insecure_tls
 }
 
 /// Calls a real OpenAI-compatible `/chat/completions` endpoint via `reqwest` (rustls).
+#[allow(clippy::too_many_arguments)]
 pub async fn call_openai_compatible_chat(
     endpoint_url: &str,
     model: &str,
@@ -1113,7 +1120,11 @@ pub async fn fetch_provider_models(
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                    .filter_map(|item| {
+                        item.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(str::to_string)
+                    })
                     .collect()
             })
             .unwrap_or_default(),
@@ -1177,7 +1188,10 @@ pub async fn probe_ai_connection(
     {
         Ok(list) => {
             let model_found = !model.trim().is_empty()
-                && list.models.iter().any(|m| m.eq_ignore_ascii_case(model.trim()));
+                && list
+                    .models
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(model.trim()));
             let detail = if list.models.is_empty() {
                 "连接成功（服务端未返回模型列表，请确认模型名准确）".to_string()
             } else if model_found {
@@ -1207,8 +1221,9 @@ pub async fn probe_ai_connection(
             // Some custom OpenAI gateways disable GET /models; fallback to minimal chat probe
             if provider == AiProvider::OpenAiCompatible {
                 let key = api_key.unwrap_or("");
-                if !key.trim().is_empty() && !model.trim().is_empty() {
-                    if call_openai_compatible_chat(
+                if !key.trim().is_empty()
+                    && !model.trim().is_empty()
+                    && call_openai_compatible_chat(
                         endpoint_url,
                         model.trim(),
                         key,
@@ -1221,20 +1236,19 @@ pub async fn probe_ai_connection(
                     )
                     .await
                     .is_ok()
-                    {
-                        return Ok(AiTestConnectionResponse {
-                            ok: true,
-                            provider,
-                            endpoint_host: host,
-                            latency_ms: started.elapsed().as_millis() as u64,
-                            status_code: Some(200),
-                            message: format!(
-                                "连接成功！模型「{}」对话探针响应正常（/models 未开放）",
-                                model.trim()
-                            ),
-                            models: vec![],
-                        });
-                    }
+                {
+                    return Ok(AiTestConnectionResponse {
+                        ok: true,
+                        provider,
+                        endpoint_host: host,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        status_code: Some(200),
+                        message: format!(
+                            "连接成功！模型「{}」对话探针响应正常（/models 未开放）",
+                            model.trim()
+                        ),
+                        models: vec![],
+                    });
                 }
             }
             Ok(AiTestConnectionResponse {
@@ -1448,8 +1462,17 @@ pub fn synthesize_offline_inline_completion(
     let upper = trimmed.to_ascii_uppercase();
     if upper.ends_with("SELECT") {
         if let Some(tbl) = snapshot.tables.first() {
-            let cols: Vec<&str> = tbl.columns.iter().take(5).map(|c| c.name.as_str()).collect();
-            let proj = if cols.is_empty() { "*".to_string() } else { cols.join(", ") };
+            let cols: Vec<&str> = tbl
+                .columns
+                .iter()
+                .take(5)
+                .map(|c| c.name.as_str())
+                .collect();
+            let proj = if cols.is_empty() {
+                "*".to_string()
+            } else {
+                cols.join(", ")
+            };
             return format!(" {proj}\nFROM {}\nLIMIT 100;", tbl.name);
         }
     }

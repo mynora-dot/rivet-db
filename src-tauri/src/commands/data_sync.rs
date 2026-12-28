@@ -1,3 +1,4 @@
+use super::write_outcome::{self, RemoteTx};
 use crate::api::protocol_v1::{ApiError, ErrorCode, ValueEnvelopeV2};
 use crate::api::transfer::ExportMaskMode;
 use crate::commands::transfer::{quote_ident_for_engine, TransferTaskRegistry};
@@ -83,6 +84,7 @@ pub struct DataDiffPreviewRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataDiffPreviewResponse {
+    pub revision: String,
     pub source_engine: EngineKind,
     pub target_engine: EngineKind,
     pub key_columns: Vec<String>,
@@ -121,6 +123,9 @@ fn default_mask_mode() -> ExportMaskMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataSyncExecuteRequest {
+    pub revision: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub source_conn_id: String,
     pub source_generation: u64,
     pub source_table: QualifiedName,
@@ -293,7 +298,9 @@ async fn load_table_rows(
         EngineDriver::Sqlite(_) => {
             let db_path = driver.sqlite_db_path(lease).map_err(ApiError::from)?;
             let cols_owned = selected_columns.to_vec();
-            let cancel_copy = cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false);
+            let cancel_copy = cancel_flag
+                .map(|f| f.load(Ordering::SeqCst))
+                .unwrap_or(false);
             if cancel_copy {
                 return Ok(LoadedTableRows {
                     columns: Vec::new(),
@@ -327,7 +334,10 @@ async fn load_table_rows(
                 .await
                 .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?
             {
-                if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                if cancel_flag
+                    .map(|f| f.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+                {
                     break;
                 }
                 if rows.len() >= max_rows {
@@ -392,7 +402,10 @@ async fn load_table_rows(
                 .await
                 .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?
             {
-                if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                if cancel_flag
+                    .map(|f| f.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+                {
                     break;
                 }
                 if rows.len() >= max_rows {
@@ -448,7 +461,8 @@ fn load_sqlite_rows_blocking(
 ) -> Result<LoadedTableRows, ApiError> {
     let conn = open_readonly_worker_conn(db_path)
         .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-    let decl_by_col = crate::drivers::sqlite::collect_sqlite_declared_types_for_sql(&conn, select_sql);
+    let decl_by_col =
+        crate::drivers::sqlite::collect_sqlite_declared_types_for_sql(&conn, select_sql);
     let mut stmt = conn
         .prepare(select_sql)
         .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
@@ -458,7 +472,12 @@ fn load_sqlite_rows_blocking(
             let name = stmt
                 .column_name(idx)
                 .map(str::to_string)
-                .unwrap_or_else(|_| selected_columns.get(idx).cloned().unwrap_or_else(|| format!("col_{idx}")));
+                .unwrap_or_else(|_| {
+                    selected_columns
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("col_{idx}"))
+                });
             let decl = decl_by_col.get(&name).cloned();
             ColumnMeta {
                 name,
@@ -527,17 +546,22 @@ async fn resolve_table_meta(
         .ok_or_else(|| {
             ApiError::new(
                 ErrorCode::InvalidRequest,
-                format!("table '{}' not found in connection '{}'", table.name, lease.conn_id),
+                format!(
+                    "table '{}' not found in connection '{}'",
+                    table.name, lease.conn_id
+                ),
             )
         })
 }
+
+type ResolvedMapping = (Vec<ColumnMapping>, Vec<String>, Vec<usize>);
 
 fn resolve_mappings_and_keys(
     source_meta: &crate::drivers::TableMeta,
     target_meta: &crate::drivers::TableMeta,
     requested_mappings: &[ColumnMapping],
     requested_keys: &[String],
-) -> Result<(Vec<ColumnMapping>, Vec<String>, Vec<usize>), ApiError> {
+) -> Result<ResolvedMapping, ApiError> {
     let src_by_lower: HashMap<String, &ColumnMeta> = source_meta
         .columns
         .iter()
@@ -641,7 +665,15 @@ fn resolve_mappings_and_keys(
     Ok((mappings, key_columns, key_indices))
 }
 
+type RowUpdate = (
+    String,
+    Vec<String>,
+    Vec<ValueEnvelopeV2>,
+    Vec<ValueEnvelopeV2>,
+);
+
 struct ComputedDiffPlan {
+    revision: String,
     mappings: Vec<ColumnMapping>,
     key_columns: Vec<String>,
     key_indices: Vec<usize>,
@@ -650,14 +682,18 @@ struct ComputedDiffPlan {
     source_row_count: usize,
     target_row_count: usize,
     inserts: Vec<(String, Vec<ValueEnvelopeV2>)>,
-    updates: Vec<(String, Vec<String>, Vec<ValueEnvelopeV2>, Vec<ValueEnvelopeV2>)>,
+    updates: Vec<RowUpdate>,
     deletes: Vec<(String, Vec<ValueEnvelopeV2>)>,
-    unchanged_count: usize,
+    unchanged_rows: Vec<Vec<ValueEnvelopeV2>>,
     truncated: bool,
     warnings: Vec<String>,
 }
 
-fn build_row_key(row: &[ValueEnvelopeV2], key_indices: &[usize], key_columns: &[String]) -> (String, String) {
+fn build_row_key(
+    row: &[ValueEnvelopeV2],
+    key_indices: &[usize],
+    key_columns: &[String],
+) -> (String, String) {
     let mut canonical = String::new();
     let mut display_parts = Vec::with_capacity(key_indices.len());
     for (idx, &col_i) in key_indices.iter().enumerate() {
@@ -719,10 +755,27 @@ async fn compute_diff_plan(
     let truncated = src_loaded.truncated || dst_loaded.truncated;
     if truncated {
         warnings.push(format!(
-            "单次比对上限为 {max_rows} 行，当前结果已截断；超大表建议使用逻辑备份恢复或分批筛选迁移。"
+            "单次比对上限为 {max_rows} 行，当前结果已截断，仅供预览，无法执行同步。"
         ));
     }
 
+    if src_loaded.rows.iter().chain(&dst_loaded.rows).any(|row| {
+        key_indices.iter().any(|&i| {
+            matches!(
+                row[i],
+                ValueEnvelopeV2::Null { .. }
+                    | ValueEnvelopeV2::Blob {
+                        truncated: true,
+                        ..
+                    }
+            )
+        })
+    }) {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "比对键含 NULL 或不完整数据，请选择完整唯一键",
+        ));
+    }
     let mut src_map: BTreeMap<String, (String, Vec<ValueEnvelopeV2>)> = BTreeMap::new();
     let mut dup_src = 0usize;
     for row in &src_loaded.rows {
@@ -740,15 +793,48 @@ async fn compute_diff_plan(
         }
     }
     if dup_src > 0 || dup_dst > 0 {
-        warnings.push(format!(
-            "检测到重复比对键（源表 {dup_src} 条、目标表 {dup_dst} 条），建议选择唯一主键列。"
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            format!(
+                "检测到重复比对键（源表 {dup_src} 条、目标表 {dup_dst} 条），建议选择唯一主键列。"
+            ),
         ));
+    }
+
+    // Bind the preview to both leases, mappings and all mapped values, in key order.
+    // Feed one row at a time so we do not materialize a second serialized dataset.
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let encode_error = |e: serde_json::Error| ApiError::new(ErrorCode::Internal, e.to_string());
+    digest.update(
+        &serde_json::to_vec(&(
+            source_lease,
+            source_table,
+            target_lease,
+            target_table,
+            &mappings,
+            &key_columns,
+            &src_loaded.columns,
+            &dst_loaded.columns,
+            truncated,
+        ))
+        .map_err(encode_error)?,
+    );
+    for rows in [&src_map, &dst_map] {
+        digest.update(&(rows.len() as u64).to_be_bytes());
+        for (_, row) in rows.values() {
+            digest.update(&serde_json::to_vec(row).map_err(encode_error)?);
+        }
+    }
+    use std::fmt::Write;
+    let mut revision = String::with_capacity(64);
+    for byte in digest.finish().as_ref() {
+        write!(&mut revision, "{byte:02x}").expect("String write");
     }
 
     let mut inserts = Vec::new();
     let mut updates = Vec::new();
     let mut deletes = Vec::new();
-    let mut unchanged_count = 0usize;
+    let mut unchanged_rows = Vec::new();
 
     for (k, (disp, s_row)) in &src_map {
         match dst_map.get(k) {
@@ -761,7 +847,7 @@ async fn compute_diff_plan(
                     }
                 }
                 if changed.is_empty() {
-                    unchanged_count += 1;
+                    unchanged_rows.push(s_row.clone());
                 } else {
                     updates.push((disp.clone(), changed, s_row.clone(), d_row.clone()));
                 }
@@ -775,6 +861,7 @@ async fn compute_diff_plan(
     }
 
     Ok(ComputedDiffPlan {
+        revision,
         mappings,
         key_columns,
         key_indices,
@@ -785,7 +872,7 @@ async fn compute_diff_plan(
         inserts,
         updates,
         deletes,
-        unchanged_count,
+        unchanged_rows,
         truncated,
         warnings,
     })
@@ -870,6 +957,16 @@ pub async fn preview_data_diff_with_stores(
                 },
             )
             .map_err(ApiError::from)?;
+        if plan
+            .key_indices
+            .iter()
+            .any(|&i| masked.cells[i] != cells[i])
+        {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "脱敏会改变同步键，请改用不含敏感信息的唯一键",
+            ));
+        }
         Ok(masked.cells)
     };
 
@@ -919,6 +1016,7 @@ pub async fn preview_data_diff_with_stores(
     let target_is_prod = dst_env == Environment::Prod;
 
     Ok(DataDiffPreviewResponse {
+        revision: plan.revision,
         source_engine: src_cfg.engine,
         target_engine: dst_cfg.engine,
         key_columns: plan.key_columns,
@@ -928,7 +1026,7 @@ pub async fn preview_data_diff_with_stores(
         insert_count: plan.inserts.len(),
         update_count: plan.updates.len(),
         delete_count: plan.deletes.len(),
-        unchanged_count: plan.unchanged_count,
+        unchanged_count: plan.unchanged_rows.len(),
         truncated: plan.truncated,
         samples,
         target_requires_write_capability: dst_cfg.read_only || target_is_prod,
@@ -1070,19 +1168,19 @@ pub async fn execute_data_sync_with_stores(
         }
     };
 
-    let task_id = format!("datasync-{}", Uuid::new_v4());
-    let cancel_flag = transfers.register_with_meta(
-        task_id.clone(),
+    let registration = transfers.start(
+        request.task_id.as_deref(),
         "data_sync",
-        Some(request.target_conn_id.clone()),
-    );
-
+        &request.target_conn_id,
+    )?;
+    let task_id = registration.id.clone();
+    let cancel_flag = registration.flag.clone();
     let max_rows = request
         .max_rows
         .unwrap_or(DEFAULT_MAX_COMPARE_ROWS)
         .clamp(1, DEFAULT_MAX_COMPARE_ROWS);
 
-    let plan_res = compute_diff_plan(
+    let plan = compute_diff_plan(
         src_driver.as_ref(),
         &src_lease,
         &request.source_table,
@@ -1094,18 +1192,24 @@ pub async fn execute_data_sync_with_stores(
         max_rows,
         Some(&cancel_flag),
     )
-    .await;
+    .await?;
+    if plan.truncated || cancel_flag.load(Ordering::SeqCst) {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "比对已截断或取消，未写入目标表",
+        ));
+    }
+    if request.revision != plan.revision {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "源表、目标表或映射已经变化，请重新比对后再执行",
+        ));
+    }
+    registry.driver_for_lease(&src_lease)?;
+    registry.driver_for_lease(&dst_lease)?;
 
-    let plan = match plan_res {
-        Ok(p) => p,
-        Err(err) => {
-            transfers.finish(&task_id);
-            return Err(err);
-        }
-    };
-
-    let will_delete =
-        request.truncate_target_first || (request.mode == DataSyncMode::FullMirror && !plan.deletes.is_empty());
+    let will_delete = request.truncate_target_first
+        || (request.mode == DataSyncMode::FullMirror && !plan.deletes.is_empty());
     if will_delete {
         let confirmed = request
             .confirmed_target_name
@@ -1113,7 +1217,6 @@ pub async fn execute_data_sync_with_stores(
             .map(str::trim)
             .unwrap_or("");
         if confirmed != request.target_table.name {
-            transfers.finish(&task_id);
             return Err(ApiError::new(
                 ErrorCode::SqlWriteBlocked,
                 format!(
@@ -1152,6 +1255,16 @@ pub async fn execute_data_sync_with_stores(
                 },
             )
             .map_err(ApiError::from)?;
+        if plan
+            .key_indices
+            .iter()
+            .any(|&i| masked.cells[i] != cells[i])
+        {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "脱敏会改变同步键，请改用不含敏感信息的唯一键",
+            ));
+        }
         Ok(masked.cells)
     };
 
@@ -1166,31 +1279,18 @@ pub async fn execute_data_sync_with_stores(
         for (_, _, s_row, _) in &plan.updates {
             rows_to_insert.push(transform_row(s_row)?);
         }
-        // Also re-insert unchanged rows from source when truncating target first!
-        // Re-read source rows for unchanged keys only if truncate_target_first is true:
-        let src_col_names: Vec<String> = plan
-            .mappings
-            .iter()
-            .map(|m| m.source_column.clone())
-            .collect();
-        let all_src = load_table_rows(
-            src_driver.as_ref(),
-            &src_lease,
-            &request.source_table,
-            &src_col_names,
-            max_rows,
-            Some(&cancel_flag),
-        )
-        .await?;
-        rows_to_insert.clear();
-        for row in &all_src.rows {
+        // Use the same complete source snapshot; never re-read a limited result after planning.
+        for row in &plan.unchanged_rows {
             rows_to_insert.push(transform_row(row)?);
         }
     } else {
         for (_, row) in &plan.inserts {
             rows_to_insert.push(transform_row(row)?);
         }
-        if matches!(request.mode, DataSyncMode::UpsertSync | DataSyncMode::FullMirror) {
+        if matches!(
+            request.mode,
+            DataSyncMode::UpsertSync | DataSyncMode::FullMirror
+        ) {
             for (_, _, s_row, _) in &plan.updates {
                 rows_to_update.push(transform_row(s_row)?);
             }
@@ -1205,10 +1305,11 @@ pub async fn execute_data_sync_with_stores(
     }
 
     let skipped = match request.mode {
+        _ if request.truncate_target_first => 0,
         DataSyncMode::MigrateAppend if !request.truncate_target_first => {
-            plan.updates.len() + plan.unchanged_count
+            plan.updates.len() + plan.unchanged_rows.len()
         }
-        _ => plan.unchanged_count,
+        _ => plan.unchanged_rows.len(),
     };
 
     // 3. Record Pending AEAD audit before modifying target DB
@@ -1264,14 +1365,19 @@ pub async fn execute_data_sync_with_stores(
         .filter(|i| !plan.key_indices.contains(i))
         .collect();
 
+    let replace_count = request
+        .truncate_target_first
+        .then_some(plan.target_row_count);
     // 4. Execute inside a single atomic transaction on the target engine
     let exec_res: Result<(usize, usize, usize, bool), ApiError> = match dst_driver.as_ref() {
         EngineDriver::Sqlite(_) => {
-            let db_path = dst_driver.sqlite_db_path(&dst_lease).map_err(ApiError::from)?;
+            let db_path = dst_driver
+                .sqlite_db_path(&dst_lease)
+                .map_err(ApiError::from)?;
             let tbl = request.target_table.clone();
             let key_cols = plan.key_columns.clone();
             let key_idx = plan.key_indices.clone();
-            let truncate = request.truncate_target_first;
+
             let cancel_c = Arc::clone(&cancel_flag);
             tokio::task::spawn_blocking(move || {
                 execute_sqlite_data_sync(
@@ -1281,7 +1387,7 @@ pub async fn execute_data_sync_with_stores(
                     &key_cols,
                     &key_idx,
                     &non_key_indices,
-                    truncate,
+                    replace_count,
                     &rows_to_insert,
                     &rows_to_update,
                     &keys_to_delete,
@@ -1300,7 +1406,7 @@ pub async fn execute_data_sync_with_stores(
                 &plan.key_columns,
                 &plan.key_indices,
                 &non_key_indices,
-                request.truncate_target_first,
+                replace_count,
                 &rows_to_insert,
                 &rows_to_update,
                 &keys_to_delete,
@@ -1317,7 +1423,7 @@ pub async fn execute_data_sync_with_stores(
                 &plan.key_columns,
                 &plan.key_indices,
                 &non_key_indices,
-                request.truncate_target_first,
+                replace_count,
                 &rows_to_insert,
                 &rows_to_update,
                 &keys_to_delete,
@@ -1326,8 +1432,6 @@ pub async fn execute_data_sync_with_stores(
             .await
         }
     };
-
-    transfers.finish(&task_id);
 
     match exec_res {
         Ok((inserted, updated, deleted, cancelled)) => {
@@ -1340,18 +1444,13 @@ pub async fn execute_data_sync_with_stores(
                 "cancelled": cancelled,
             }))
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            let final_status = if cancelled {
-                AuditStatus::Failed
-            } else {
-                AuditStatus::Committed
-            };
-            let _ = audit_sink.update_status(
+            write_outcome::finish(
+                audit_sink,
                 &audit_id,
-                final_status,
-                audit_sink.seal_payload(&after_bytes).ok(),
-            );
-            let _ = audit_sink.flush();
-
+                dst_lease.generation.0,
+                &after_bytes,
+                cancelled,
+            )?;
             Ok(DataSyncExecuteResponse {
                 task_id,
                 mode: request.mode,
@@ -1371,6 +1470,11 @@ pub async fn execute_data_sync_with_stores(
                 },
             })
         }
+        Err(err) if err.code == ErrorCode::CommitOutcomeUnknown => Err(write_outcome::with_audit(
+            err,
+            dst_lease.generation.0,
+            &[audit_id],
+        )),
         Err(err) => {
             let after_bytes = serde_json::to_vec(&serde_json::json!({
                 "operation": "data_sync",
@@ -1388,6 +1492,16 @@ pub async fn execute_data_sync_with_stores(
     }
 }
 
+fn verify_count(actual: u64, expected: usize) -> Result<(), ApiError> {
+    if actual != expected as u64 {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            format!("目标表已变化，预计影响 {expected} 行，实际影响 {actual} 行，停止同步"),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_sqlite_data_sync(
     db_path: &Path,
@@ -1396,7 +1510,7 @@ fn execute_sqlite_data_sync(
     key_columns: &[String],
     key_indices: &[usize],
     non_key_indices: &[usize],
-    truncate_first: bool,
+    replace_count: Option<usize>,
     inserts: &[Vec<ValueEnvelopeV2>],
     updates: &[Vec<ValueEnvelopeV2>],
     deletes: &[Vec<ValueEnvelopeV2>],
@@ -1450,7 +1564,9 @@ fn execute_sqlite_data_sync(
             })
             .collect::<Result<Vec<_>, ApiError>>()?
             .join(" AND ");
-        Some(format!("UPDATE {q_tbl} SET {set_parts} WHERE {where_parts}"))
+        Some(format!(
+            "UPDATE {q_tbl} SET {set_parts} WHERE {where_parts}"
+        ))
     } else {
         None
     };
@@ -1466,10 +1582,13 @@ fn execute_sqlite_data_sync(
     let mut deleted = 0usize;
 
     let run_tx = (|| -> Result<bool, ApiError> {
-        if truncate_first {
+        if let Some(expected) = replace_count {
             let n = conn
                 .execute(&format!("DELETE FROM {q_tbl}"), [])
-                .map_err(|e| ApiError::new(ErrorCode::InvalidSql, redact_log_message(&e.to_string())))?;
+                .map_err(|e| {
+                    ApiError::new(ErrorCode::InvalidSql, redact_log_message(&e.to_string()))
+                })?;
+            verify_count(n as u64, expected)?;
             deleted += n;
         }
         {
@@ -1484,13 +1603,18 @@ fn execute_sqlite_data_sync(
                     .iter()
                     .map(bind_envelope_to_rusqlite)
                     .collect::<Result<Vec<_>, _>>()?;
-                stmt.execute(rusqlite::params_from_iter(params.iter()))
+                let affected = stmt
+                    .execute(rusqlite::params_from_iter(params.iter()))
                     .map_err(|e| {
                         ApiError::new(
                             ErrorCode::ImportConflict,
-                            format!("SQLite insert failed during sync: {}", redact_log_message(&e.to_string())),
+                            format!(
+                                "SQLite insert failed during sync: {}",
+                                redact_log_message(&e.to_string())
+                            ),
                         )
                     })?;
+                verify_count(affected as u64, 1)?;
                 inserted += 1;
             }
         }
@@ -1509,13 +1633,18 @@ fn execute_sqlite_data_sync(
                 for &i in key_indices {
                     params.push(bind_envelope_to_rusqlite(&row[i])?);
                 }
-                stmt.execute(rusqlite::params_from_iter(params.iter()))
+                let affected = stmt
+                    .execute(rusqlite::params_from_iter(params.iter()))
                     .map_err(|e| {
                         ApiError::new(
                             ErrorCode::ImportConflict,
-                            format!("SQLite update failed during sync: {}", redact_log_message(&e.to_string())),
+                            format!(
+                                "SQLite update failed during sync: {}",
+                                redact_log_message(&e.to_string())
+                            ),
                         )
                     })?;
+                verify_count(affected as u64, 1)?;
                 updated += 1;
             }
         }
@@ -1531,28 +1660,37 @@ fn execute_sqlite_data_sync(
                     .iter()
                     .map(bind_envelope_to_rusqlite)
                     .collect::<Result<Vec<_>, _>>()?;
-                stmt.execute(rusqlite::params_from_iter(params.iter()))
+                let affected = stmt
+                    .execute(rusqlite::params_from_iter(params.iter()))
                     .map_err(|e| {
                         ApiError::new(
                             ErrorCode::ImportConflict,
-                            format!("SQLite delete failed during sync: {}", redact_log_message(&e.to_string())),
+                            format!(
+                                "SQLite delete failed during sync: {}",
+                                redact_log_message(&e.to_string())
+                            ),
                         )
                     })?;
+                verify_count(affected as u64, 1)?;
                 deleted += 1;
             }
         }
-        Ok(false)
+        Ok(cancel_flag.load(Ordering::SeqCst))
     })();
 
     match run_tx {
         Ok(true) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Ok((inserted, updated, deleted, true))
+            conn.execute_batch("ROLLBACK")
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            Ok((0, 0, 0, true))
         }
         Ok(false) => {
             conn.execute_batch("COMMIT").map_err(|e| {
                 let _ = conn.execute_batch("ROLLBACK");
-                ApiError::new(ErrorCode::Internal, format!("SQLite sync COMMIT failed: {e}"))
+                ApiError::new(
+                    ErrorCode::Internal,
+                    format!("SQLite sync COMMIT failed: {e}"),
+                )
             })?;
             Ok((inserted, updated, deleted, false))
         }
@@ -1572,7 +1710,7 @@ async fn execute_pg_data_sync(
     key_columns: &[String],
     key_indices: &[usize],
     non_key_indices: &[usize],
-    truncate_first: bool,
+    replace_count: Option<usize>,
     inserts: &[Vec<ValueEnvelopeV2>],
     updates: &[Vec<ValueEnvelopeV2>],
     deletes: &[Vec<ValueEnvelopeV2>],
@@ -1590,8 +1728,7 @@ async fn execute_pg_data_sync(
         .map(|c| quote_ident_for_engine(EngineKind::Postgres, c))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut tx = pool
-        .begin()
+    let mut tx = RemoteTx::begin(&pool)
         .await
         .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
 
@@ -1599,40 +1736,53 @@ async fn execute_pg_data_sync(
     let mut updated = 0usize;
     let mut deleted = 0usize;
 
-    if truncate_first {
+    if let Some(expected) = replace_count {
         let done = tx
             .execute(format!("DELETE FROM {q_tbl}").as_str())
             .await
-            .map_err(|e| ApiError::new(ErrorCode::InvalidSql, redact_log_message(&e.to_string())))?;
+            .map_err(|e| {
+                ApiError::new(ErrorCode::InvalidSql, redact_log_message(&e.to_string()))
+            })?;
+        verify_count(done.rows_affected(), expected)?;
         deleted += done.rows_affected() as usize;
     }
 
     for row in inserts {
         if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.rollback().await;
-            return Ok((inserted, updated, deleted, true));
+            tx.rollback()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            return Ok((0, 0, 0, true));
         }
         let vals = row
             .iter()
             .map(|c| crate::commands::transfer::envelope_to_sql_literal(EngineKind::Postgres, c))
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!("INSERT INTO {q_tbl} ({}) VALUES ({vals})", q_cols.join(", "));
-        if let Err(e) = tx.execute(sql.as_str()).await {
-            let _ = tx.rollback().await;
-            return Err(ApiError::new(
+        let sql = format!(
+            "INSERT INTO {q_tbl} ({}) VALUES ({vals})",
+            q_cols.join(", ")
+        );
+        let result = tx.execute(sql.as_str()).await.map_err(|e| {
+            ApiError::new(
                 ErrorCode::ImportConflict,
-                format!("PostgreSQL sync insert failed (rolled back): {}", redact_log_message(&e.to_string())),
-            ));
-        }
+                format!(
+                    "PostgreSQL sync insert failed: {}",
+                    redact_log_message(&e.to_string())
+                ),
+            )
+        })?;
+        verify_count(result.rows_affected(), 1)?;
         inserted += 1;
     }
 
     if !non_key_indices.is_empty() {
         for row in updates {
             if cancel_flag.load(Ordering::SeqCst) {
-                let _ = tx.rollback().await;
-                return Ok((inserted, updated, deleted, true));
+                tx.rollback()
+                    .await
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                return Ok((0, 0, 0, true));
             }
             let set_clause = non_key_indices
                 .iter()
@@ -1640,7 +1790,10 @@ async fn execute_pg_data_sync(
                     format!(
                         "{} = {}",
                         q_cols[i],
-                        crate::commands::transfer::envelope_to_sql_literal(EngineKind::Postgres, &row[i])
+                        crate::commands::transfer::envelope_to_sql_literal(
+                            EngineKind::Postgres,
+                            &row[i]
+                        )
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1652,27 +1805,35 @@ async fn execute_pg_data_sync(
                     Ok(format!(
                         "{} = {}",
                         quote_ident_for_engine(EngineKind::Postgres, kc)?,
-                        crate::commands::transfer::envelope_to_sql_literal(EngineKind::Postgres, &row[ki])
+                        crate::commands::transfer::envelope_to_sql_literal(
+                            EngineKind::Postgres,
+                            &row[ki]
+                        )
                     ))
                 })
                 .collect::<Result<Vec<_>, ApiError>>()?
                 .join(" AND ");
             let sql = format!("UPDATE {q_tbl} SET {set_clause} WHERE {where_clause}");
-            if let Err(e) = tx.execute(sql.as_str()).await {
-                let _ = tx.rollback().await;
-                return Err(ApiError::new(
+            let result = tx.execute(sql.as_str()).await.map_err(|e| {
+                ApiError::new(
                     ErrorCode::ImportConflict,
-                    format!("PostgreSQL sync update failed (rolled back): {}", redact_log_message(&e.to_string())),
-                ));
-            }
+                    format!(
+                        "PostgreSQL sync update failed: {}",
+                        redact_log_message(&e.to_string())
+                    ),
+                )
+            })?;
+            verify_count(result.rows_affected(), 1)?;
             updated += 1;
         }
     }
 
     for key_vals in deletes {
         if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.rollback().await;
-            return Ok((inserted, updated, deleted, true));
+            tx.rollback()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            return Ok((0, 0, 0, true));
         }
         let where_clause = key_columns
             .iter()
@@ -1687,19 +1848,26 @@ async fn execute_pg_data_sync(
             .collect::<Result<Vec<_>, ApiError>>()?
             .join(" AND ");
         let sql = format!("DELETE FROM {q_tbl} WHERE {where_clause}");
-        if let Err(e) = tx.execute(sql.as_str()).await {
-            let _ = tx.rollback().await;
-            return Err(ApiError::new(
+        let result = tx.execute(sql.as_str()).await.map_err(|e| {
+            ApiError::new(
                 ErrorCode::ImportConflict,
-                format!("PostgreSQL sync delete failed (rolled back): {}", redact_log_message(&e.to_string())),
-            ));
-        }
+                format!(
+                    "PostgreSQL sync delete failed: {}",
+                    redact_log_message(&e.to_string())
+                ),
+            )
+        })?;
+        verify_count(result.rows_affected(), 1)?;
         deleted += 1;
     }
 
-    tx.commit()
-        .await
-        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    if cancel_flag.load(Ordering::SeqCst) {
+        tx.rollback()
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+        return Ok((0, 0, 0, true));
+    }
+    tx.commit().await?;
     Ok((inserted, updated, deleted, false))
 }
 
@@ -1712,7 +1880,7 @@ async fn execute_mysql_data_sync(
     key_columns: &[String],
     key_indices: &[usize],
     non_key_indices: &[usize],
-    truncate_first: bool,
+    replace_count: Option<usize>,
     inserts: &[Vec<ValueEnvelopeV2>],
     updates: &[Vec<ValueEnvelopeV2>],
     deletes: &[Vec<ValueEnvelopeV2>],
@@ -1730,8 +1898,7 @@ async fn execute_mysql_data_sync(
         .map(|c| quote_ident_for_engine(EngineKind::Mysql, c))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut tx = pool
-        .begin()
+    let mut tx = RemoteTx::begin(&pool)
         .await
         .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
 
@@ -1739,40 +1906,53 @@ async fn execute_mysql_data_sync(
     let mut updated = 0usize;
     let mut deleted = 0usize;
 
-    if truncate_first {
+    if let Some(expected) = replace_count {
         let done = tx
             .execute(format!("DELETE FROM {q_tbl}").as_str())
             .await
-            .map_err(|e| ApiError::new(ErrorCode::InvalidSql, redact_log_message(&e.to_string())))?;
+            .map_err(|e| {
+                ApiError::new(ErrorCode::InvalidSql, redact_log_message(&e.to_string()))
+            })?;
+        verify_count(done.rows_affected(), expected)?;
         deleted += done.rows_affected() as usize;
     }
 
     for row in inserts {
         if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.rollback().await;
-            return Ok((inserted, updated, deleted, true));
+            tx.rollback()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            return Ok((0, 0, 0, true));
         }
         let vals = row
             .iter()
             .map(|c| crate::commands::transfer::envelope_to_sql_literal(EngineKind::Mysql, c))
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!("INSERT INTO {q_tbl} ({}) VALUES ({vals})", q_cols.join(", "));
-        if let Err(e) = tx.execute(sql.as_str()).await {
-            let _ = tx.rollback().await;
-            return Err(ApiError::new(
+        let sql = format!(
+            "INSERT INTO {q_tbl} ({}) VALUES ({vals})",
+            q_cols.join(", ")
+        );
+        let result = tx.execute(sql.as_str()).await.map_err(|e| {
+            ApiError::new(
                 ErrorCode::ImportConflict,
-                format!("MySQL sync insert failed (rolled back): {}", redact_log_message(&e.to_string())),
-            ));
-        }
+                format!(
+                    "MySQL sync insert failed: {}",
+                    redact_log_message(&e.to_string())
+                ),
+            )
+        })?;
+        verify_count(result.rows_affected(), 1)?;
         inserted += 1;
     }
 
     if !non_key_indices.is_empty() {
         for row in updates {
             if cancel_flag.load(Ordering::SeqCst) {
-                let _ = tx.rollback().await;
-                return Ok((inserted, updated, deleted, true));
+                tx.rollback()
+                    .await
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                return Ok((0, 0, 0, true));
             }
             let set_clause = non_key_indices
                 .iter()
@@ -1780,7 +1960,10 @@ async fn execute_mysql_data_sync(
                     format!(
                         "{} = {}",
                         q_cols[i],
-                        crate::commands::transfer::envelope_to_sql_literal(EngineKind::Mysql, &row[i])
+                        crate::commands::transfer::envelope_to_sql_literal(
+                            EngineKind::Mysql,
+                            &row[i]
+                        )
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1792,27 +1975,35 @@ async fn execute_mysql_data_sync(
                     Ok(format!(
                         "{} = {}",
                         quote_ident_for_engine(EngineKind::Mysql, kc)?,
-                        crate::commands::transfer::envelope_to_sql_literal(EngineKind::Mysql, &row[ki])
+                        crate::commands::transfer::envelope_to_sql_literal(
+                            EngineKind::Mysql,
+                            &row[ki]
+                        )
                     ))
                 })
                 .collect::<Result<Vec<_>, ApiError>>()?
                 .join(" AND ");
             let sql = format!("UPDATE {q_tbl} SET {set_clause} WHERE {where_clause}");
-            if let Err(e) = tx.execute(sql.as_str()).await {
-                let _ = tx.rollback().await;
-                return Err(ApiError::new(
+            let result = tx.execute(sql.as_str()).await.map_err(|e| {
+                ApiError::new(
                     ErrorCode::ImportConflict,
-                    format!("MySQL sync update failed (rolled back): {}", redact_log_message(&e.to_string())),
-                ));
-            }
+                    format!(
+                        "MySQL sync update failed: {}",
+                        redact_log_message(&e.to_string())
+                    ),
+                )
+            })?;
+            verify_count(result.rows_affected(), 1)?;
             updated += 1;
         }
     }
 
     for key_vals in deletes {
         if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.rollback().await;
-            return Ok((inserted, updated, deleted, true));
+            tx.rollback()
+                .await
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            return Ok((0, 0, 0, true));
         }
         let where_clause = key_columns
             .iter()
@@ -1827,19 +2018,26 @@ async fn execute_mysql_data_sync(
             .collect::<Result<Vec<_>, ApiError>>()?
             .join(" AND ");
         let sql = format!("DELETE FROM {q_tbl} WHERE {where_clause}");
-        if let Err(e) = tx.execute(sql.as_str()).await {
-            let _ = tx.rollback().await;
-            return Err(ApiError::new(
+        let result = tx.execute(sql.as_str()).await.map_err(|e| {
+            ApiError::new(
                 ErrorCode::ImportConflict,
-                format!("MySQL sync delete failed (rolled back): {}", redact_log_message(&e.to_string())),
-            ));
-        }
+                format!(
+                    "MySQL sync delete failed: {}",
+                    redact_log_message(&e.to_string())
+                ),
+            )
+        })?;
+        verify_count(result.rows_affected(), 1)?;
         deleted += 1;
     }
 
-    tx.commit()
-        .await
-        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    if cancel_flag.load(Ordering::SeqCst) {
+        tx.rollback()
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+        return Ok((0, 0, 0, true));
+    }
+    tx.commit().await?;
     Ok((inserted, updated, deleted, false))
 }
 

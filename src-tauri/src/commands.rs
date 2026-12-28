@@ -11,6 +11,7 @@ pub mod settings;
 pub mod transaction;
 pub mod transfer;
 pub mod workspace;
+mod write_outcome;
 
 use crate::protocol::{
     CallerContext, CancelAck, DatasetInfo, StreamEvent, StreamSink, TaskAckRequest,

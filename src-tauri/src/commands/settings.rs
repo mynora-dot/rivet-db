@@ -57,7 +57,9 @@ pub struct UpdateOpenInstallerRequest {
 }
 
 #[tauri::command]
-pub fn settings_get(settings_store: State<'_, Arc<AppSettingsStore>>) -> Result<AppSettings, ApiError> {
+pub fn settings_get(
+    settings_store: State<'_, Arc<AppSettingsStore>>,
+) -> Result<AppSettings, ApiError> {
     Ok(settings_store.get())
 }
 
@@ -129,9 +131,8 @@ pub fn storage_open_dir(
             ));
         }
     };
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        ApiError::new(ErrorCode::Internal, format!("创建目标目录失败: {e}"))
-    })?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("创建目标目录失败: {e}")))?;
     open_os_path_or_url(&dir.to_string_lossy())
 }
 

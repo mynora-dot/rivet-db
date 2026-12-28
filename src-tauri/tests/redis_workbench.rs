@@ -275,8 +275,9 @@ async fn redis_live_resp2_auth_scan_crud_and_prod_guard_when_host_set() {
     .expect("connect live Redis DEV over RESP2");
 
     // Seed 7 keys and verify SET / GET / cursor SCAN / DEL round-trip
+    let prefix = format!("rivet:live:{}", uuid::Uuid::new_v4().simple());
     for i in 1..=7 {
-        let key = format!("rivet:live:k{i:02}");
+        let key = format!("{prefix}:k{i:02}");
         let set_res = exec_redis_with_stores(
             "main",
             &reg,
@@ -285,7 +286,7 @@ async fn redis_live_resp2_auth_scan_crud_and_prod_guard_when_host_set() {
             RedisExecRequest {
                 session_id: dev.session_id.clone(),
                 owner_id: "tab-live-redis".into(),
-                command_line: format!("SET {key} \"val-{i}\""),
+                command_line: format!("SET {key} \"val-{i}\" EX 300"),
                 write_capability: None,
             },
         )
@@ -302,7 +303,7 @@ async fn redis_live_resp2_auth_scan_crud_and_prod_guard_when_host_set() {
         RedisExecRequest {
             session_id: dev.session_id.clone(),
             owner_id: "tab-live-redis".into(),
-            command_line: "GET rivet:live:k03".into(),
+            command_line: format!("GET {prefix}:k03"),
             write_capability: None,
         },
     )
@@ -319,7 +320,7 @@ async fn redis_live_resp2_auth_scan_crud_and_prod_guard_when_host_set() {
             RedisScanRequest {
                 session_id: dev.session_id.clone(),
                 cursor: cursor.clone(),
-                pattern: "rivet:live:*".into(),
+                pattern: format!("{prefix}:*"),
                 count: 3,
             },
         )
@@ -382,7 +383,7 @@ async fn redis_live_resp2_auth_scan_crud_and_prod_guard_when_host_set() {
         RedisExecRequest {
             session_id: prod.session_id,
             owner_id: "tab-live-redis".into(),
-            command_line: "SET rivet:live:prod_blocked nope".into(),
+            command_line: format!("SET {prefix}:prod_blocked nope EX 300"),
             write_capability: None,
         },
     )
@@ -392,7 +393,7 @@ async fn redis_live_resp2_auth_scan_crud_and_prod_guard_when_host_set() {
 
     // Cleanup seeded keys
     for i in 1..=7 {
-        let _ = exec_redis_with_stores(
+        let deleted = exec_redis_with_stores(
             "main",
             &reg,
             &creds,
@@ -400,10 +401,12 @@ async fn redis_live_resp2_auth_scan_crud_and_prod_guard_when_host_set() {
             RedisExecRequest {
                 session_id: dev.session_id.clone(),
                 owner_id: "tab-live-redis".into(),
-                command_line: format!("DEL rivet:live:k{i:02}"),
+                command_line: format!("DEL {prefix}:k{i:02}"),
                 write_capability: None,
             },
         )
-        .await;
+        .await
+        .expect("delete only this run's Redis keys");
+        assert_eq!(deleted.output, "(integer) 1");
     }
 }

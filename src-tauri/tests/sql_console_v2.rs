@@ -9,7 +9,9 @@ use rivet_db_lib::commands::transaction::{
     SqlTxRollbackRequest, SqlTxSavepointRequest,
 };
 use rivet_db_lib::commands::transfer::stream_sqlite_export_to_atomic_file;
-use rivet_db_lib::commands::workspace::{record_query_history_with_meta, QueryHistoryRecordRequest};
+use rivet_db_lib::commands::workspace::{
+    record_query_history_with_meta, QueryHistoryRecordRequest,
+};
 use rivet_db_lib::drivers::lease::ConnectionRegistry;
 use rivet_db_lib::drivers::sqlite::SqliteDriver;
 use rivet_db_lib::drivers::{DriverConnectionConfig, EngineDriver, EngineKind};
@@ -18,9 +20,7 @@ use rivet_db_lib::security::capability::{
     CapabilityScope, CapabilityStore, InMemoryCapabilityStore, ReauthToken, UnlockRequest,
 };
 use rivet_db_lib::security::masking::DefaultMaskingPolicy;
-use rivet_db_lib::security::sql_guard::{
-    QualifiedName, SqlDiagnosticSeverity, StatementKind,
-};
+use rivet_db_lib::security::sql_guard::{QualifiedName, SqlDiagnosticSeverity, StatementKind};
 use rivet_db_lib::sqlite::ensure_sample_ecommerce_tables;
 use rivet_db_lib::storage::audit_store::SqliteAuditStore;
 use rivet_db_lib::storage::meta::{Environment, MetaStore};
@@ -58,8 +58,9 @@ async fn p0c_sql_analyze_splits_readonly_multi_statement_and_flags_write_and_syn
         &SqlAnalyzeRequest {
             conn_id: lease.conn_id.clone(),
             generation: lease.generation.0,
-            sql: "SELECT id, username FROM users LIMIT 2;\nSELECT id, order_no FROM orders LIMIT 3;"
-                .into(),
+            sql:
+                "SELECT id, username FROM users LIMIT 2;\nSELECT id, order_no FROM orders LIMIT 3;"
+                    .into(),
         },
     )
     .unwrap();
@@ -83,10 +84,13 @@ async fn p0c_sql_analyze_splits_readonly_multi_statement_and_flags_write_and_syn
     assert!(!mixed.all_read_only);
     assert!(!mixed.can_execute_multi_readonly);
     assert!(mixed.requires_confirmation);
-    assert!(mixed
-        .diagnostics
-        .iter()
-        .any(|d| d.code == "MULTI_STATEMENT_BLOCKED" && d.severity == SqlDiagnosticSeverity::Error));
+    assert!(
+        mixed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MULTI_STATEMENT_BLOCKED"
+                && d.severity == SqlDiagnosticSeverity::Error)
+    );
     assert!(mixed
         .diagnostics
         .iter()
@@ -185,11 +189,16 @@ async fn console_dml_script_checks_the_entire_selection_and_audits_one_transacti
                DELETE FROM items WHERE id = 1;";
     let err = run("dev", bad, SqlWriteMode::Script).await.unwrap_err();
     assert!(err.message.contains("第 2 条语句（脚本第 3 行）"));
-    let details = err.details.expect("structured error details for Navicat summary");
+    let details = err
+        .details
+        .expect("structured error details for Navicat summary");
     assert_eq!(details["rolledBack"], true);
     assert_eq!(details["failedStatementIndex"], 2);
     assert_eq!(details["failedLine"], 3);
-    assert!(details["navicatMessage"].as_str().unwrap_or("").contains("UNIQUE"));
+    assert!(details["navicatMessage"]
+        .as_str()
+        .unwrap_or("")
+        .contains("UNIQUE"));
     assert_eq!(details["statements"].as_array().map(|a| a.len()), Some(2));
     let labels: String = conn
         .query_row("SELECT group_concat(label) FROM items", [], |r| r.get(0))
@@ -211,7 +220,7 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
     let registry = Arc::new(ConnectionRegistry::new());
     let capabilities = InMemoryCapabilityStore::new();
     let masking = DefaultMaskingPolicy::new();
-    let audit = SqliteAuditStore::open(&meta_path, 30).unwrap();
+    let audit = Arc::new(SqliteAuditStore::open(&meta_path, 30).unwrap());
     let tx_mgr = Arc::new(SqlTransactionManager::new());
 
     // Wire cascading revocation just like desktop lib.rs
@@ -296,7 +305,7 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
             &registry,
             &capabilities,
             &masking,
-            &audit,
+            audit.clone(),
             SqlTxExecRequest {
                 conn_id: dev_lease.conn_id.clone(),
                 generation: dev_lease.generation.0,
@@ -311,7 +320,9 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
         .unwrap();
     assert_eq!(ins.statement_kind, StatementKind::Insert);
     assert_eq!(ins.rows_affected, 1);
-    assert!(ins.audit_id.is_some());
+    let status = |id: &str| audit.record_status(id).unwrap().unwrap();
+    let insert_id = ins.audit_id.unwrap();
+    assert_eq!(status(&insert_id), "pending");
 
     // Create savepoint sp1
     let sp_st = tx_mgr
@@ -330,13 +341,13 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
     assert_eq!(sp_st.savepoints, vec!["sp1"]);
 
     // Update inside savepoint, then roll back to sp1
-    tx_mgr
+    let changed = tx_mgr
         .exec_in_tx(
             "main",
             &registry,
             &capabilities,
             &masking,
-            &audit,
+            audit.clone(),
             SqlTxExecRequest {
                 conn_id: dev_lease.conn_id.clone(),
                 generation: dev_lease.generation.0,
@@ -360,6 +371,8 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
         .await
         .unwrap();
     assert!(rb_sp.active);
+    let changed_id = changed.audit_id.unwrap();
+    assert_eq!(status(&changed_id), "compensated");
 
     // SELECT inside open transaction sees uncommitted row with PII masked and tier restored to PRO!
     let sel = tx_mgr
@@ -368,7 +381,7 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
             &registry,
             &capabilities,
             &masking,
-            &audit,
+            audit.clone(),
             SqlTxExecRequest {
                 conn_id: dev_lease.conn_id.clone(),
                 generation: dev_lease.generation.0,
@@ -382,12 +395,12 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
         .await
         .unwrap();
     assert_eq!(sel.rows.len(), 1);
-    assert_eq!(
-        sel.rows[0][1],
-        ValueEnvelopeV2::Text { text: "PRO".into() }
-    );
+    assert_eq!(sel.rows[0][1], ValueEnvelopeV2::Text { text: "PRO".into() });
     if let ValueEnvelopeV2::Text { text } = &sel.rows[0][2] {
-        assert_ne!(text, "tx.secret@acme.dev", "in-tx SELECT must still enforce MaskingPolicy");
+        assert_ne!(
+            text, "tx.secret@acme.dev",
+            "in-tx SELECT must still enforce MaskingPolicy"
+        );
     } else {
         panic!("expected masked text email");
     }
@@ -406,6 +419,8 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
         .await
         .unwrap();
     assert!(!committed.active);
+    assert_eq!(status(&changed_id), "compensated");
+    assert_eq!(status(&insert_id), "committed");
 
     // 3. Cascading revocation auto-rolls back an open uncommitted transaction
     let _ = tx_mgr
@@ -422,13 +437,13 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
         )
         .await
         .unwrap();
-    tx_mgr
+    let revoked = tx_mgr
         .exec_in_tx(
             "main",
             &registry,
             &capabilities,
             &masking,
-            &audit,
+            audit.clone(),
             SqlTxExecRequest {
                 conn_id: dev_lease.conn_id.clone(),
                 generation: dev_lease.generation.0,
@@ -444,6 +459,7 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
 
     // Closing the connection revokes generation and triggers auto-rollback
     registry.close(&dev_lease.conn_id).unwrap();
+    assert_eq!(status(&revoked.audit_id.unwrap()), "compensated");
     assert!(
         !tx_mgr
             .status(&dev_lease.conn_id, dev_lease.generation.0, "tab-dev")
@@ -451,13 +467,20 @@ async fn p0c_explicit_transaction_savepoint_rollback_prod_guard_and_revoke_clean
     );
     let check_conn = rusqlite::Connection::open(&db_path).unwrap();
     let row_901: i64 = check_conn
-        .query_row("SELECT COUNT(*) FROM users WHERE id = 901", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM users WHERE id = 901", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     let row_902: i64 = check_conn
-        .query_row("SELECT COUNT(*) FROM users WHERE id = 902", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM users WHERE id = 902", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(row_901, 1, "committed row 901 must persist");
-    assert_eq!(row_902, 0, "revoked connection must auto-rollback uncommitted row 902");
+    assert_eq!(
+        row_902, 0,
+        "revoked connection must auto-rollback uncommitted row 902"
+    );
 
     // 4. PROD unlock grants WriteCapability so BEGIN succeeds cleanly
     let cap = capabilities
@@ -521,6 +544,7 @@ fn p0c_direct_sql_query_export_enforces_guard_masking_and_persisted_history_reda
         &cap_store,
         &masking,
         &ExportRequest {
+            task_id: None,
             conn_id: "sq-1".into(),
             generation: 1,
             owner_id: "tab-1".into(),
@@ -549,6 +573,7 @@ fn p0c_direct_sql_query_export_enforces_guard_masking_and_persisted_history_reda
         &cap_store,
         &masking,
         &ExportRequest {
+            task_id: None,
             conn_id: "sq-1".into(),
             generation: 1,
             owner_id: "tab-1".into(),
@@ -572,8 +597,14 @@ fn p0c_direct_sql_query_export_enforces_guard_masking_and_persisted_history_reda
     .unwrap();
     assert_eq!(ok_export.rows_written, 2);
     let csv = std::fs::read_to_string(export_dir.join("vip_orders.csv")).unwrap();
-    assert!(csv.contains("1871549203847192576"), "19-digit snowflake_id must stay exact");
-    assert!(!csv.contains("lin.chen@acme.dev"), "PII email must be masked in query export");
+    assert!(
+        csv.contains("1871549203847192576"),
+        "19-digit snowflake_id must stay exact"
+    );
+    assert!(
+        !csv.contains("lin.chen@acme.dev"),
+        "PII email must be masked in query export"
+    );
 
     // 3. Persisted query history re-redacts raw literals in Rust before storing in rivet_meta.db
     let meta = MetaStore::open(dir.path().join("meta.db")).unwrap();

@@ -1,3 +1,4 @@
+use super::write_outcome::{self, RemoteTx};
 use crate::api::protocol_v1::{ApiError, ErrorCode, ValueEnvelopeV2};
 use crate::api::transfer::ExportMaskMode;
 use crate::commands::transaction::{SqlTransactionManager, SqlTxStatusResponse};
@@ -54,6 +55,8 @@ fn default_masked() -> ExportMaskMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub conn_id: String,
     pub generation: u64,
     pub owner_id: String,
@@ -114,6 +117,8 @@ pub struct RestorePreviewResponse {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreExecuteRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub conn_id: String,
     pub generation: u64,
     pub owner_id: String,
@@ -346,6 +351,20 @@ fn dialect_for_engine(engine: EngineKind) -> SqlDialect {
 /// respecting single-quoted strings, double-quoted / backtick identifiers, `--` line comments,
 /// `/* ... */` block comments, and PostgreSQL `$tag$...$tag$` dollar-quoted blocks.
 pub fn split_sql_script(sql: &str) -> Vec<String> {
+    split_statements(sql, None, usize::MAX)
+}
+
+fn sqlite_trigger(sql: &str) -> bool {
+    let mut words = sql.split_whitespace();
+    words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("create"))
+        && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("trigger"))
+}
+
+fn split_statements(sql: &str, engine: Option<EngineKind>, limit: usize) -> Vec<String> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -361,7 +380,11 @@ pub fn split_sql_script(sql: &str) -> Vec<String> {
 
     while i < len {
         let b = bytes[i];
-        let next = if i + 1 < len { Some(bytes[i + 1]) } else { None };
+        let next = if i + 1 < len {
+            Some(bytes[i + 1])
+        } else {
+            None
+        };
 
         if in_line_comment {
             if b == b'\n' {
@@ -380,7 +403,7 @@ pub fn split_sql_script(sql: &str) -> Vec<String> {
             continue;
         }
         if let Some(ref tag) = dollar_tag {
-            if sql[i..].starts_with(tag.as_str()) {
+            if bytes[i..].starts_with(tag.as_bytes()) {
                 i += tag.len();
                 dollar_tag = None;
                 continue;
@@ -395,7 +418,7 @@ pub fn split_sql_script(sql: &str) -> Vec<String> {
                     continue;
                 }
                 in_single = false;
-            } else if b == b'\\' && next.is_some() {
+            } else if engine != Some(EngineKind::Sqlite) && b == b'\\' && next.is_some() {
                 i += 2;
                 continue;
             }
@@ -451,7 +474,7 @@ pub fn split_sql_script(sql: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if b == b'$' {
+        if b == b'$' && matches!(engine, None | Some(EngineKind::Postgres)) {
             // Check for PostgreSQL dollar-quote delimiter: $$ or $tag$
             if let Some(rest) = sql.get(i + 1..) {
                 if let Some(end_rel) = rest.find('$') {
@@ -472,7 +495,20 @@ pub fn split_sql_script(sql: &str) -> Vec<String> {
         if b == b';' {
             let candidate = strip_leading_sql_comments(&sql[start..i]).trim();
             if !candidate.is_empty() {
+                if engine == Some(EngineKind::Sqlite) && sqlite_trigger(candidate) {
+                    let sql = std::ffi::CString::new(&sql[start..=i]);
+                    // SAFETY: sqlite3_complete only reads the NUL-terminated string during the call.
+                    if sql.is_ok_and(
+                        |stmt| unsafe { rusqlite::ffi::sqlite3_complete(stmt.as_ptr()) } == 0,
+                    ) {
+                        i += 1;
+                        continue;
+                    }
+                }
                 out.push(candidate.to_string());
+                if out.len() > limit {
+                    return out;
+                }
             }
             start = i + 1;
             i += 1;
@@ -532,20 +568,30 @@ fn extract_target_table_hint(stmt: &str) -> Option<String> {
     let k1 = tokens[1].to_ascii_uppercase();
     let raw = if (k0 == "CREATE" || k0 == "DROP" || k0 == "ALTER") && k1 == "TABLE" {
         let mut idx = 2;
-        if tokens.get(idx).map(|s| s.eq_ignore_ascii_case("IF")).unwrap_or(false) {
+        if tokens
+            .get(idx)
+            .map(|s| s.eq_ignore_ascii_case("IF"))
+            .unwrap_or(false)
+        {
             // IF NOT EXISTS or IF EXISTS
             idx += 1;
-            if tokens.get(idx).map(|s| s.eq_ignore_ascii_case("NOT")).unwrap_or(false) {
+            if tokens
+                .get(idx)
+                .map(|s| s.eq_ignore_ascii_case("NOT"))
+                .unwrap_or(false)
+            {
                 idx += 1;
             }
-            if tokens.get(idx).map(|s| s.eq_ignore_ascii_case("EXISTS")).unwrap_or(false) {
+            if tokens
+                .get(idx)
+                .map(|s| s.eq_ignore_ascii_case("EXISTS"))
+                .unwrap_or(false)
+            {
                 idx += 1;
             }
         }
         tokens.get(idx).copied()
-    } else if k0 == "INSERT" && k1 == "INTO" {
-        tokens.get(2).copied()
-    } else if k0 == "DELETE" && k1 == "FROM" {
+    } else if (k0 == "INSERT" && k1 == "INTO") || (k0 == "DELETE" && k1 == "FROM") {
         tokens.get(2).copied()
     } else if k0 == "TRUNCATE" {
         if k1 == "TABLE" {
@@ -616,6 +662,12 @@ pub async fn execute_logical_backup_with_stores(
     let cfg = registry.get_config(&lease.conn_id)?;
     let driver = registry.driver_for_lease(&lease)?;
 
+    if cfg.engine != EngineKind::Sqlite && (request.include_schema || request.drop_if_exists) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "服务端数据库仅支持数据快照，结构与完整备份请使用数据库原生工具",
+        ));
+    }
     // Validate single-use ExportDestination handle
     let scoped_dest = scoped_files.take_handle_for(
         &request.destination_handle,
@@ -690,13 +742,9 @@ pub async fn execute_logical_backup_with_stores(
         .map_err(ApiError::from)?;
     audit_sink.flush().map_err(ApiError::from)?;
 
-    let task_id = format!("backup-{}", Uuid::new_v4());
-    let cancel_flag = transfers.register_with_meta(
-        task_id.clone(),
-        "backup",
-        Some(request.conn_id.clone()),
-    );
-
+    let registration = transfers.start(request.task_id.as_deref(), "backup", &request.conn_id)?;
+    let task_id = registration.id.clone();
+    let cancel_flag = registration.flag.clone();
     let run_res: Result<(usize, usize, u64, bool, Option<String>), ApiError> = match driver.as_ref()
     {
         EngineDriver::Sqlite(_) => {
@@ -718,7 +766,9 @@ pub async fn execute_logical_backup_with_stores(
                 )
             })
             .await
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("backup worker panicked: {e}")))?
+            .map_err(|e| {
+                ApiError::new(ErrorCode::Internal, format!("backup worker panicked: {e}"))
+            })?
         }
         EngineDriver::Postgres(pg) => {
             run_pg_logical_backup(
@@ -745,8 +795,6 @@ pub async fn execute_logical_backup_with_stores(
             .await
         }
     };
-
-    transfers.finish(&task_id);
 
     match run_res {
         Ok((tables_backed_up, rows_written, bytes_written, cancelled, destination_path)) => {
@@ -806,6 +854,8 @@ fn run_sqlite_logical_backup(
     let conn = open_readonly_worker_conn(db_path)
         .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
 
+    conn.execute_batch("BEGIN")
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
     // Discover user tables in sqlite_master
     let mut table_defs: Vec<(String, String)> = Vec::new();
     {
@@ -1001,13 +1051,13 @@ fn run_sqlite_logical_backup(
         return Ok((table_defs.len(), rows_written, bytes_written, true, None));
     }
 
-    let final_path = tmp.commit()?;
+    let final_path = publish_backup(tmp, EngineKind::Sqlite, cancel_flag)?;
     Ok((
         table_defs.len(),
         rows_written,
         bytes_written,
-        false,
-        Some(final_path.to_string_lossy().into_owned()),
+        final_path.is_none(),
+        final_path,
     ))
 }
 
@@ -1043,6 +1093,10 @@ async fn run_pg_logical_backup(
         )
     })?;
 
+    let mut conn = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
     let mut tmp = AtomicTempFile::create(scoped_dest)?;
     let mut bytes_written: u64 = 0;
     let mut rows_written: usize = 0;
@@ -1071,44 +1125,8 @@ async fn run_pg_logical_backup(
             None => quote_ident_for_engine(EngineKind::Postgres, &table.name)?,
         };
 
-        if request.include_schema {
-            if request.drop_if_exists {
-                let s = format!("DROP TABLE IF EXISTS {q_tbl} CASCADE;\n");
-                tmp.write_all_bytes(s.as_bytes())?;
-                bytes_written += s.len() as u64;
-            }
-            let col_defs: Vec<String> = table
-                .columns
-                .iter()
-                .map(|c| {
-                    let q_c = quote_ident_for_engine(EngineKind::Postgres, &c.name)
-                        .unwrap_or_else(|_| format!("\"{}\"", c.name));
-                    let nn = if c.nullable { "" } else { " NOT NULL" };
-                    format!("  {q_c} {}{nn}", c.data_type)
-                })
-                .collect();
-            let pk_cols: Vec<String> = table
-                .columns
-                .iter()
-                .filter(|c| c.is_primary_key)
-                .map(|c| quote_ident_for_engine(EngineKind::Postgres, &c.name))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut body = col_defs;
-            if !pk_cols.is_empty() {
-                body.push(format!("  PRIMARY KEY ({})", pk_cols.join(", ")));
-            }
-            let ddl = format!("CREATE TABLE {q_tbl} (\n{}\n);\n", body.join(",\n"));
-            tmp.write_all_bytes(ddl.as_bytes())?;
-            bytes_written += ddl.len() as u64;
-        }
-
         if request.include_data {
             let select_sql = format!("SELECT * FROM {q_tbl}");
-            let mut conn = pool
-                .acquire()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-
             let mask_ctx = MaskingContext {
                 conn_id: request.conn_id.clone(),
                 table_name: Some(table.name.clone()),
@@ -1181,17 +1199,20 @@ async fn run_pg_logical_backup(
         bytes_written += 1;
     }
 
+    conn.commit()
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
     let footer = "COMMIT;\n";
     tmp.write_all_bytes(footer.as_bytes())?;
     bytes_written += footer.len() as u64;
 
-    let final_path = tmp.commit()?;
+    let final_path = publish_backup(tmp, EngineKind::Postgres, cancel_flag)?;
     Ok((
         target_tables.len(),
         rows_written,
         bytes_written,
-        false,
-        Some(final_path.to_string_lossy().into_owned()),
+        final_path.is_none(),
+        final_path,
     ))
 }
 
@@ -1227,12 +1248,16 @@ async fn run_mysql_logical_backup(
         )
     })?;
 
+    let mut conn = pool
+        .begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
     let mut tmp = AtomicTempFile::create(scoped_dest)?;
     let mut bytes_written: u64 = 0;
     let mut rows_written: usize = 0;
 
     let header = format!(
-        "-- Rivet DB Logical Backup (MySQL)\n-- Generated: {}\n-- MaskMode: {:?}\n-- Tables: {}\nSET FOREIGN_KEY_CHECKS = 0;\nSTART TRANSACTION;\n\n",
+        "-- Rivet DB Logical Backup (MySQL)\n-- Generated: {}\n-- MaskMode: {:?}\n-- Tables: {}\nSTART TRANSACTION;\n\n",
         Utc::now().to_rfc3339(),
         request.mask_mode,
         target_tables.len()
@@ -1255,35 +1280,8 @@ async fn run_mysql_logical_backup(
             None => quote_ident_for_engine(EngineKind::Mysql, &table.name)?,
         };
 
-        if request.include_schema {
-            if request.drop_if_exists {
-                let s = format!("DROP TABLE IF EXISTS {q_tbl};\n");
-                tmp.write_all_bytes(s.as_bytes())?;
-                bytes_written += s.len() as u64;
-            }
-            let mut conn = pool
-                .acquire()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-            if let Ok(row) = sqlx::query(&format!("SHOW CREATE TABLE {q_tbl}"))
-                .fetch_one(&mut *conn)
-                .await
-            {
-                if let Ok(create_sql) = row.try_get::<String, usize>(1) {
-                    let line = format!("{};\n", create_sql.trim().trim_end_matches(';'));
-                    tmp.write_all_bytes(line.as_bytes())?;
-                    bytes_written += line.len() as u64;
-                }
-            }
-        }
-
         if request.include_data {
             let select_sql = format!("SELECT * FROM {q_tbl}");
-            let mut conn = pool
-                .acquire()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-
             let mask_ctx = MaskingContext {
                 conn_id: request.conn_id.clone(),
                 table_name: Some(table.name.clone()),
@@ -1356,17 +1354,20 @@ async fn run_mysql_logical_backup(
         bytes_written += 1;
     }
 
-    let footer = "COMMIT;\nSET FOREIGN_KEY_CHECKS = 1;\n";
+    conn.commit()
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let footer = "COMMIT;\n";
     tmp.write_all_bytes(footer.as_bytes())?;
     bytes_written += footer.len() as u64;
 
-    let final_path = tmp.commit()?;
+    let final_path = publish_backup(tmp, EngineKind::Mysql, cancel_flag)?;
     Ok((
         target_tables.len(),
         rows_written,
         bytes_written,
-        false,
-        Some(final_path.to_string_lossy().into_owned()),
+        final_path.is_none(),
+        final_path,
     ))
 }
 
@@ -1374,13 +1375,61 @@ async fn run_mysql_logical_backup(
 // 6. Logical Restore Preview & Transactional Execution
 // ============================================================================
 
+// Both file creation and restore use these budgets. Count statements before allocating
+// an unbounded plan, including outer transaction wrappers and legacy one-row INSERTs.
+const MAX_RESTORE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RESTORE_STATEMENTS: usize = 250_000;
+
+fn read_restore_file(path: &Path) -> Result<String, ApiError> {
+    use std::io::Read;
+    let mut content = String::new();
+    let size = std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_RESTORE_BYTES + 1)
+                .read_to_string(&mut content)
+        })
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::ImportParseFailed,
+                format!("读取恢复脚本失败: {e}"),
+            )
+        })?;
+    if size as u64 > MAX_RESTORE_BYTES {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "脚本超过 64 MiB，请分表处理",
+        ));
+    }
+    Ok(content)
+}
+
+fn publish_backup(
+    mut tmp: AtomicTempFile,
+    engine: EngineKind,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, ApiError> {
+    tmp.flush_for_validation()?;
+    let content = read_restore_file(tmp.temp_path())?;
+    analyze_restore_script(engine, "backup", false, &content)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    Ok(Some(tmp.commit()?.to_string_lossy().into_owned()))
+}
+
 fn analyze_restore_script(
     engine: EngineKind,
     conn_id: &str,
     read_only: bool,
     sql_content: &str,
 ) -> Result<(Vec<String>, RestorePreviewResponse), ApiError> {
-    let raw_stmts = split_sql_script(sql_content);
+    let raw_stmts = split_statements(sql_content, Some(engine), MAX_RESTORE_STATEMENTS);
+    if raw_stmts.len() > MAX_RESTORE_STATEMENTS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "脚本超过 250,000 条语句，请拆分后恢复",
+        ));
+    }
     let executable: Vec<String> = raw_stmts
         .into_iter()
         .filter(|s| !is_outer_tx_control_statement(s))
@@ -1392,16 +1441,6 @@ fn analyze_restore_script(
             "SQL backup file contains no executable statements",
         ));
     }
-    if executable.len() > 25_000 {
-        return Err(ApiError::new(
-            ErrorCode::InvalidRequest,
-            format!(
-                "SQL restore script has {} statements (exceeds 25,000 safety limit per run)",
-                executable.len()
-            ),
-        ));
-    }
-
     let dialect = dialect_for_engine(engine);
     let mut ddl_count = 0usize;
     let mut dml_count = 0usize;
@@ -1412,16 +1451,22 @@ fn analyze_restore_script(
 
     for (idx, stmt) in executable.iter().enumerate() {
         let upper = stmt.trim().to_ascii_uppercase();
-        // Allow SQLite PRAGMA foreign_keys / MySQL SET FOREIGN_KEY_CHECKS restore directives
-        let is_restore_pragma = upper.starts_with("PRAGMA FOREIGN_KEYS")
-            || upper.starts_with("SET FOREIGN_KEY_CHECKS")
-            || upper.starts_with("SET SESSION ");
+        let is_restore_pragma = engine == EngineKind::Sqlite
+            && matches!(
+                upper.as_str(),
+                "PRAGMA FOREIGN_KEYS = OFF" | "PRAGMA FOREIGN_KEYS = ON"
+            );
 
         if !is_restore_pragma {
+            // sqlite3_complete established the outer boundary. The generic statement
+            // classifier otherwise mistakes the trigger body's separators for separate
+            // top-level operations. Keep the original SQL for execution and preview.
+            let trigger = engine == EngineKind::Sqlite && sqlite_trigger(stmt);
+            let classification = trigger.then(|| stmt.replace(';', " "));
             let analysis = DefaultSqlGuard
                 .analyze(SqlGuardRequest {
                     dialect,
-                    sql: stmt,
+                    sql: classification.as_deref().unwrap_or(stmt),
                     mode: SqlExecutionMode::Ddl,
                     allow_multi_statement: false,
                 })
@@ -1434,6 +1479,29 @@ fn analyze_restore_script(
 
             let stmt_meta = analysis.statements.first();
             if let Some(m) = stmt_meta {
+                if engine == EngineKind::Mysql
+                    && !matches!(
+                        m.kind,
+                        StatementKind::Insert | StatementKind::Update | StatementKind::Delete
+                    )
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::SqlWriteBlocked,
+                        format!(
+                            "MySQL 恢复仅接受事务表的 INSERT、UPDATE、DELETE，第 {} 条语句不支持",
+                            idx + 1
+                        ),
+                    ));
+                }
+                if matches!(
+                    m.kind,
+                    StatementKind::Transaction | StatementKind::Set | StatementKind::Pragma
+                ) {
+                    return Err(ApiError::new(
+                        ErrorCode::SqlWriteBlocked,
+                        "恢复脚本不能改变会话设置或事务状态",
+                    ));
+                }
                 if m.is_ddl
                     || matches!(
                         m.kind,
@@ -1451,7 +1519,8 @@ fn analyze_restore_script(
                     dml_count += 1;
                 }
             }
-            let is_dangerous = analysis.requires_confirmation
+            let is_dangerous = trigger
+                || analysis.requires_confirmation
                 || stmt_meta.map(|m| m.is_dangerous).unwrap_or(false)
                 || upper.starts_with("DROP ")
                 || upper.starts_with("TRUNCATE ")
@@ -1462,7 +1531,10 @@ fn analyze_restore_script(
                     warnings.push(format!(
                         "语句 #{} 包含破坏性操作 ({})",
                         idx + 1,
-                        stmt.split_whitespace().take(4).collect::<Vec<_>>().join(" ")
+                        stmt.split_whitespace()
+                            .take(4)
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     ));
                 }
             }
@@ -1474,7 +1546,7 @@ fn analyze_restore_script(
         if sample_statements.len() < 8 {
             let (redacted, _) = redact_sql_literals(dialect, stmt);
             let compact = if redacted.len() > 220 {
-                format!("{}...", &redacted[..220])
+                format!("{}...", redacted.chars().take(220).collect::<String>())
             } else {
                 redacted
             };
@@ -1511,12 +1583,7 @@ pub fn preview_restore_with_stores(
     let cfg = registry.get_config(&lease.conn_id)?;
     let scoped_src =
         scoped_files.resolve_handle_for(&request.source_handle, ScopedFilePurpose::ImportSource)?;
-    let content = std::fs::read_to_string(scoped_src.as_path()).map_err(|e| {
-        ApiError::new(
-            ErrorCode::ImportParseFailed,
-            format!("failed to read staged SQL backup file: {e}"),
-        )
-    })?;
+    let content = read_restore_file(scoped_src.as_path())?;
     let (_, preview) = analyze_restore_script(cfg.engine, &lease.conn_id, cfg.read_only, &content)?;
     Ok(preview)
 }
@@ -1565,12 +1632,7 @@ pub async fn execute_restore_with_stores(
     // Peek file and analyze before consuming handle so confirmation mistakes can retry cleanly
     let scoped_src =
         scoped_files.resolve_handle_for(&request.source_handle, ScopedFilePurpose::ImportSource)?;
-    let content = std::fs::read_to_string(scoped_src.as_path()).map_err(|e| {
-        ApiError::new(
-            ErrorCode::ImportParseFailed,
-            format!("failed to read staged SQL backup file: {e}"),
-        )
-    })?;
+    let content = read_restore_file(scoped_src.as_path())?;
 
     let (statements, preview) =
         analyze_restore_script(cfg.engine, &lease.conn_id, cfg.read_only, &content)?;
@@ -1593,7 +1655,8 @@ pub async fn execute_restore_with_stores(
     }
 
     // Consume the single-use ImportSource handle now that pre-flight security gates passed
-    let _ = scoped_files.take_handle_for(&request.source_handle, ScopedFilePurpose::ImportSource)?;
+    let _ =
+        scoped_files.take_handle_for(&request.source_handle, ScopedFilePurpose::ImportSource)?;
 
     let audit_id = Uuid::new_v4().to_string();
     let intent_bytes = serde_json::to_vec(&serde_json::json!({
@@ -1636,13 +1699,9 @@ pub async fn execute_restore_with_stores(
         .map_err(ApiError::from)?;
     audit_sink.flush().map_err(ApiError::from)?;
 
-    let task_id = format!("restore-{}", Uuid::new_v4());
-    let cancel_flag = transfers.register_with_meta(
-        task_id.clone(),
-        "restore",
-        Some(request.conn_id.clone()),
-    );
-
+    let registration = transfers.start(request.task_id.as_deref(), "restore", &request.conn_id)?;
+    let task_id = registration.id.clone();
+    let cancel_flag = registration.flag.clone();
     let exec_res: Result<(usize, u64, bool), ApiError> = match driver.as_ref() {
         EngineDriver::Sqlite(_) => {
             let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
@@ -1665,7 +1724,8 @@ pub async fn execute_restore_with_stores(
                 let mut rows_affected = 0u64;
                 for (idx, stmt) in statements.iter().enumerate() {
                     if cancel_c.load(Ordering::SeqCst) {
-                        let _ = conn.execute_batch("ROLLBACK");
+                        conn.execute_batch("ROLLBACK")
+                            .map_err(|_| ApiError::new(ErrorCode::Internal, "未能确认回滚结果"))?;
                         if has_fk_off {
                             let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
                         }
@@ -1681,7 +1741,9 @@ pub async fn execute_restore_with_stores(
                             rows_affected += n as u64;
                         }
                         Err(e) => {
-                            let _ = conn.execute_batch("ROLLBACK");
+                            conn.execute_batch("ROLLBACK").map_err(|_| {
+                                ApiError::new(ErrorCode::Internal, "未能确认回滚结果")
+                            })?;
                             if has_fk_off {
                                 let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
                             }
@@ -1696,9 +1758,23 @@ pub async fn execute_restore_with_stores(
                         }
                     }
                 }
+                if has_fk_off
+                    && conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .and_then(|mut stmt| stmt.exists([]))
+                        .map_err(|e| ApiError::new(ErrorCode::Conflict, e.to_string()))?
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        "恢复结果存在外键冲突，禁止提交",
+                    ));
+                }
                 conn.execute_batch("COMMIT").map_err(|e| {
                     let _ = conn.execute_batch("ROLLBACK");
-                    ApiError::new(ErrorCode::Internal, format!("SQLite restore COMMIT failed: {e}"))
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        format!("SQLite restore COMMIT failed: {e}"),
+                    )
                 })?;
                 if has_fk_off {
                     let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
@@ -1706,7 +1782,9 @@ pub async fn execute_restore_with_stores(
                 Ok((executed, rows_affected, false))
             })
             .await
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("restore worker panicked: {e}")))?
+            .map_err(|e| {
+                ApiError::new(ErrorCode::Internal, format!("restore worker panicked: {e}"))
+            })?
         }
         EngineDriver::Postgres(pg) => {
             let pool = pg.query_pool(&lease.conn_id).ok_or_else(|| {
@@ -1715,16 +1793,19 @@ pub async fn execute_restore_with_stores(
                     format!("PostgreSQL pool closed for '{}'", lease.conn_id),
                 )
             })?;
-            let mut tx = pool
-                .begin()
+            let mut tx = RemoteTx::begin(&pool)
                 .await
                 .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
             let mut executed = 0usize;
             let mut rows_affected = 0u64;
             for (idx, stmt) in statements.iter().enumerate() {
                 if cancel_flag.load(Ordering::SeqCst) {
-                    let _ = tx.rollback().await;
-                    transfers.finish(&task_id);
+                    tx.rollback().await.map_err(|_| {
+                        ApiError::new(
+                            ErrorCode::Internal,
+                            "恢复中断，未能确认回滚结果，请核对数据库",
+                        )
+                    })?;
                     let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
                     return Ok(RestoreExecuteResponse {
                         task_id,
@@ -1732,7 +1813,7 @@ pub async fn execute_restore_with_stores(
                         rows_affected,
                         cancelled: true,
                         audit_id,
-                        message: "Restore cancelled and rolled back cleanly".into(),
+                        message: "已取消恢复，已请求回滚，请核对目标表".into(),
                     });
                 }
                 match tx.execute(stmt.as_str()).await {
@@ -1741,8 +1822,12 @@ pub async fn execute_restore_with_stores(
                         rows_affected += done.rows_affected();
                     }
                     Err(e) => {
-                        let _ = tx.rollback().await;
-                        transfers.finish(&task_id);
+                        tx.rollback().await.map_err(|_| {
+                            ApiError::new(
+                                ErrorCode::Internal,
+                                "恢复中断，未能确认回滚结果，请核对数据库",
+                            )
+                        })?;
                         let after_bytes = serde_json::to_vec(&serde_json::json!({
                             "operation": "logical_restore",
                             "failedStatementIndex": idx + 1,
@@ -1765,9 +1850,9 @@ pub async fn execute_restore_with_stores(
                     }
                 }
             }
-            tx.commit()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            tx.commit().await.map_err(|err| {
+                write_outcome::failed(audit_sink, &audit_id, lease.generation.0, err)
+            })?;
             Ok((executed, rows_affected, false))
         }
         EngineDriver::Mysql(my) => {
@@ -1777,16 +1862,19 @@ pub async fn execute_restore_with_stores(
                     format!("MySQL pool closed for '{}'", lease.conn_id),
                 )
             })?;
-            let mut tx = pool
-                .begin()
+            let mut tx = RemoteTx::begin(&pool)
                 .await
                 .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
             let mut executed = 0usize;
             let mut rows_affected = 0u64;
             for (idx, stmt) in statements.iter().enumerate() {
                 if cancel_flag.load(Ordering::SeqCst) {
-                    let _ = tx.rollback().await;
-                    transfers.finish(&task_id);
+                    tx.rollback().await.map_err(|_| {
+                        ApiError::new(
+                            ErrorCode::Internal,
+                            "恢复中断，未能确认回滚结果，请核对数据库",
+                        )
+                    })?;
                     let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
                     return Ok(RestoreExecuteResponse {
                         task_id,
@@ -1794,7 +1882,7 @@ pub async fn execute_restore_with_stores(
                         rows_affected,
                         cancelled: true,
                         audit_id,
-                        message: "Restore cancelled and rolled back cleanly".into(),
+                        message: "已取消恢复，已请求回滚，请核对目标表".into(),
                     });
                 }
                 match tx.execute(stmt.as_str()).await {
@@ -1803,8 +1891,12 @@ pub async fn execute_restore_with_stores(
                         rows_affected += done.rows_affected();
                     }
                     Err(e) => {
-                        let _ = tx.rollback().await;
-                        transfers.finish(&task_id);
+                        tx.rollback().await.map_err(|_| {
+                            ApiError::new(
+                                ErrorCode::Internal,
+                                "恢复中断，未能确认回滚结果，请核对数据库",
+                            )
+                        })?;
                         let after_bytes = serde_json::to_vec(&serde_json::json!({
                             "operation": "logical_restore",
                             "failedStatementIndex": idx + 1,
@@ -1819,7 +1911,7 @@ pub async fn execute_restore_with_stores(
                         return Err(ApiError::new(
                             ErrorCode::InvalidSql,
                             format!(
-                                "MySQL restore failed at statement #{} (rolled back): {}",
+                                "MySQL restore failed at statement #{} (verify target state): {}",
                                 idx + 1,
                                 redact_log_message(&e.to_string())
                             ),
@@ -1827,14 +1919,12 @@ pub async fn execute_restore_with_stores(
                     }
                 }
             }
-            tx.commit()
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            tx.commit().await.map_err(|err| {
+                write_outcome::failed(audit_sink, &audit_id, lease.generation.0, err)
+            })?;
             Ok((executed, rows_affected, false))
         }
     };
-
-    transfers.finish(&task_id);
 
     match exec_res {
         Ok((statements_executed, rows_affected, cancelled)) => {
@@ -1845,17 +1935,13 @@ pub async fn execute_restore_with_stores(
                 "cancelled": cancelled,
             }))
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            let after_sealed = audit_sink
-                .seal_payload(&after_bytes)
-                .map_err(ApiError::from)?;
-            let status = if cancelled {
-                AuditStatus::Failed
-            } else {
-                AuditStatus::Committed
-            };
-            let _ = audit_sink.update_status(&audit_id, status, Some(after_sealed));
-            let _ = audit_sink.flush();
-
+            write_outcome::finish(
+                audit_sink,
+                &audit_id,
+                lease.generation.0,
+                &after_bytes,
+                cancelled,
+            )?;
             Ok(RestoreExecuteResponse {
                 task_id,
                 statements_executed,
@@ -1865,9 +1951,7 @@ pub async fn execute_restore_with_stores(
                 message: if cancelled {
                     "恢复已取消并完整回滚".into()
                 } else {
-                    format!(
-                        "已原子恢复 {statements_executed} 条语句（影响 {rows_affected} 行）"
-                    )
+                    format!("已原子恢复 {statements_executed} 条语句（影响 {rows_affected} 行）")
                 },
             })
         }
@@ -1918,50 +2002,59 @@ pub async fn capture_activity_snapshot_with_stores(
     match driver.as_ref() {
         EngineDriver::Sqlite(_) => {
             let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
-            let metrics = tokio::task::spawn_blocking(move || -> Result<Vec<EngineMetricItem>, ApiError> {
-                let conn = open_readonly_worker_conn(&db_path)
-                    .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-                let journal_mode: String = conn
-                    .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-                    .unwrap_or_else(|_| "unknown".into());
-                let page_count: i64 = conn
-                    .query_row("PRAGMA page_count", [], |r| r.get(0))
-                    .unwrap_or(0);
-                let page_size: i64 = conn
-                    .query_row("PRAGMA page_size", [], |r| r.get(0))
-                    .unwrap_or(4096);
-                let freelist_count: i64 = conn
-                    .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-                    .unwrap_or(0);
-                let busy_timeout: i64 = conn
-                    .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
-                    .unwrap_or(0);
-                let size_bytes = page_count.saturating_mul(page_size);
-                Ok(vec![
-                    EngineMetricItem {
-                        key: "journal_mode".into(),
-                        label: "Journal 模式".into(),
-                        value: journal_mode,
-                    },
-                    EngineMetricItem {
-                        key: "db_size".into(),
-                        label: "数据库体积".into(),
-                        value: format!("{:.2} MiB ({page_count} 页)", size_bytes as f64 / (1024.0 * 1024.0)),
-                    },
-                    EngineMetricItem {
-                        key: "freelist".into(),
-                        label: "空闲页数".into(),
-                        value: freelist_count.to_string(),
-                    },
-                    EngineMetricItem {
-                        key: "busy_timeout".into(),
-                        label: "锁等待超时".into(),
-                        value: format!("{busy_timeout} ms"),
-                    },
-                ])
-            })
-            .await
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("activity worker panicked: {e}")))??;
+            let metrics =
+                tokio::task::spawn_blocking(move || -> Result<Vec<EngineMetricItem>, ApiError> {
+                    let conn = open_readonly_worker_conn(&db_path)
+                        .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+                    let journal_mode: String = conn
+                        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                        .unwrap_or_else(|_| "unknown".into());
+                    let page_count: i64 = conn
+                        .query_row("PRAGMA page_count", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    let page_size: i64 = conn
+                        .query_row("PRAGMA page_size", [], |r| r.get(0))
+                        .unwrap_or(4096);
+                    let freelist_count: i64 = conn
+                        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    let busy_timeout: i64 = conn
+                        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    let size_bytes = page_count.saturating_mul(page_size);
+                    Ok(vec![
+                        EngineMetricItem {
+                            key: "journal_mode".into(),
+                            label: "Journal 模式".into(),
+                            value: journal_mode,
+                        },
+                        EngineMetricItem {
+                            key: "db_size".into(),
+                            label: "数据库体积".into(),
+                            value: format!(
+                                "{:.2} MiB ({page_count} 页)",
+                                size_bytes as f64 / (1024.0 * 1024.0)
+                            ),
+                        },
+                        EngineMetricItem {
+                            key: "freelist".into(),
+                            label: "空闲页数".into(),
+                            value: freelist_count.to_string(),
+                        },
+                        EngineMetricItem {
+                            key: "busy_timeout".into(),
+                            label: "锁等待超时".into(),
+                            value: format!("{busy_timeout} ms"),
+                        },
+                    ])
+                })
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        format!("activity worker panicked: {e}"),
+                    )
+                })??;
             engine_metrics = metrics;
             notes.push("SQLite 为本地嵌入式引擎，服务端进程列表为空；上方展示的是 Rivet 当前实时查询流、传输任务与显式事务会话。".into());
         }
@@ -2020,8 +2113,8 @@ pub async fn capture_activity_snapshot_with_stores(
                     let raw_query: String = row.try_get("query").unwrap_or_default();
                     let (query_redacted, _) = redact_sql_literals(SqlDialect::Postgres, &raw_query);
                     let duration_secs = u64::try_from(dur).ok();
-                    let is_long_running =
-                        state != "idle" && duration_secs.unwrap_or(0) >= 5 || !blocking_pids.is_empty();
+                    let is_long_running = state != "idle" && duration_secs.unwrap_or(0) >= 5
+                        || !blocking_pids.is_empty();
                     server_sessions.push(ServerSessionInfo {
                         session_id: pid,
                         user,
@@ -2066,7 +2159,12 @@ pub async fn capture_activity_snapshot_with_stores(
                 )
                 .fetch_all(&c_pool)
                 .await
-                .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, redact_log_message(&e.to_string())))?;
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::ConnectionFailed,
+                        redact_log_message(&e.to_string()),
+                    )
+                })?;
 
                 for row in rows {
                     let pid: String = row.try_get("pid").unwrap_or_default();
@@ -2078,7 +2176,11 @@ pub async fn capture_activity_snapshot_with_stores(
                     let raw_query: String = row.try_get("info").unwrap_or_default();
                     let (query_redacted, _) = redact_sql_literals(SqlDialect::Mysql, &raw_query);
                     let duration_secs = u64::try_from(dur).ok();
-                    let state = if st.is_empty() { cmd.clone() } else { format!("{cmd} ({st})") };
+                    let state = if st.is_empty() {
+                        cmd.clone()
+                    } else {
+                        format!("{cmd} ({st})")
+                    };
                     let is_long_running =
                         !cmd.eq_ignore_ascii_case("Sleep") && duration_secs.unwrap_or(0) >= 5;
                     server_sessions.push(ServerSessionInfo {
@@ -2235,7 +2337,10 @@ pub async fn cancel_activity_target_with_stores(
                         )
                     })?;
                     let c_pool = pg.control_pool(&lease.conn_id).ok_or_else(|| {
-                        ApiError::new(ErrorCode::ConnectionClosed, "PostgreSQL control pool closed")
+                        ApiError::new(
+                            ErrorCode::ConnectionClosed,
+                            "PostgreSQL control pool closed",
+                        )
                     })?;
                     let signaled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
                         .bind(pid)
@@ -2285,7 +2390,10 @@ pub async fn cancel_activity_target_with_stores(
                         message: if signaled {
                             format!("已向服务端会话 {} 发送取消信号", request.target_id)
                         } else {
-                            format!("服务端会话 {} 未响应取消信号（可能已结束或无权限）", request.target_id)
+                            format!(
+                                "服务端会话 {} 未响应取消信号（可能已结束或无权限）",
+                                request.target_id
+                            )
                         },
                         audit_id: Some(audit_id),
                     })
@@ -2502,7 +2610,10 @@ pub fn export_audit_report_with_stores(
         ));
         let (integrity_verified, verification_error, before_preview, after_preview) =
             if request.verify_aead || request.include_redacted_previews {
-                if let Some(detail) = audit_store.inspect_record(&row.id).map_err(ApiError::from)? {
+                if let Some(detail) = audit_store
+                    .inspect_record(&row.id)
+                    .map_err(ApiError::from)?
+                {
                     if detail.integrity_verified {
                         verified_count += 1;
                     } else {
@@ -2701,4 +2812,40 @@ pub async fn activity_cancel_session(
         request,
     )
     .await
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn mysql_restore_rejects_implicit_commit_before_any_dml() {
+        let analyze = |sql| analyze_restore_script(EngineKind::Mysql, "db", false, sql);
+        assert!(analyze("START TRANSACTION; INSERT INTO t VALUES(1); COMMIT;").is_ok());
+        for sql in [
+            "INSERT INTO t VALUES(1); CREATE TABLE t2(id INT)",
+            "TRUNCATE TABLE t",
+            "SET FOREIGN_KEY_CHECKS = 0",
+        ] {
+            assert_eq!(analyze(sql).unwrap_err().code, ErrorCode::SqlWriteBlocked);
+        }
+    }
+
+    #[test]
+    fn sqlite_backup_preserves_trigger_body_and_trailing_backslashes() {
+        let sql = r"INSERT INTO t VALUES ('a\'); CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('中文;'); UPDATE t SET id=2; END;";
+        let (statements, _) = analyze_restore_script(EngineKind::Sqlite, "db", false, sql).unwrap();
+        assert_eq!(statements.len(), 2);
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t(id); CREATE TABLE log(note);")
+            .unwrap();
+        for stmt in statements {
+            db.execute(&stmt, []).unwrap();
+        }
+        db.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        let note: String = db
+            .query_row("SELECT note FROM log", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(note, "中文;");
+    }
 }

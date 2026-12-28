@@ -59,7 +59,7 @@ fn zero_and_remove_file(path: &PathBuf) {
 
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < input.len() {
         let b0 = u32::from(input[i]);
@@ -389,9 +389,9 @@ pub async fn establish_proxy_tunnel(
     let probe = connect_via_proxy(proxy, pwd_str.as_deref(), target_host, target_port).await?;
     drop(probe);
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| DriverError::ProxyFailed(format!("failed to bind local proxy forwarder: {e}")))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+        DriverError::ProxyFailed(format!("failed to bind local proxy forwarder: {e}"))
+    })?;
     let local_port = listener
         .local_addr()
         .map_err(|e| DriverError::ProxyFailed(format!("failed to read local proxy port: {e}")))?
@@ -495,6 +495,7 @@ fn write_temp_pem(pem: &SecretBytes) -> Result<PathBuf, DriverError> {
 
 /// Establishes a real OpenSSH local port-forwarding tunnel (`ssh -N -L ...`).
 /// Supports optional proxy chaining when both `proxy` and `ssh` are enabled.
+#[allow(clippy::too_many_arguments)]
 pub async fn establish_tunnel(
     ssh: &SshConfig,
     proxy: &ProxyConfig,
@@ -556,7 +557,9 @@ pub async fn establish_tunnel(
     cmd.arg("-N")
         .arg("-T")
         .arg("-L")
-        .arg(format!("127.0.0.1:{local_port}:{target_host}:{target_port}"))
+        .arg(format!(
+            "127.0.0.1:{local_port}:{target_host}:{target_port}"
+        ))
         .arg("-p")
         .arg(dial_port.to_string())
         .arg("-o")
@@ -606,9 +609,7 @@ pub async fn establish_tunnel(
         }
         SshAuthMethod::KeyringPem => {
             let pem = ssh_private_key_pem.ok_or_else(|| {
-                DriverError::SshTunnelFailed(
-                    "SSH private key is missing from OS Keyring".into(),
-                )
+                DriverError::SshTunnelFailed("SSH private key is missing from OS Keyring".into())
             })?;
             let key_tmp = write_temp_pem(pem)?;
             cmd.arg("-i").arg(&key_tmp);
@@ -637,7 +638,8 @@ pub async fn establish_tunnel(
                     DriverError::SshTunnelFailed("SSH password is missing from OS Keyring".into())
                 })?;
             let helper = write_askpass_helper()?;
-            cmd.arg("-o").arg("PreferredAuthentications=password,keyboard-interactive");
+            cmd.arg("-o")
+                .arg("PreferredAuthentications=password,keyboard-interactive");
             cmd.arg("-o").arg("NumberOfPasswordPrompts=1");
             cmd.env("SSH_ASKPASS", &helper)
                 .env("SSH_ASKPASS_REQUIRE", "force")

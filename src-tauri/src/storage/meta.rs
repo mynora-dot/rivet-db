@@ -993,22 +993,19 @@ impl MetaStore {
 
     pub fn count_connections(&self) -> Result<usize, StorageError> {
         let conn = self.conn.lock().unwrap();
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0))?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get(0))?;
         Ok(count.max(0) as usize)
     }
 
     pub fn count_saved_queries(&self) -> Result<usize, StorageError> {
         let conn = self.conn.lock().unwrap();
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM saved_queries", [], |r| r.get(0))?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM saved_queries", [], |r| r.get(0))?;
         Ok(count.max(0) as usize)
     }
 
     pub fn count_query_history(&self) -> Result<usize, StorageError> {
         let conn = self.conn.lock().unwrap();
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM query_history", [], |r| r.get(0))?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM query_history", [], |r| r.get(0))?;
         Ok(count.max(0) as usize)
     }
 }

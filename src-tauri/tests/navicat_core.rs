@@ -5,7 +5,8 @@ use rivet_db_lib::commands::mutation::{
     KeyValue, RowChange, SqliteGridTxBackend,
 };
 use rivet_db_lib::commands::query::{
-    execute_sql_write_with_mode, execute_sql_write_with_stores, SqlExecuteWriteRequest, SqlWriteMode,
+    execute_sql_write_with_mode, execute_sql_write_with_stores, SqlExecuteWriteRequest,
+    SqlWriteMode,
 };
 use rivet_db_lib::commands::schema::{
     execute_ddl_async, plan_ddl_with_stores, DdlExecuteRequest, DdlPlanStore,
@@ -63,9 +64,9 @@ async fn sqlite_sql_execute_write_guard_and_grid_insert_end_to_end() {
                 engine: EngineKind::Sqlite,
                 environment: Environment::Dev,
                 group_name: None,
-            default_schema: None,
-            favorite: false,
-            sort_order: 0,
+                default_schema: None,
+                favorite: false,
+                sort_order: 0,
                 host: None,
                 port: None,
                 database_name: db_path.to_string_lossy().into_owned(),
@@ -73,7 +74,7 @@ async fn sqlite_sql_execute_write_guard_and_grid_insert_end_to_end() {
                 credential_ref: None,
                 tls_config_json: "{}".into(),
                 ssh_config_json: "{}".into(),
-            proxy_config_json: "{}".into(),
+                proxy_config_json: "{}".into(),
                 readonly_default: false,
             },
         )
@@ -286,7 +287,7 @@ async fn live_mysql_ddl_execute_and_grid_insert_commit() {
         credential_ref: None,
         ephemeral_uri: Some(url),
         read_only: false,
-                ..Default::default()
+        ..Default::default()
     };
     drv.connect(cfg.clone()).await.expect("connect live mysql");
     let driver = Arc::new(EngineDriver::Mysql(drv));
@@ -489,7 +490,7 @@ async fn live_postgres_ddl_execute_and_grid_insert_commit() {
         credential_ref: None,
         ephemeral_uri: Some(url),
         read_only: false,
-                ..Default::default()
+        ..Default::default()
     };
     drv.connect(cfg.clone())
         .await

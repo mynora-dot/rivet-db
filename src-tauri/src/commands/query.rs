@@ -1,3 +1,4 @@
+use super::write_outcome::{self, RemoteTx};
 use crate::api::protocol_v1::{
     ApiError, ErrorCode, QueryRequest, QueryStreamEventV1, QueryV1AckRequest, QueryV1AckResponse,
     QueryV1CancelAck, QueryV1CancelRequest, QueryV1Sink, QueryV1StartResponse,
@@ -365,10 +366,16 @@ pub async fn execute_sql_write_with_mode(
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (rows_affected, statements) = match exec_result {
         Ok(res) => res,
-        Err(err) => {
-            let _ = audit_sink.update_status(&audit_id, AuditStatus::Failed, None);
-            let _ = audit_sink.flush();
-            return Err(err);
+        Err(mut err) => {
+            if stmt.is_ddl && err.code == ErrorCode::CommitOutcomeUnknown {
+                err.details.get_or_insert_with(|| serde_json::json!({}))["isDdl"] = true.into();
+            }
+            return Err(write_outcome::failed(
+                audit_sink,
+                &audit_id,
+                lease.generation.0,
+                err,
+            ));
         }
     };
 
@@ -378,14 +385,13 @@ pub async fn execute_sql_write_with_mode(
         "statementKind": stmt.kind,
     }))
     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-    let sealed_after = audit_sink
-        .seal_payload(&after_bytes)
-        .map_err(ApiError::from)?;
-    audit_sink
-        .update_status(&audit_id, AuditStatus::Committed, Some(sealed_after))
-        .map_err(ApiError::from)?;
-    audit_sink.flush().map_err(ApiError::from)?;
-
+    write_outcome::finish(
+        audit_sink,
+        &audit_id,
+        lease.generation.0,
+        &after_bytes,
+        false,
+    )?;
     let message = if count > 1 {
         format!("已提交 {count} 条语句，影响 {rows_affected} 行 ({elapsed_ms} ms)")
     } else if stmt.is_ddl {
@@ -486,9 +492,13 @@ impl StructuredDbError {
                 .filter(|h| !h.is_empty())
                 .map(str::to_string)
                 .or_else(|| match code.as_str() {
-                    "23505" => Some("主键或唯一约束冲突，请检查已有记录或脚本中的重复值。".to_string()),
+                    "23505" => {
+                        Some("主键或唯一约束冲突，请检查已有记录或脚本中的重复值。".to_string())
+                    }
                     "23503" => Some("外键约束冲突，请确认关联父表记录已存在。".to_string()),
-                    "22P02" => Some("字段输入格式或数据类型无效，请检查字面量与类型转换。".to_string()),
+                    "22P02" => {
+                        Some("字段输入格式或数据类型无效，请检查字面量与类型转换。".to_string())
+                    }
                     "42P01" => Some("目标表或视图不存在，请确认当前 Schema 与表名。".to_string()),
                     "42703" => Some("列不存在，请检查字段名拼写或大小写引号。".to_string()),
                     "42601" => Some("SQL 语法错误，请检查报错位置附近的语法结构。".to_string()),
@@ -550,8 +560,8 @@ impl StructuredDbError {
     }
 }
 
-/// Keep all fragments on one connection. SQLx transactions also roll back on
-/// drop if the command is interrupted; MySQL DDL is never part of a script.
+/// Run all fragments on one connection. Discard unfinished remote transactions
+/// on interruption; MySQL DDL is never part of a script.
 async fn run_write_transaction(
     driver: &EngineDriver,
     lease: &ConnectionLease,
@@ -561,8 +571,8 @@ async fn run_write_transaction(
 ) -> Result<(u64, Vec<SqlStatementExecutionDto>), ApiError> {
     enum Tx {
         Sqlite(Connection),
-        Postgres(sqlx::Transaction<'static, sqlx::Postgres>),
-        Mysql(sqlx::Transaction<'static, sqlx::MySql>),
+        Postgres(RemoteTx<sqlx::Postgres>),
+        Mysql(RemoteTx<sqlx::MySql>),
     }
     let total_started = Instant::now();
     let closed = || ApiError::new(ErrorCode::ConnectionClosed, "SQL connection pool closed");
@@ -579,13 +589,14 @@ async fn run_write_transaction(
         }
         EngineDriver::Postgres(pg) => {
             let pool = pg.query_pool(&lease.conn_id).ok_or_else(closed)?;
-            Tx::Postgres(pool.begin().await.map_err(begin_error)?)
+            Tx::Postgres(RemoteTx::begin(&pool).await.map_err(begin_error)?)
         }
         EngineDriver::Mysql(my) => {
             let pool = my.query_pool(&lease.conn_id).ok_or_else(closed)?;
             if is_ddl {
                 let ddl_started = Instant::now();
-                return sqlx::Executor::execute(&pool, sql)
+                let mut conn = pool.acquire().await.map_err(begin_error)?;
+                return write_outcome::implicit_ddl(&mut conn, sql, 0)
                     .await
                     .map(|done| {
                         let affected = done.rows_affected();
@@ -604,46 +615,15 @@ async fn run_write_transaction(
                             raw_error: None,
                         }];
                         (affected, stmts)
-                    })
-                    .map_err(|e| {
-                        let structured = StructuredDbError::from_mysql_sqlx(e);
-                        let query_time_ms = ddl_started.elapsed().as_millis() as u64;
-                        let failed_stmt = SqlStatementExecutionDto {
-                            index: 1,
-                            start_line: Some(1),
-                            sql: sql.to_string(),
-                            status: "error".to_string(),
-                            rows_affected: 0,
-                            query_time_ms,
-                            message: structured.navicat_message.clone(),
-                            hint: structured.hint.clone(),
-                            db_code: structured.db_code.clone(),
-                            sql_state: structured.sql_state.clone(),
-                            raw_error: Some(structured.raw_error.clone()),
-                        };
-                        ApiError::new(
-                            ErrorCode::InvalidSql,
-                            format!("MySQL DDL failed: {}", structured.legacy_message),
-                        )
-                        .with_details(serde_json::json!({
-                            "navicatMessage": structured.navicat_message,
-                            "dbCode": structured.db_code,
-                            "sqlState": structured.sql_state,
-                            "hint": structured.hint,
-                            "rawError": structured.raw_error,
-                            "rolledBack": false,
-                            "queryTimeMs": query_time_ms,
-                            "totalElapsedMs": total_started.elapsed().as_millis() as u64,
-                            "statements": [failed_stmt],
-                        }))
                     });
             }
-            Tx::Mysql(pool.begin().await.map_err(begin_error)?)
+            Tx::Mysql(RemoteTx::begin(&pool).await.map_err(begin_error)?)
         }
     };
 
     let mut rows = 0;
-    let mut executed_statements: Vec<SqlStatementExecutionDto> = Vec::with_capacity(script.len().max(1));
+    let mut executed_statements: Vec<SqlStatementExecutionDto> =
+        Vec::with_capacity(script.len().max(1));
     for index in 0..script.len().max(1) {
         let part = script.get(index);
         let text = part.map_or(sql, |s| s.sql.as_str());
@@ -730,7 +710,10 @@ async fn run_write_transaction(
                 });
                 return Err(ApiError::new(
                     ErrorCode::InvalidSql,
-                    format!("{location}执行失败，{status}。{}", structured.legacy_message),
+                    format!(
+                        "{location}执行失败，{status}。{}",
+                        structured.legacy_message
+                    ),
                 )
                 .with_details(serde_json::json!({
                     "navicatMessage": structured.navicat_message,
@@ -750,11 +733,12 @@ async fn run_write_transaction(
         }
     }
     match tx {
-        Tx::Sqlite(conn) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
-        Tx::Postgres(tx) => tx.commit().await.map_err(|e| e.to_string()),
-        Tx::Mysql(tx) => tx.commit().await.map_err(|e| e.to_string()),
+        Tx::Sqlite(conn) => conn
+            .execute_batch("COMMIT")
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("COMMIT 失败：{e}")))?,
+        Tx::Postgres(tx) => tx.commit().await?,
+        Tx::Mysql(tx) => tx.commit().await?,
     }
-    .map_err(|e| ApiError::new(ErrorCode::Internal, format!("COMMIT 失败：{e}")))?;
     Ok((rows, executed_statements))
 }
 

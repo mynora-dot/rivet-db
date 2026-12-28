@@ -64,7 +64,10 @@ async fn p0d_fk_peek_enforces_foreign_key_masking_policy_and_generation() {
     let phone_idx = peek.columns.iter().position(|c| c.name == "phone").unwrap();
     if let ValueEnvelopeV2::Text { text } = &peek.rows[0][email_idx] {
         assert_ne!(text, "lin.chen@acme.dev", "FK Peek must mask email PII");
-        assert!(text.contains("***"), "masked email should contain ***: {text}");
+        assert!(
+            text.contains("***"),
+            "masked email should contain ***: {text}"
+        );
     } else {
         panic!("expected text email cell");
     }

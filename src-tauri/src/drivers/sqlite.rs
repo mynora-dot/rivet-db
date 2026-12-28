@@ -3,9 +3,8 @@ use crate::api::protocol_v1::ValueEnvelopeV2;
 use crate::drivers::error::DriverError;
 use crate::drivers::{
     ColumnMeta, ConnectionGeneration, ConnectionLease, DriverCapabilities, DriverConnectionConfig,
-    DriverFuture, EngineKind, ForeignKeyMeta, IndexMeta, PingInfo, RivetDriver,
-    SchemaObjectDetail, SchemaObjectKind, SchemaObjectListResponse, SchemaSnapshot, TableMeta,
-    TriggerMeta, ViewMeta,
+    DriverFuture, EngineKind, ForeignKeyMeta, IndexMeta, PingInfo, RivetDriver, SchemaObjectDetail,
+    SchemaObjectKind, SchemaObjectListResponse, SchemaSnapshot, TableMeta, TriggerMeta, ViewMeta,
 };
 use crate::sqlite::{open_readonly_worker_conn, value_ref_to_envelope_v2};
 use rusqlite::Connection;
@@ -461,12 +460,17 @@ impl SqliteDriver {
         match kind {
             SchemaObjectKind::Table => {
                 let tables = collect_sqlite_tables(&conn)?;
-                let tbl = tables
-                    .into_iter()
-                    .find(|t| t.name == name)
-                    .ok_or_else(|| DriverError::InvalidRequest(format!("table '{name}' not found")))?;
+                let tbl = tables.into_iter().find(|t| t.name == name).ok_or_else(|| {
+                    DriverError::InvalidRequest(format!("table '{name}' not found"))
+                })?;
                 let ddl = lookup_master_sql("table", name)
-                    .map(|s| if s.trim_end().ends_with(';') { s } else { format!("{s};") })
+                    .map(|s| {
+                        if s.trim_end().ends_with(';') {
+                            s
+                        } else {
+                            format!("{s};")
+                        }
+                    })
                     .unwrap_or_else(|| synthesize_sqlite_table_ddl(&tbl));
                 Ok(SchemaObjectDetail {
                     conn_id: lease.conn_id.clone(),
@@ -485,14 +489,19 @@ impl SqliteDriver {
             }
             SchemaObjectKind::View => {
                 let views = collect_sqlite_views(&conn)?;
-                let v = views
-                    .into_iter()
-                    .find(|v| v.name == name)
-                    .ok_or_else(|| DriverError::InvalidRequest(format!("view '{name}' not found")))?;
+                let v = views.into_iter().find(|v| v.name == name).ok_or_else(|| {
+                    DriverError::InvalidRequest(format!("view '{name}' not found"))
+                })?;
                 let ddl = v
                     .definition_sql
                     .clone()
-                    .map(|s| if s.trim_end().ends_with(';') { s } else { format!("{s};") })
+                    .map(|s| {
+                        if s.trim_end().ends_with(';') {
+                            s
+                        } else {
+                            format!("{s};")
+                        }
+                    })
                     .unwrap_or_default();
                 Ok(SchemaObjectDetail {
                     conn_id: lease.conn_id.clone(),
@@ -517,11 +526,19 @@ impl SqliteDriver {
                         i.name == name
                             && table_name.is_none_or(|t| t.is_empty() || i.table_name == t)
                     })
-                    .ok_or_else(|| DriverError::InvalidRequest(format!("index '{name}' not found")))?;
+                    .ok_or_else(|| {
+                        DriverError::InvalidRequest(format!("index '{name}' not found"))
+                    })?;
                 let ddl = idx
                     .definition_sql
                     .clone()
-                    .map(|s| if s.trim_end().ends_with(';') { s } else { format!("{s};") })
+                    .map(|s| {
+                        if s.trim_end().ends_with(';') {
+                            s
+                        } else {
+                            format!("{s};")
+                        }
+                    })
                     .unwrap_or_else(|| {
                         let uniq = if idx.unique { "UNIQUE " } else { "" };
                         let cols = idx
@@ -562,7 +579,13 @@ impl SqliteDriver {
                 let ddl = tr
                     .definition_sql
                     .clone()
-                    .map(|s| if s.trim_end().ends_with(';') { s } else { format!("{s};") })
+                    .map(|s| {
+                        if s.trim_end().ends_with(';') {
+                            s
+                        } else {
+                            format!("{s};")
+                        }
+                    })
                     .unwrap_or_default();
                 Ok(SchemaObjectDetail {
                     conn_id: lease.conn_id.clone(),
@@ -579,11 +602,11 @@ impl SqliteDriver {
                     routine: None,
                 })
             }
-            SchemaObjectKind::Function | SchemaObjectKind::Procedure => Err(
-                DriverError::UnsupportedCapability(
+            SchemaObjectKind::Function | SchemaObjectKind::Procedure => {
+                Err(DriverError::UnsupportedCapability(
                     "SQLite does not support persistent stored functions or procedures".into(),
-                ),
-            ),
+                ))
+            }
         }
     }
 }
@@ -616,8 +639,7 @@ fn collect_sqlite_tables(conn: &Connection) -> Result<Vec<TableMeta>, DriverErro
     }
 
     let mut pk_cols_by_table: HashMap<String, Vec<String>> = HashMap::new();
-    let mut cols_by_table: Vec<(String, Vec<ColumnMeta>)> =
-        Vec::with_capacity(table_names.len());
+    let mut cols_by_table: Vec<(String, Vec<ColumnMeta>)> = Vec::with_capacity(table_names.len());
 
     for name in &table_names {
         let is_without_rowid = *without_rowid_by_table
@@ -709,9 +731,7 @@ fn collect_sqlite_tables(conn: &Connection) -> Result<Vec<TableMeta>, DriverErro
                             Some(explicit) => explicit,
                             None => pk_cols_by_table
                                 .get(&to_table.to_ascii_lowercase())
-                                .and_then(|pks| {
-                                    usize::try_from(seq).ok().and_then(|i| pks.get(i))
-                                })
+                                .and_then(|pks| usize::try_from(seq).ok().and_then(|i| pks.get(i)))
                                 .cloned()
                                 .unwrap_or_else(|| "(unknown)".to_string()),
                         };
@@ -765,7 +785,9 @@ fn collect_sqlite_views(conn: &Connection) -> Result<Vec<ViewMeta>, DriverError>
         .prepare("SELECT name, sql FROM sqlite_master WHERE type='view' AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .map_err(|e| DriverError::Internal(e.to_string()))?;
     let rows: Vec<(String, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
         .map_err(|e| DriverError::Internal(e.to_string()))?
         .filter_map(Result::ok)
         .collect();
@@ -877,7 +899,11 @@ fn collect_sqlite_indexes(conn: &Connection) -> Result<Vec<IndexMeta>, DriverErr
             });
         }
     }
-    out.sort_by(|a, b| a.table_name.cmp(&b.table_name).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|a, b| {
+        a.table_name
+            .cmp(&b.table_name)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(out)
 }
 
@@ -944,7 +970,15 @@ fn synthesize_sqlite_table_ddl(tbl: &TableMeta) -> String {
         .columns
         .iter()
         .map(|c| {
-            let mut s = format!("  {} {}", q(&c.name), if c.data_type.is_empty() { "TEXT" } else { &c.data_type });
+            let mut s = format!(
+                "  {} {}",
+                q(&c.name),
+                if c.data_type.is_empty() {
+                    "TEXT"
+                } else {
+                    &c.data_type
+                }
+            );
             if !c.nullable {
                 s.push_str(" NOT NULL");
             }

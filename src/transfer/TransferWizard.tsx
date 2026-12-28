@@ -10,6 +10,7 @@ import {
 } from './types';
 
 export interface TransferWizardProps {
+  canImport: boolean;
   tableName: string;
   tableColumns: string[];
   importSourceHandle: string | null;
@@ -37,6 +38,7 @@ export interface TransferWizardProps {
 }
 
 export const TransferWizard: React.FC<TransferWizardProps> = ({
+  canImport,
   tableName,
   tableColumns,
   importSourceHandle,
@@ -53,7 +55,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
   onCancelTask,
   onClose,
 }) => {
-  const [mode, setMode] = useState<'import' | 'export'>('import');
+  const [mode, setMode] = useState<'import' | 'export'>(canImport ? 'import' : 'export');
   const [conflict, setConflict] = useState<ConflictMode>('upsert');
   const [literalNullAsSqlNull, setLiteralNullAsSqlNull] = useState(false);
   const [exportFormat, setExportFormat] = useState<ExportFormat>('csv');
@@ -113,9 +115,10 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
               <button
                 type="button"
                 className={`rv-seg-btn ${mode === 'import' ? 'is-active' : ''}`}
+                disabled={!canImport}
                 onClick={() => setMode('import')}
               >
-                导入 (RFC-4180)
+                {canImport ? '导入 (RFC-4180)' : 'CSV 导入仅支持 SQLite'}
               </button>
               <button
                 type="button"

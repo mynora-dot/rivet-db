@@ -359,10 +359,7 @@ pub fn sanitize_update_filename(raw: &str) -> Result<String, ApiError> {
         })
         .collect();
     if safe.is_empty() || safe.starts_with('.') {
-        return Err(ApiError::new(
-            ErrorCode::InvalidRequest,
-            "更新包文件名无效",
-        ));
+        return Err(ApiError::new(ErrorCode::InvalidRequest, "更新包文件名无效"));
     }
     Ok(safe)
 }
@@ -398,9 +395,9 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, ApiError> {
     let mut ctx = DigestContext::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(|e| {
-            ApiError::new(ErrorCode::Internal, format!("读取安装包失败: {e}"))
-        })?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("读取安装包失败: {e}")))?;
         if n == 0 {
             break;
         }
@@ -492,7 +489,10 @@ pub async fn check_shiphub_update(
             .unwrap_or_default();
         return Err(ApiError::new(
             ErrorCode::ConnectionFailed,
-            format!("ShipHub 暂时限流或预热中（HTTP {}）{hint}", status_code.as_u16()),
+            format!(
+                "ShipHub 暂时限流或预热中（HTTP {}）{hint}",
+                status_code.as_u16()
+            ),
         ));
     }
 
@@ -524,12 +524,9 @@ pub async fn check_shiphub_update(
         ));
     }
 
-    let data = envelope.data.ok_or_else(|| {
-        ApiError::new(
-            ErrorCode::ConnectionFailed,
-            "ShipHub 返回的更新数据为空",
-        )
-    })?;
+    let data = envelope
+        .data
+        .ok_or_else(|| ApiError::new(ErrorCode::ConnectionFailed, "ShipHub 返回的更新数据为空"))?;
 
     let asset = data.asset.map(|a| UpdateAssetDto {
         file_name: a.file_name,
@@ -586,7 +583,9 @@ pub async fn check_shiphub_update(
         } else {
             Some(data.tag_name)
         },
-        published_at: data.published_at.filter(|s| !s.is_empty() && !s.starts_with("0001-01-01")),
+        published_at: data
+            .published_at
+            .filter(|s| !s.is_empty() && !s.starts_with("0001-01-01")),
         changelog: if data.changelog.trim().is_empty() {
             None
         } else {
@@ -612,12 +611,8 @@ where
     let validated_url = validate_download_url(download_url)?;
     let safe_name = sanitize_update_filename(file_name)?;
     let expected_sha = validate_sha256_hex(expected_sha256)?;
-    fs::create_dir_all(runtime.updates_dir()).map_err(|e| {
-        ApiError::new(
-            ErrorCode::Internal,
-            format!("无法创建更新缓存目录: {e}"),
-        )
-    })?;
+    fs::create_dir_all(runtime.updates_dir())
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("无法创建更新缓存目录: {e}")))?;
 
     let download_id = format!("upd-{}", Uuid::new_v4());
     let final_path = runtime.updates_dir().join(&safe_name);
@@ -626,7 +621,9 @@ where
     if final_path.exists() {
         if let Ok(existing_sha) = compute_file_sha256(&final_path) {
             if existing_sha.eq_ignore_ascii_case(&expected_sha) {
-                let size_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(expected_size);
+                let size_bytes = fs::metadata(&final_path)
+                    .map(|m| m.len())
+                    .unwrap_or(expected_size);
                 runtime.register_verified(
                     download_id.clone(),
                     final_path.clone(),
@@ -671,10 +668,7 @@ where
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()
             .map_err(|e| {
-                ApiError::new(
-                    ErrorCode::Internal,
-                    format!("初始化下载客户端失败: {e}"),
-                )
+                ApiError::new(ErrorCode::Internal, format!("初始化下载客户端失败: {e}"))
             })?;
 
         let resp = client.get(validated_url).send().await.map_err(|e| {
@@ -702,7 +696,10 @@ where
                 .unwrap_or_default();
             return Err(ApiError::new(
                 ErrorCode::ConnectionFailed,
-                format!("下载网关繁忙或正在回源缓存（HTTP {}）{retry_hint}", status.as_u16()),
+                format!(
+                    "下载网关繁忙或正在回源缓存（HTTP {}）{retry_hint}",
+                    status.as_u16()
+                ),
             ));
         }
         if !status.is_success() {
@@ -720,10 +717,7 @@ where
         });
 
         let mut file = File::create(&part_path).map_err(|e| {
-            ApiError::new(
-                ErrorCode::Internal,
-                format!("无法创建临时更新文件: {e}"),
-            )
+            ApiError::new(ErrorCode::Internal, format!("无法创建临时更新文件: {e}"))
         })?;
 
         let mut digest = DigestContext::new(&SHA256);
@@ -738,23 +732,14 @@ where
                 on_event(UpdateDownloadEvent::Cancelled {
                     download_id: download_id.clone(),
                 });
-                return Err(ApiError::new(
-                    ErrorCode::TaskTerminal,
-                    "已取消更新包下载",
-                ));
+                return Err(ApiError::new(ErrorCode::TaskTerminal, "已取消更新包下载"));
             }
 
             let chunk = chunk_res.map_err(|e| {
-                ApiError::new(
-                    ErrorCode::ConnectionFailed,
-                    format!("下载更新包中断: {e}"),
-                )
+                ApiError::new(ErrorCode::ConnectionFailed, format!("下载更新包中断: {e}"))
             })?;
             file.write_all(&chunk).map_err(|e| {
-                ApiError::new(
-                    ErrorCode::Internal,
-                    format!("写入临时更新文件失败: {e}"),
-                )
+                ApiError::new(ErrorCode::Internal, format!("写入临时更新文件失败: {e}"))
             })?;
             digest.update(&chunk);
             downloaded += chunk.len() as u64;

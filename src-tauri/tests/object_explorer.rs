@@ -77,7 +77,11 @@ async fn p0b_sqlite_object_explorer_lazy_list_single_refresh_diff_and_guarded_dr
     };
 
     // 1. Unified SchemaSnapshot includes tables, views, indexes, and triggers
-    let snap = driver.as_driver().schema_snapshot(lease.clone()).await.unwrap();
+    let snap = driver
+        .as_driver()
+        .schema_snapshot(lease.clone())
+        .await
+        .unwrap();
     assert_eq!(snap.schemas, vec!["main"]);
     assert!(snap.tables.iter().any(|t| t.name == "orders"));
     assert!(snap.views.iter().any(|v| v.name == "v_vip_orders"));
@@ -127,7 +131,10 @@ async fn p0b_sqlite_object_explorer_lazy_list_single_refresh_diff_and_guarded_dr
     )
     .await
     .unwrap();
-    assert!(view_detail.ddl_sql.to_ascii_uppercase().contains("CREATE VIEW"));
+    assert!(view_detail
+        .ddl_sql
+        .to_ascii_uppercase()
+        .contains("CREATE VIEW"));
     assert!(view_detail.view.is_some());
 
     let tr_detail = get_schema_object_detail_with_registry(
@@ -143,7 +150,10 @@ async fn p0b_sqlite_object_explorer_lazy_list_single_refresh_diff_and_guarded_dr
     )
     .await
     .unwrap();
-    assert!(tr_detail.ddl_sql.to_ascii_uppercase().contains("CREATE TRIGGER"));
+    assert!(tr_detail
+        .ddl_sql
+        .to_ascii_uppercase()
+        .contains("CREATE TRIGGER"));
 
     // Stale generation MUST be rejected
     let stale_err = get_schema_object_detail_with_registry(
@@ -166,8 +176,7 @@ async fn p0b_sqlite_object_explorer_lazy_list_single_refresh_diff_and_guarded_dr
     target_snap.views.clear();
     target_snap.indexes.retain(|i| i.name != "idx_products_sku");
     let same_diff =
-        diff_schema_snapshots(EngineKind::Sqlite, EngineKind::Sqlite, &snap, &target_snap)
-            .unwrap();
+        diff_schema_snapshots(EngineKind::Sqlite, EngineKind::Sqlite, &snap, &target_snap).unwrap();
     assert_eq!(same_diff.mode, SchemaDiffMode::ExecutableSameEngine);
     assert!(same_diff.summary.added_objects >= 2);
     assert!(same_diff
@@ -175,9 +184,13 @@ async fn p0b_sqlite_object_explorer_lazy_list_single_refresh_diff_and_guarded_dr
         .iter()
         .any(|d| d.kind == SchemaObjectKind::View && d.name == "v_vip_orders"));
 
-    let cross_diff =
-        diff_schema_snapshots(EngineKind::Sqlite, EngineKind::Postgres, &snap, &target_snap)
-            .unwrap();
+    let cross_diff = diff_schema_snapshots(
+        EngineKind::Sqlite,
+        EngineKind::Postgres,
+        &snap,
+        &target_snap,
+    )
+    .unwrap();
     assert_eq!(cross_diff.mode, SchemaDiffMode::ReportOnlyCrossEngine);
     assert!(!cross_diff.executable);
     assert!(cross_diff.statements.is_empty());

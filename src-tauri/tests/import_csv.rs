@@ -95,6 +95,7 @@ fn csv_upsert_preserves_missing_columns_honors_literal_null_option_and_rolls_bac
     let csv_upsert =
         b"id,status,coupon\n1871549203847192576,PAID,NULL\n1871549203847192577,\"\",SAVE10\n";
     let req = ImportRequest {
+        task_id: None,
         conn_id: "pg-prod".into(),
         generation: 1,
         owner_id: "tab-import".into(),
@@ -287,6 +288,7 @@ fn csv_reader_is_true_streaming_rejects_duplicate_headers_and_rolls_back_cancel_
     let backend = InMemoryImportBackend::new();
     let table_cols = vec!["a".into(), "b".into(), "c".into()];
     let req = ImportRequest {
+        task_id: None,
         conn_id: "pg-prod".into(),
         generation: 1,
         owner_id: "tab-import".into(),

@@ -100,3 +100,51 @@ jobs:
         if: runner.os == 'Windows'
         shell: cmd
         run: pnpm.cmd build
+
+  live-databases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RIVET_TEST_PG_URL: postgres://rivet:rivet_test_pw@127.0.0.1:55432/rivet_test
+      RIVET_TEST_MYSQL_URL: mysql://root:rivet_test_pw@127.0.0.1:33306/rivet_test
+      RIVET_TEST_REDIS_HOST: 127.0.0.1
+      RIVET_TEST_REDIS_PORT: '56379'
+      RIVET_TEST_REDIS_PASSWORD: rivet_test_pw
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Tauri build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Start isolated database fixtures
+        run: docker compose -f docker-compose.test.yml up -d --wait --wait-timeout 150
+      - name: Run online integration tests and reject skipped fixtures
+        shell: bash
+        run: |
+          set -eo pipefail
+          cargo test --locked --manifest-path src-tauri/Cargo.toml \
+            --test postgres_integration --test postgres_cancel \
+            --test mysql_integration --test mysql_cancel \
+            --test navicat_core --test redis_workbench \
+            -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/rivet-live.log"
+          if grep -Fq '[SKIPPED]' "$RUNNER_TEMP/rivet-live.log"; then
+            echo '::error::A live database test did not run'
+            exit 1
+          fi
+      - name: Verify commit outcomes, cancellation, timeouts and recovery
+        shell: bash
+        run: |
+          set -eo pipefail
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --test live_reliability \
+            -- silence:: writes:: export_wait --ignored --nocapture --test-threads=5 \
+            2>&1 | tee "$RUNNER_TEMP/rivet-faults.log"
+          grep -Fq 'test result: ok. 15 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/rivet-faults.log"
+          if grep -Fq '[SKIPPED]' "$RUNNER_TEMP/rivet-faults.log"; then
+            echo '::error::A fault drill did not run'
+            exit 1
+          fi
+      - name: Remove database fixtures
+        if: always()
+        run: docker compose -f docker-compose.test.yml down -v

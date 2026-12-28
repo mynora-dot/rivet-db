@@ -72,6 +72,9 @@ export function evaluateDataSyncExecutionGate(
       reason: '请先执行无损数据比对预览',
     };
   }
+  if (preview.truncated) {
+    return { allowed: false, requiresConfirmation: false, reason: '比对结果已截断，仅供预览，不能执行同步' };
+  }
   const requiresConfirmation =
     truncateTargetFirst || (mode === 'fullMirror' && preview.deleteCount > 0);
 

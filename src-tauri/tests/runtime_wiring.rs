@@ -422,6 +422,7 @@ fn r2_10_empty_table_streaming_export_preserves_csv_header_and_r2_11_sqlite_upse
         &cap_store,
         &masking,
         &ExportRequest {
+            task_id: None,
             conn_id: "sq-1".into(),
             generation: 1,
             owner_id: "tab-1".into(),
@@ -474,6 +475,7 @@ fn r2_10_empty_table_streaming_export_preserves_csv_header_and_r2_11_sqlite_upse
         &backend,
         &csv[..],
         &ImportRequest {
+            task_id: None,
             conn_id: "sq-1".into(),
             generation: 1,
             owner_id: "tab-1".into(),
@@ -877,6 +879,7 @@ async fn r3_p1_sqlite_int_pk_non_nullable_env_staging_unlock_audit_and_async_exp
         &imp_backend,
         &dev_csv[..],
         &ImportRequest {
+            task_id: None,
             conn_id: saved_prod.id.clone(),
             generation: 1,
             owner_id: "tab-r3".into(),
@@ -914,6 +917,7 @@ async fn r3_p1_sqlite_int_pk_non_nullable_env_staging_unlock_audit_and_async_exp
             &local_caps,
             &local_masking,
             &ExportRequest {
+                task_id: None,
                 conn_id: "sq-r3".into(),
                 generation: 1,
                 owner_id: "tab-r3".into(),
@@ -1104,6 +1108,7 @@ async fn r4_p1_scoped_handle_purpose_single_use_import_audit_and_sqlite_text_pk_
         &backend,
         &csv_ok[..],
         &ImportRequest {
+            task_id: None,
             conn_id: saved.id.clone(),
             generation: 1,
             owner_id: "tab-r4".into(),
@@ -1135,6 +1140,7 @@ async fn r4_p1_scoped_handle_purpose_single_use_import_audit_and_sqlite_text_pk_
         &backend,
         &csv_cancel[..],
         &ImportRequest {
+            task_id: None,
             conn_id: saved.id.clone(),
             generation: 1,
             owner_id: "tab-r4".into(),
@@ -1165,6 +1171,7 @@ async fn r4_p1_scoped_handle_purpose_single_use_import_audit_and_sqlite_text_pk_
         &backend,
         &csv_cancel[..],
         &ImportRequest {
+            task_id: None,
             conn_id: saved.id,
             generation: 1,
             owner_id: "tab-r4".into(),

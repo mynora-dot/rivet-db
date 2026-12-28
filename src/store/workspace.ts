@@ -1,3 +1,4 @@
+import type { WriteNotice } from '../ipc/writeOutcome';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import {
   createInitialKeysetState,
@@ -79,6 +80,7 @@ export interface GridTabState {
   exactTotalRows: number | null;
   lastLoadedAtMs: number | null;
   hasInitialized: boolean;
+  verificationRequired?: string;
   stagedRows: Record<string, StagedRowSnapshot>;
   insertedRows: StagedInsertRow[];
 }
@@ -119,6 +121,7 @@ export interface TabView {
   sqlText: string;
   savedQueryId?: string;
   gridState?: GridTabState;
+  writeNotice?: WriteNotice;
   activeTaskId: string | null;
   result: QueryResultSnapshot;
 }
@@ -194,6 +197,7 @@ export interface WorkspaceStore {
   setTabConnection(tabId: string, connId: string): void;
   updateTabSql(tabId: string, sqlText: string): void;
   setTabSavedQuery(tabId: string, savedQueryId: string | undefined, title?: string): void;
+  setWriteNotice(tabId: string, notice?: WriteNotice): void;
   updateTabGridState(tabId: string, updater: (prev: GridTabState) => GridTabState): void;
   closeTab(tabId: string): Promise<void>;
   closeTabs(tabIds: string[], preferredActiveTabId?: string): Promise<void>;
@@ -550,6 +554,12 @@ export function createWorkspaceStore(
           ),
         },
       }));
+    },
+
+    setWriteNotice(tabId, notice) {
+      set((state) => ({ tabs: { ...state.tabs, tabs: state.tabs.tabs.map((t) =>
+        t.id === tabId ? { ...t, writeNotice: notice } : t,
+      ) } }));
     },
 
     updateTabGridState(tabId, updater) {
@@ -942,6 +952,9 @@ export function createWorkspaceStore(
               }
               return {
                 ...tab,
+                gridState: terminalStatus === 'Completed' && tab.gridState?.verificationRequired &&
+                  !tab.gridState.insertedRows.length && !Object.keys(tab.gridState.stagedRows).length
+                  ? { ...tab.gridState, verificationRequired: undefined } : tab.gridState,
                 result: {
                   ...tab.result,
                   totalRows: event.totalRows,

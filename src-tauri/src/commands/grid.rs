@@ -93,7 +93,12 @@ pub struct TableCountResponse {
 
 fn qualified_table_sql(engine: EngineKind, table: &QualifiedName) -> Result<String, ApiError> {
     let q_tbl = quote_ident_for_engine(engine, &table.name)?;
-    if let Some(schema) = table.schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(schema) = table
+        .schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if engine == EngineKind::Sqlite && schema.eq_ignore_ascii_case("main") {
             return Ok(q_tbl);
         }
@@ -227,48 +232,48 @@ pub async fn fk_peek_with_stores(
             let db_path = driver.sqlite_db_path(&lease).map_err(ApiError::from)?;
             let param = envelope_to_sqlite_param(&request.lookup_value)?;
             let sql = format!("SELECT * FROM {table_sql} WHERE {col_sql} = ?1 LIMIT {limit}");
-            tokio::task::spawn_blocking(move || -> Result<(Vec<ColumnMeta>, Vec<Vec<ValueEnvelopeV2>>), ApiError> {
-                let conn = open_readonly_worker_conn(&db_path)
-                    .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
-                let decls = collect_sqlite_declared_types_for_sql(&conn, &sql);
-                let mut stmt = conn
-                    .prepare(&sql)
-                    .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
-                let cols: Vec<ColumnMeta> = (0..stmt.column_count())
-                    .map(|idx| {
-                        let name = stmt.column_name(idx).unwrap_or("col").to_string();
-                        let decl = decls.get(&name).cloned();
-                        ColumnMeta {
-                            name,
-                            data_type: decl.unwrap_or_else(|| "TEXT".into()),
-                            nullable: true,
-                            is_primary_key: false,
+            tokio::task::spawn_blocking(
+                move || -> Result<(Vec<ColumnMeta>, Vec<Vec<ValueEnvelopeV2>>), ApiError> {
+                    let conn = open_readonly_worker_conn(&db_path)
+                        .map_err(|e| ApiError::new(ErrorCode::ConnectionFailed, e.to_string()))?;
+                    let decls = collect_sqlite_declared_types_for_sql(&conn, &sql);
+                    let mut stmt = conn
+                        .prepare(&sql)
+                        .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
+                    let cols: Vec<ColumnMeta> = (0..stmt.column_count())
+                        .map(|idx| {
+                            let name = stmt.column_name(idx).unwrap_or("col").to_string();
+                            let decl = decls.get(&name).cloned();
+                            ColumnMeta {
+                                name,
+                                data_type: decl.unwrap_or_else(|| "TEXT".into()),
+                                nullable: true,
+                                is_primary_key: false,
+                            }
+                        })
+                        .collect();
+                    let col_decls: Vec<Option<String>> =
+                        cols.iter().map(|c| decls.get(&c.name).cloned()).collect();
+                    let mut rows_iter = stmt
+                        .query([param])
+                        .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
+                    let mut out_rows = Vec::new();
+                    while let Some(row) = rows_iter
+                        .next()
+                        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+                    {
+                        let mut cells = Vec::with_capacity(col_decls.len());
+                        for (idx, decl) in col_decls.iter().enumerate() {
+                            let vr = row
+                                .get_ref(idx)
+                                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+                            cells.push(value_ref_to_envelope_v2(vr, decl.as_deref()));
                         }
-                    })
-                    .collect();
-                let col_decls: Vec<Option<String>> = cols
-                    .iter()
-                    .map(|c| decls.get(&c.name).cloned())
-                    .collect();
-                let mut rows_iter = stmt
-                    .query([param])
-                    .map_err(|e| ApiError::new(ErrorCode::InvalidSql, e.to_string()))?;
-                let mut out_rows = Vec::new();
-                while let Some(row) = rows_iter
-                    .next()
-                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
-                {
-                    let mut cells = Vec::with_capacity(col_decls.len());
-                    for (idx, decl) in col_decls.iter().enumerate() {
-                        let vr = row
-                            .get_ref(idx)
-                            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-                        cells.push(value_ref_to_envelope_v2(vr, decl.as_deref()));
+                        out_rows.push(cells);
                     }
-                    out_rows.push(cells);
-                }
-                Ok((cols, out_rows))
-            })
+                    Ok((cols, out_rows))
+                },
+            )
             .await
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))??
         }

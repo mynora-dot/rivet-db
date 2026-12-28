@@ -53,6 +53,8 @@ pub struct UnlockProdRequest {
     pub owner_id: String,
     pub reason: String,
     pub ticket: String,
+    // Never accept an identity assertion from WebView IPC. Filled only after OS approval.
+    #[serde(skip)]
     pub reauth_token: String,
     #[serde(default)]
     pub scopes: Option<CapabilityScopeDto>,

@@ -38,6 +38,8 @@ src-tauri/target/release/bundle/
 # --- Local Databases, Runtime Data & Secrets ---
 .env
 .env.*
+*.env
+.envrc
 !.env.example
 .direnv/
 *.db
@@ -53,6 +55,8 @@ src-tauri/target/release/bundle/
 *.sqlite-journal
 *.sqlite3-journal
 *.rdb
+*.dump
+*.bak
 # Allow built-in demo SQLite database asset
 !src-tauri/assets/sample_ecommerce.db
 
@@ -62,7 +66,12 @@ pgpass.conf
 .my.cnf
 id_rsa*
 id_ed25519*
+id_ecdsa*
+id_dsa*
+known_hosts
 *.pem
+*.crt
+*.cer
 *.key
 *.p8
 *.ppk
@@ -72,7 +81,18 @@ id_ed25519*
 *.pfx
 *.jks
 *.keystore
+*.kdbx
+*.ovpn
 *.ncx
+*.sig
+*.secret
+*.secrets
+secrets/
+.secrets/
+*.credentials
+*credentials*.json
+*secret*.json
+tauri.conf.local.json
 
 # --- IDE & Editors ---
 .idea/

@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
+import { AiAssistantPanel } from '../ai/AiAssistantPanel';
+import type { AiChatTurn } from '../ai/chatUtils';
 import type { SchemaSnapshotDto, SchemaTableDto } from '../ipc/query_v1';
-import type { ConnectionView } from '../store/connection';
+import type { ConnectionState, ConnectionView } from '../store/connection';
 import type { TabView } from '../store/workspace';
 import {
   IconCode,
@@ -11,13 +13,14 @@ import {
   IconPlay,
   IconRefresh,
   IconSearch,
+  IconSparkles,
   IconX,
 } from './Icons';
 import { NvIconConnection, NvIconTable, NvMiniTable } from './NavicatIcons';
 import { CustomSelect } from './Select';
 import { toast } from './Toast';
 
-export type RightInspectorTab = 'info' | 'snippets' | 'columns';
+export type RightInspectorTab = 'info' | 'snippets' | 'columns' | 'ai';
 
 export interface SqlSnippetItem {
   id: string;
@@ -130,10 +133,17 @@ export interface RightInspectorPanelProps {
   onChangeTabKind: (next: RightInspectorTab) => void;
   onClose: () => void;
   activeConn: ConnectionView | null;
+  activeConnState?: ConnectionState;
   generation: number;
   activeWorkspaceTab: TabView | null;
   selectedObjectTableName?: string | null;
   schemaSnapshot: SchemaSnapshotDto | null;
+  aiTurns?: AiChatTurn[];
+  aiExternalPrompt?: { id: number; prompt: string; attachSql?: boolean; attachError?: boolean } | null;
+  onChangeAiTurns?: (updater: (prev: AiChatTurn[]) => AiChatTurn[]) => void;
+  onConnectConnection?: () => void;
+  onOpenAiSettings?: () => void;
+  onInsertAiNewTab?: (sql: string) => void;
   onInsertSnippet: (sql: string, label: string) => void;
   onRefreshSchema: () => void;
   onOpenTable: (tableName: string) => void;
@@ -146,10 +156,17 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   onChangeTabKind,
   onClose,
   activeConn,
+  activeConnState = 'ready',
   generation,
   activeWorkspaceTab,
   selectedObjectTableName,
   schemaSnapshot,
+  aiTurns = [],
+  aiExternalPrompt = null,
+  onChangeAiTurns,
+  onConnectConnection,
+  onOpenAiSettings,
+  onInsertAiNewTab,
   onInsertSnippet,
   onRefreshSchema,
   onOpenTable,
@@ -251,6 +268,16 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             title="表与字段速查 (Schema Outline)"
           >
             <IconColumns size={14} />
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTabKind === 'ai'}
+            className={`rv-inspector-tab-btn is-ai-tab ${activeTabKind === 'ai' ? 'is-active' : ''}`}
+            onClick={() => onChangeTabKind('ai')}
+            title="AI SQL 多轮助手 (Schema-Only)"
+          >
+            <IconSparkles size={13} />
           </button>
         </div>
         <button
@@ -528,6 +555,46 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             />
           </div>
         </>
+      )}
+
+      {/* Tab 4: Docked Multi-Turn AI SQL Assistant */}
+      {activeTabKind === 'ai' && (
+        activeConn ? (
+          <AiAssistantPanel
+            connId={activeConn.id}
+            connName={activeConn.name}
+            connectionState={activeConnState}
+            generation={generation}
+            availableTables={(schemaSnapshot?.tables ?? []).map((t) => t.name)}
+            focusedTableName={focusedTable?.name ?? null}
+            activeSqlText={activeWorkspaceTab?.kind === 'sql' ? activeWorkspaceTab.sqlText : ''}
+            activeSqlError={
+              activeWorkspaceTab?.kind === 'sql' ? activeWorkspaceTab.result.lastError : null
+            }
+            canInsertIntoActiveEditor={activeWorkspaceTab?.kind === 'sql'}
+            externalPromptRequest={aiExternalPrompt}
+            turns={aiTurns}
+            onChangeTurns={onChangeAiTurns ?? (() => {})}
+            onConnectConnection={onConnectConnection}
+            onOpenAiSettings={onOpenAiSettings}
+            onInsertIntoActiveEditor={(sql) => onInsertSnippet(sql, 'AI SQL')}
+            onInsertSqlNewTab={
+              onInsertAiNewTab ?? ((sql) => onInsertSnippet(sql, 'AI 生成 SQL'))
+            }
+          />
+        ) : (
+          <div className="rv-ai-empty" style={{ padding: 20 }}>
+            <div className="rv-ai-empty-head">
+              <span className="rv-ai-empty-badge">
+                <IconSparkles size={16} />
+              </span>
+              <div className="rv-ai-empty-title">请先选择数据库连接</div>
+              <div className="rv-ai-empty-sub">
+                在左侧连接树中选择并打开任意数据库后，即可开始多轮 AI SQL 生成与排错。
+              </div>
+            </div>
+          </div>
+        )
       )}
     </aside>
   );
