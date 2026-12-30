@@ -34,12 +34,27 @@ const ROW_H = 26;
 function computeAutoLayout(tables: SchemaTableDto[]): Record<string, NodePos> {
   const out: Record<string, NodePos> = {};
   const cols = Math.max(1, Math.min(3, Math.ceil(Math.sqrt(tables.length || 1))));
+  const rowsCount = Math.ceil(tables.length / cols);
+  const rowY: number[] = [];
+  let curY = 40;
+  for (let r = 0; r < rowsCount; r++) {
+    rowY.push(curY);
+    let maxH = 180;
+    for (let c = 0; c < cols; c++) {
+      const tbl = tables[r * cols + c];
+      if (tbl) {
+        const h = CARD_HEADER_H + Math.max(1, tbl.columns.length) * ROW_H + 16;
+        if (h > maxH) maxH = h;
+      }
+    }
+    curY += maxH + 44;
+  }
   tables.forEach((t, idx) => {
     const col = idx % cols;
     const row = Math.floor(idx / cols);
     out[t.name] = {
-      x: 44 + col * (CARD_WIDTH + 84),
-      y: 44 + row * 240,
+      x: 44 + col * (CARD_WIDTH + 96),
+      y: rowY[row] ?? 40,
     };
   });
   return out;
@@ -209,16 +224,30 @@ export const ErDiagram: React.FC<ErDiagramProps> = ({ connId, snapshot, onOpenTa
     return m;
   }, [tables]);
 
+  const stageSize = useMemo(() => {
+    let maxX = 760;
+    let maxY = 520;
+    for (const t of tables) {
+      const pos = positions[t.name] ?? { x: 40, y: 40 };
+      const cardH = CARD_HEADER_H + Math.max(1, t.columns.length) * ROW_H + 16;
+      maxX = Math.max(maxX, pos.x + CARD_WIDTH + 96);
+      maxY = Math.max(maxY, pos.y + cardH + 72);
+    }
+    return { width: maxX, height: maxY };
+  }, [positions, tables]);
+
   return (
     <div className="rv-sql-workspace">
       <div className="rv-sql-toolbar">
         <div className="rv-grid-toolbar-group">
           <IconShare2 size={14} />
           <strong>交互式 ER 关系图</strong>
-          <span className="rv-muted mono">
+          <span
+            className="rv-muted mono"
+            title={schemaHash ? `Schema Hash: ${schemaHash}` : undefined}
+          >
             · {tables.length} 表 · {snapshot?.views?.length ?? 0} 视图 ·{' '}
             {snapshot?.indexes?.length ?? 0} 索引 · {edges.length} 条外键
-            {schemaHash ? ` · ${schemaHash}` : ''}
           </span>
         </div>
 
@@ -267,9 +296,14 @@ export const ErDiagram: React.FC<ErDiagramProps> = ({ connId, snapshot, onOpenTa
         <div className="rv-er-viewport">
           <div
             className="rv-er-stage"
-            style={{ transform: `scale(${zoom})`, transformOrigin: '0 0' }}
+            style={{
+              width: stageSize.width,
+              height: stageSize.height,
+              transform: `scale(${zoom})`,
+              transformOrigin: '0 0',
+            }}
           >
-            <svg className="rv-er-svg" width="2400" height="1600">
+            <svg className="rv-er-svg" width={stageSize.width} height={stageSize.height}>
               {edges.map((e) => {
                 const dx = Math.max(48, Math.abs(e.x2 - e.x1) * 0.45);
                 const c1x = e.x1 <= e.x2 ? e.x1 + dx : e.x1 - dx;

@@ -130,13 +130,13 @@ const NAV_ITEMS: Array<{
   label: string;
   icon: React.ReactNode;
 }> = [
-  { id: 'updates', label: '更新与关于', icon: <IconDownload size={14} /> },
   { id: 'appearance', label: '外观与常规', icon: <IconMonitor size={14} /> },
   { id: 'editorGrid', label: '编辑器与网格', icon: <IconTerminal size={14} /> },
   { id: 'security', label: '安全与审计', icon: <IconShield size={14} /> },
   { id: 'ai', label: 'AI 助手', icon: <IconSparkles size={14} /> },
   { id: 'storage', label: '存储与诊断', icon: <IconHardDrive size={14} /> },
   { id: 'shortcuts', label: '快捷键', icon: <IconKeyboard size={14} /> },
+  { id: 'updates', label: '更新与关于', icon: <IconDownload size={14} /> },
 ];
 
 const ToggleSwitch: React.FC<{

@@ -285,7 +285,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
   const activeConflict = CONFLICT_OPTIONS.find((c) => c.value === conflict) ?? CONFLICT_OPTIONS[0]!;
 
   return (
-    <div className="rv-modal-backdrop" onClick={onClose}>
+    <div className="rv-modal-backdrop is-centered" onClick={onClose}>
       <div
         className="rv-modal rv-nv-classic-wizard"
         role="dialog"
@@ -853,11 +853,15 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
         {/* Classic Navicat Right-Aligned Wizard Footer: <<  < 上一步  下一步 >  >>  取消 */}
         <div className="rv-nv-cwiz-footer">
           <div className="rv-nv-cwiz-footer-left">
-            {isRunning && (
+            {isRunning ? (
               <button type="button" className="btn btn-danger" onClick={onCancelTask}>
                 <IconSquare size={10} />
                 <span>中止</span>
               </button>
+            ) : (
+              <span className="rv-muted mono" style={{ fontSize: 11.5 }}>
+                第 {step} / {maxStep} 步
+              </span>
             )}
           </div>
 
@@ -888,7 +892,7 @@ export const TransferWizard: React.FC<TransferWizardProps> = ({
               <>
                 <button
                   type="button"
-                  className="btn rv-nv-cwiz-nav-btn is-next"
+                  className="btn btn-primary rv-nv-cwiz-nav-btn is-next"
                   disabled={!canGoNext}
                   onClick={() => setStep((s) => Math.min(maxStep, s + 1))}
                 >

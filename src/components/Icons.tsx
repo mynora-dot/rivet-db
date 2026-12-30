@@ -204,6 +204,13 @@ export const IconChevronLeft: React.FC<IconProps> = ({ size = 13, className }) =
   </svg>
 );
 
+export const IconChevronsUp: React.FC<IconProps> = ({ size = 13, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m17 11-5-5-5 5" />
+    <path d="m17 18-5-5-5 5" />
+  </svg>
+);
+
 export const IconPanelRight: React.FC<IconProps> = ({ size = 14, className }) => (
   <svg {...baseProps(size, className)}>
     <rect x="3" y="3" width="18" height="18" rx="2" />

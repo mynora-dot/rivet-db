@@ -1766,6 +1766,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 </button>
               )}
             </div>
+            {!editable && (
+              <span
+                className="rv-grid-readonly-chip"
+                title="当前连接处于只读模式，记录增删改按钮已禁用"
+              >
+                只读
+              </span>
+            )}
             <span className="rv-grid-tb-sep" aria-hidden="true" />
             <span className="rv-muted">
               {filterText.trim()

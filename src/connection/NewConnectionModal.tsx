@@ -672,7 +672,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                 <div className="rv-conn-nv-body" role="listbox" aria-label="选择数据库引擎">
                   {filteredEngines.length > 0 ? (
                     <>
-                      {filteredRecentEngines.length > 0 && (
+                      {filteredEngines.length > 4 && filteredRecentEngines.length > 0 && (
                         <section className="rv-conn-nv-section">
                           <div className="rv-conn-nv-section-title">最近使用过的</div>
                           <div
@@ -716,7 +716,9 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                       )}
 
                       <section className="rv-conn-nv-section">
-                        <div className="rv-conn-nv-section-title">全部</div>
+                        <div className="rv-conn-nv-section-title">
+                          {filteredEngines.length > 4 ? '全部' : '数据库引擎'}
+                        </div>
                         <div
                           className={
                             pickerViewMode === 'grid'
@@ -725,9 +727,12 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                           }
                         >
                           {filteredEngines.map((item) => {
+                            const showRecent =
+                              filteredEngines.length > 4 && filteredRecentEngines.length > 0;
                             const isSelected =
                               engine === item.id &&
-                              (selectedPickerSection === 'all' ||
+                              (!showRecent ||
+                                selectedPickerSection === 'all' ||
                                 filteredRecentEngines.every((r) => r.id !== item.id));
                             return (
                               <button

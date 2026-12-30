@@ -145,16 +145,32 @@
   background: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
-/* Classic Navicat Bottom Table Navigation & Editing Strip */
+/* Classic Navicat Bottom Table Navigation & Editing Strip (28px 3-Pane Baseline) */
 .rv-grid-result-footer {
-  height: 30px;
-  min-height: 30px;
+  height: 28px;
+  min-height: 28px;
   background: var(--bg-header-grad);
-  border-top: 1px solid var(--border-default);
+  border-top: 1px solid var(--border-subtle);
   padding: 0 8px;
   gap: 8px;
   container-type: inline-size;
   container-name: grid-footer;
+}
+
+.rv-grid-readonly-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .rv-grid-result-footer-group {
@@ -409,12 +425,12 @@
 .rv-nv-ctx-select {
   height: 24px;
   min-width: 0;
-  width: 176px;
-  max-width: 204px;
+  width: 214px;
+  max-width: 248px;
 }
 
 .rv-nv-ctx-select.is-db {
-  width: 164px;
+  width: 152px;
   max-width: 192px;
 }
 
@@ -829,4 +845,761 @@
   display: inline-flex;
   align-items: center;
   min-width: 0;
+}
+
+/* ============================================================================
+ * Authentic Navicat 17 Table Designer (Create & Alter Table)
+ * ============================================================================ */
+.rv-nv-td-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+.rv-nv-td-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.rv-nv-td-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-nv-td-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.rv-nv-td-btn.is-active {
+  background: #E8F2FF;
+  border-color: #93C5FD;
+  color: #1D4ED8;
+}
+
+:root:not([data-theme='light']) .rv-nv-td-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.rv-nv-td-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.rv-nv-td-ico {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.rv-nv-td-ico.is-blue {
+  color: #2563EB;
+}
+
+.rv-nv-td-ico.is-amber {
+  color: #EA8C00;
+}
+
+.rv-nv-td-circle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+  border: 1px solid currentColor;
+}
+
+.rv-nv-td-circle.is-green {
+  color: #22A559;
+  background: rgba(34, 165, 89, 0.08);
+}
+
+.rv-nv-td-circle.is-blue {
+  color: #2563EB;
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.rv-nv-td-circle.is-red {
+  color: #DC2626;
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.rv-nv-td-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-subtle);
+  margin: 0 4px;
+  flex-shrink: 0;
+}
+
+.rv-nv-td-toolbar-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.rv-nv-td-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rv-nv-td-name-chip {
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 3px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.rv-nv-td-name-chip:hover {
+  border-color: var(--accent);
+}
+
+/* Row 2: Classic Attached Navicat Folder Sub-Tabs */
+.rv-nv-td-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.rv-nv-td-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 11px;
+  border: 0;
+  border-right: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.rv-nv-td-tab:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.55);
+}
+
+:root:not([data-theme='light']) .rv-nv-td-tab:hover {
+  background: var(--bg-hover);
+}
+
+.rv-nv-td-tab.is-active {
+  color: var(--text-primary);
+  font-weight: 500;
+  background: var(--bg-canvas);
+  border-right-color: var(--border-default);
+  box-shadow: 0 1px 0 0 var(--bg-canvas);
+}
+
+/* Main Split Workspace */
+.rv-nv-td-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--bg-canvas);
+}
+
+.rv-nv-td-grid-pane,
+.rv-nv-td-full-pane {
+  overflow: auto;
+  min-height: 96px;
+  background: var(--bg-canvas);
+}
+
+.rv-nv-td-full-pane {
+  flex: 1 1 auto;
+}
+
+/* Spreadsheet-Like Table Designer Grid */
+.rv-nv-td-grid {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  background: var(--bg-canvas);
+}
+
+.rv-nv-td-grid thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 24px;
+  padding: 0 7px;
+  text-align: left;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-default);
+  border-right: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rv-nv-td-grid thead th:last-child {
+  border-right: 0;
+}
+
+.rv-nv-td-gutter-th {
+  width: 18px !important;
+  padding: 0 !important;
+  border-right: 1px solid var(--border-default) !important;
+}
+
+.rv-nv-td-grid tbody tr {
+  height: 24px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.rv-nv-td-grid tbody tr:hover {
+  background: #F8FAFC;
+}
+
+:root:not([data-theme='light']) .rv-nv-td-grid tbody tr:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.rv-nv-td-grid tbody tr.is-selected {
+  background: #F4F8FF;
+}
+
+:root:not([data-theme='light']) .rv-nv-td-grid tbody tr.is-selected {
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.rv-nv-td-gutter-td {
+  width: 18px;
+  padding: 0;
+  text-align: center;
+  background: var(--bg-canvas);
+  border-right: 1px solid var(--border-default);
+  vertical-align: middle;
+}
+
+.rv-nv-td-grid tbody tr.is-selected .rv-nv-td-gutter-td {
+  background: #D8E6FA;
+}
+
+:root:not([data-theme='light']) .rv-nv-td-grid tbody tr.is-selected .rv-nv-td-gutter-td {
+  background: rgba(59, 130, 246, 0.28);
+}
+
+.rv-nv-td-row-caret {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  border-top: 3.5px solid transparent;
+  border-bottom: 3.5px solid transparent;
+  border-left: 5px solid #2563EB;
+}
+
+.rv-nv-td-cell {
+  padding: 0;
+  height: 24px;
+  border-right: 1px solid var(--border-subtle);
+  vertical-align: middle;
+  overflow: hidden;
+}
+
+.rv-nv-td-cell:last-child {
+  border-right: 0;
+}
+
+.rv-nv-td-cell.is-center {
+  text-align: center;
+}
+
+.rv-nv-td-cell.is-key-cell {
+  cursor: pointer;
+  user-select: none;
+}
+
+.rv-nv-td-cell.is-key-cell:hover {
+  background: rgba(37, 99, 235, 0.06);
+}
+
+.rv-nv-td-key-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.rv-nv-td-key-seq {
+  font-size: 10px;
+  font-weight: 600;
+  color: #B45309;
+}
+
+.rv-nv-td-input,
+.rv-nv-td-select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: 23px;
+  padding: 0 4px 0 6px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 23px;
+  box-sizing: border-box;
+}
+
+.rv-nv-td-input:focus,
+.rv-nv-td-select:focus {
+  background: #EFF6FF;
+  box-shadow: inset 0 0 0 1.5px #2563EB;
+}
+
+:root:not([data-theme='light']) .rv-nv-td-input:focus,
+:root:not([data-theme='light']) .rv-nv-td-select:focus {
+  background: rgba(37, 99, 235, 0.16);
+  box-shadow: inset 0 0 0 1.5px #60A5FA;
+}
+
+.rv-nv-td-input:disabled {
+  background: transparent;
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.rv-nv-td-chk {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: #2563EB;
+  cursor: pointer;
+}
+
+.rv-nv-td-empty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Horizontal Splitter (Navicat Rounded Line Handle) */
+.rv-nv-td-splitter {
+  height: 9px;
+  min-height: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-canvas);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: row-resize;
+  flex-shrink: 0;
+}
+
+.rv-nv-td-splitter-pill {
+  width: 96%;
+  height: 3px;
+  border-radius: 999px;
+  background: #C4CAD4;
+  transition: background var(--dur-fast) ease;
+}
+
+:root:not([data-theme='light']) .rv-nv-td-splitter-pill {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.rv-nv-td-splitter:hover .rv-nv-td-splitter-pill {
+  background: #94A3B8;
+}
+
+/* Bottom Field Properties & Options Form */
+.rv-nv-td-props-pane,
+.rv-nv-td-form-pane {
+  flex: 1 1 auto;
+  min-height: 84px;
+  overflow: auto;
+  padding: 12px 16px;
+  background: var(--bg-canvas);
+}
+
+.rv-nv-td-props-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 520px;
+}
+
+.rv-nv-td-prop-row {
+  display: grid;
+  grid-template-columns: 112px minmax(220px, 280px);
+  align-items: center;
+  gap: 10px;
+}
+
+.rv-nv-td-prop-label {
+  font-size: 12px;
+  color: var(--text-primary);
+  text-align: left;
+  user-select: none;
+}
+
+.rv-nv-td-prop-label.is-disabled,
+.rv-nv-td-prop-check.is-disabled {
+  color: var(--text-muted);
+  opacity: 0.72;
+  cursor: default;
+}
+
+.rv-nv-td-bottom-divider {
+  height: 1px;
+  background: var(--border-default);
+  flex-shrink: 0;
+}
+
+.rv-nv-td-props-pane.is-index-props {
+  flex: 0 0 auto;
+  padding: 10px 14px 12px;
+}
+
+.rv-nv-td-props-form.is-options-form {
+  max-width: 440px;
+  gap: 6px;
+}
+
+.rv-nv-td-prop-row.is-short-num {
+  grid-template-columns: 112px 132px;
+}
+
+.rv-nv-td-prop-row.is-full-check {
+  grid-template-columns: 1fr;
+}
+
+.rv-nv-td-prop-input.is-num-right {
+  text-align: right;
+}
+
+.rv-nv-td-partition-row {
+  margin-top: 4px;
+}
+
+.rv-nv-td-partition-btn {
+  width: 244px;
+  height: 24px;
+  border: 1px solid var(--border-default);
+  border-radius: 3px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.rv-nv-td-partition-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.rv-nv-td-partition-box {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Trigger Bottom Definition Pane (Exact Navicat "定义" Sub-Tab + Line-Numbered Editor) */
+.rv-nv-td-trigger-def-wrap {
+  flex: 0 0 30%;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+}
+
+.rv-nv-td-subtab-strip {
+  display: flex;
+  align-items: stretch;
+  height: 24px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.rv-nv-td-subtab-item {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  border-right: 1px solid var(--border-subtle);
+}
+
+.rv-nv-td-code-editor-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  background: var(--bg-canvas);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.rv-nv-td-code-textarea {
+  flex: 1 1 auto;
+  border: 0;
+  outline: none;
+  resize: none;
+  padding: 8px 10px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* Comment Tab: Clean Edge-to-Edge Pure-White Canvas (Matches Screenshot 7) */
+.rv-nv-td-comment-pane {
+  flex: 1 1 auto;
+  display: flex;
+  padding: 0;
+  background: var(--bg-canvas);
+}
+
+.rv-nv-td-comment-area {
+  width: 100%;
+  height: 100%;
+  min-height: 160px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: none;
+  outline: none;
+}
+
+/* SQL Preview Sub-Tabs (更改 | DDL) & Blue SQL Keywords (Matches Screenshot 8) */
+.rv-nv-td-sql-subtabs {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.rv-nv-td-sql-subtab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.rv-nv-td-sql-subtab:hover {
+  color: var(--text-primary);
+}
+
+.rv-nv-td-sql-subtab.is-active {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.rv-nv-td-sql-subtab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  bottom: 0;
+  height: 2px;
+  background: #0078D7;
+}
+
+.rv-nv-sql-kw {
+  color: #0066CC;
+  font-weight: 500;
+}
+
+:root:not([data-theme='light']) .rv-nv-sql-kw {
+  color: #60A5FA;
+}
+
+/* Bottom Summary Strip (Matches Screenshots 3 & 6) */
+.rv-nv-td-footer {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  min-height: 28px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.rv-nv-td-footer-cell {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 12px;
+  min-width: 120px;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.rv-nv-td-prop-control {
+  display: flex;
+  align-items: center;
+}
+
+.rv-nv-td-prop-input,
+.rv-nv-td-prop-select {
+  width: 100%;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--border-default);
+  border-radius: 2px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.rv-nv-td-prop-input:focus,
+.rv-nv-td-prop-select:focus {
+  border-color: var(--accent);
+}
+
+.rv-nv-td-prop-input:disabled {
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+}
+
+.rv-nv-td-prop-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.rv-nv-td-prop-check input[type='checkbox'] {
+  width: 13px;
+  height: 13px;
+  accent-color: #2563EB;
+}
+
+/* SQL Preview Tab */
+.rv-nv-td-sql-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+}
+
+.rv-nv-td-plan-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+.rv-nv-td-sql-viewer {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: auto;
+  background: var(--bg-canvas);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.rv-nv-td-sql-gutter {
+  min-width: 36px;
+  padding: 10px 8px;
+  text-align: right;
+  color: var(--text-muted);
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border-subtle);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.rv-nv-td-sql-code {
+  flex: 1;
+  margin: 0;
+  padding: 10px 14px;
+  color: var(--text-primary);
+  white-space: pre;
+  overflow-x: auto;
 }

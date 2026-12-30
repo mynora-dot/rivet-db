@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ContextMenu, type ContextMenuState } from '../components/ContextMenu';
 import {
   IconColumns,
@@ -79,6 +79,7 @@ function formatDataLength(bytes?: number | null): string {
 export interface ObjectsBrowserPaneProps {
   activeConn: ConnectionView | null;
   connectionState: ConnectionState;
+  readOnly?: boolean;
   activeSchema?: string | null;
   schemaSnapshot: SchemaSnapshotDto | null;
   savedQueries: SavedQueryDto[];
@@ -91,6 +92,7 @@ export interface ObjectsBrowserPaneProps {
   onOpenTableData: (tableName: string) => void;
   onDesignTable: (tableName: string) => void;
   onCreateTable: () => void;
+  onCreateObject?: (category: Exclude<ObjectsCategory, 'tables' | 'queries'>) => void;
   onRequestDropTable: (table: SchemaTableDto) => void;
   onOpenObjectInspector: (opts: {
     kind: SchemaObjectKindDto;
@@ -123,6 +125,7 @@ const CATEGORY_LABELS: Record<ObjectsCategory, string> = {
 export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
   activeConn,
   connectionState,
+  readOnly = false,
   activeSchema = null,
   schemaSnapshot,
   savedQueries,
@@ -134,6 +137,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
   onOpenTableData,
   onDesignTable,
   onCreateTable,
+  onCreateObject,
   onRequestDropTable,
   onOpenObjectInspector,
   onRequestDropObject,
@@ -148,6 +152,20 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
     selectedTableName ? `table:${activeSchema ?? 'main'}:${selectedTableName}` : null,
   );
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+
+  useEffect(() => {
+    if (category === 'tables' && selectedTableName) {
+      const schemaKey =
+        activeSchema ||
+        (activeConn?.engine === 'sqlite'
+          ? 'main'
+          : activeConn?.database || activeConn?.defaultSchema) ||
+        'main';
+      setSelectedId(`table:${schemaKey}:${selectedTableName}`);
+    } else if (!selectedTableName) {
+      setSelectedId(null);
+    }
+  }, [activeConn?.database, activeConn?.defaultSchema, activeConn?.engine, activeSchema, category, selectedTableName]);
 
   const connSavedQueries = useMemo(() => {
     if (!activeConn) return savedQueries;
@@ -457,8 +475,85 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
     setCtxMenu({ x: e.clientX, y: e.clientY, items: menuItems });
   };
 
-  const isDisconnected = category !== 'queries' && connectionState !== 'ready';
+  const isDisconnected = category !== 'queries' && (!activeConn || connectionState !== 'ready');
+  const isTransferDisabled = !activeConn || connectionState !== 'ready';
+  const isReadOnlyCategory = Boolean(readOnly && category !== 'queries');
+  const isSqliteTables = category === 'tables' && activeConn?.engine === 'sqlite';
   const catLabel = CATEGORY_LABELS[category];
+  const createActionLabel =
+    category === 'tables'
+      ? '新建表'
+      : category === 'queries'
+        ? '新建查询'
+        : `新建${catLabel}`;
+  const handleCreateCategoryObject = () => {
+    if (isReadOnlyCategory) return;
+    if (category === 'tables') {
+      onCreateTable();
+      return;
+    }
+    if (category === 'queries') {
+      onNewQuery();
+      return;
+    }
+    if (onCreateObject) {
+      onCreateObject(category);
+      return;
+    }
+    onNewQuery();
+  };
+
+  const handleBodyKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isDisconnected || items.length === 0) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    const currentIdx = selectedId ? items.findIndex((it) => it.id === selectedId) : -1;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const nextIdx = currentIdx < items.length - 1 ? currentIdx + 1 : 0;
+      const target = items[nextIdx];
+      if (target) handleSelectItem(target);
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prevIdx = currentIdx > 0 ? currentIdx - 1 : items.length - 1;
+      const target = items[prevIdx];
+      if (target) handleSelectItem(target);
+      return;
+    }
+    if (e.key === 'Home') {
+      e.preventDefault();
+      if (items[0]) handleSelectItem(items[0]);
+      return;
+    }
+    if (e.key === 'End') {
+      e.preventDefault();
+      const last = items[items.length - 1];
+      if (last) handleSelectItem(last);
+      return;
+    }
+    if (e.key === 'Enter' && selectedItem) {
+      e.preventDefault();
+      handleOpenItem(selectedItem);
+      return;
+    }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedItem && !isReadOnlyCategory) {
+      e.preventDefault();
+      handleDeleteItem(selectedItem);
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (filterText) {
+        setFilterText('');
+      } else {
+        setSelectedId(null);
+        onSelectTable(null);
+      }
+    }
+  };
 
   return (
     <section className="rv-objects-pane" aria-label="对象浏览器">
@@ -468,7 +563,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
           <button
             type="button"
             className="rv-objects-act-btn"
-            disabled={!selectedItem}
+            disabled={isDisconnected || !selectedItem}
             onClick={() => selectedItem && handleOpenItem(selectedItem)}
             title={
               category === 'tables'
@@ -492,7 +587,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
             <button
               type="button"
               className="rv-objects-act-btn"
-              disabled={!selectedItem}
+              disabled={isDisconnected || !selectedItem}
               onClick={() => selectedItem && onDesignTable(selectedItem.name)}
               title="设计表结构 (列 / 索引 / 外键)"
             >
@@ -501,35 +596,29 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
             </button>
           )}
 
-          {category === 'queries' ? (
-            <button
-              type="button"
-              className="rv-objects-act-btn"
-              onClick={() => onNewQuery()}
-              title="新建 SQL 查询 (Ctrl+T)"
-            >
-              <IconPlus size={12} />
-              <span>新建查询</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="rv-objects-act-btn"
-              disabled={connectionState !== 'ready'}
-              onClick={onCreateTable}
-              title="在当前数据库新建表"
-            >
-              <IconPlus size={12} />
-              <span>新建表</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="rv-objects-act-btn"
+            disabled={(category !== 'queries' && isDisconnected) || isReadOnlyCategory}
+            onClick={handleCreateCategoryObject}
+            title={
+              isReadOnlyCategory
+                ? '当前连接处于只读模式'
+                : category === 'queries'
+                  ? '新建 SQL 查询 (Ctrl+T)'
+                  : `在当前数据库${createActionLabel}`
+            }
+          >
+            <IconPlus size={12} />
+            <span>{createActionLabel}</span>
+          </button>
 
           <button
             type="button"
             className="rv-objects-act-btn is-danger is-compact-label"
-            disabled={!selectedItem}
+            disabled={isDisconnected || !selectedItem || isReadOnlyCategory}
             onClick={() => selectedItem && handleDeleteItem(selectedItem)}
-            title="删除选中的对象"
+            title={isReadOnlyCategory ? '当前连接处于只读模式' : '删除选中的对象 (Delete)'}
             aria-label="删除选中的对象"
           >
             <IconTrash size={12} />
@@ -539,6 +628,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
           <button
             type="button"
             className="rv-objects-act-btn is-compact-label"
+            disabled={isTransferDisabled}
             onClick={onOpenTransferModal}
             title="导入 / 导出向导 (CSV / JSON / SQL)"
             aria-label="导入导出向导"
@@ -550,7 +640,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
           <button
             type="button"
             className="rv-objects-act-btn is-compact-label"
-            disabled={connectionState !== 'ready'}
+            disabled={isDisconnected}
             onClick={onRefreshSchema}
             title="刷新当前连接对象列表"
             aria-label="刷新对象列表"
@@ -561,16 +651,25 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
         </div>
 
         <div className="rv-objects-tb-group">
-          <div className="rv-objects-search">
+          {isReadOnlyCategory && !isDisconnected && (
+            <span
+              className="rv-grid-readonly-chip"
+              title="当前连接处于只读模式，新建与删除对象操作已禁用"
+            >
+              只读
+            </span>
+          )}
+          <div className={`rv-objects-search ${isDisconnected ? 'is-disabled' : ''}`}>
             <IconSearch size={12} />
             <input
               type="text"
               placeholder="筛选..."
               aria-label="筛选对象"
+              disabled={isDisconnected}
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
             />
-            {filterText && (
+            {filterText && !isDisconnected && (
               <button
                 type="button"
                 className="rv-icon-btn-xs"
@@ -587,6 +686,8 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
       {/* Main Content Area */}
       <div
         className="rv-objects-body"
+        tabIndex={0}
+        onKeyDown={handleBodyKeyDown}
         onClick={() => {
           setSelectedId(null);
           onSelectTable(null);
@@ -596,11 +697,17 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
           <div className="rv-objects-empty">
             <IconDatabase size={28} />
             <div className="rv-objects-empty-title">
-              {connectionState === 'connecting'
-                ? `正在连接「${activeConn?.name ?? ''}」...`
-                : `连接「${activeConn?.name ?? '未选择'}」尚未打开`}
+              {!activeConn
+                ? '尚未选择活动连接'
+                : connectionState === 'connecting'
+                  ? `正在连接「${activeConn.name}」...`
+                  : `连接「${activeConn.name}」尚未打开`}
             </div>
-            {activeConn && (
+            {!activeConn ? (
+              <div className="rv-objects-empty-hint">
+                请在左侧连接列表中选择或双击一个连接以浏览数据库对象
+              </div>
+            ) : (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -650,52 +757,99 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
           </div>
         ) : viewMode === 'details' ? (
           category === 'tables' ? (
-            <table className="rv-objects-table">
-              <thead>
-                <tr>
-                  <th style={{ width: '24%' }}>名称</th>
-                  <th className="is-num" style={{ width: '9%' }}>行</th>
-                  <th className="is-num" style={{ width: '12%' }}>数据长度</th>
-                  <th style={{ width: '11%' }}>引擎</th>
-                  <th style={{ width: '19%' }}>修改日期</th>
-                  <th style={{ width: '25%' }}>注释</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((item) => {
-                  const isSelected = selectedId === item.id;
-                  return (
-                    <tr
-                      key={item.id}
-                      className={isSelected ? 'is-selected' : ''}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleSelectItem(item);
-                      }}
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        handleOpenItem(item);
-                      }}
-                      onContextMenu={(e) => openContextMenuForItem(e, item)}
-                    >
-                      <td>
-                        <div className="rv-objects-name-cell">
-                          {renderCategoryIcon(item.category, 15)}
-                          <span className="rv-truncate" title={item.name}>
-                            {item.name}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="is-num">{item.rowCountText}</td>
-                      <td className="is-num">{item.dataLengthText}</td>
-                      <td>{item.engineText}</td>
-                      <td className="rv-muted">{item.updateTimeText}</td>
-                      <td title={item.commentText || undefined}>{item.commentText}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            isSqliteTables ? (
+              <table className="rv-objects-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: '34%' }}>名称</th>
+                    <th className="is-num" style={{ width: '14%' }}>行</th>
+                    <th style={{ width: '36%' }}>结构摘要</th>
+                    <th style={{ width: '16%' }}>引擎</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((item) => {
+                    const isSelected = selectedId === item.id;
+                    return (
+                      <tr
+                        key={item.id}
+                        className={isSelected ? 'is-selected' : ''}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSelectItem(item);
+                        }}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenItem(item);
+                        }}
+                        onContextMenu={(e) => openContextMenuForItem(e, item)}
+                      >
+                        <td>
+                          <div className="rv-objects-name-cell">
+                            {renderCategoryIcon(item.category, 15)}
+                            <span className="rv-truncate" title={item.name}>
+                              {item.name}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="is-num">{item.rowCountText}</td>
+                        <td className="rv-muted" title={item.detailPrimary}>
+                          {item.detailPrimary}
+                        </td>
+                        <td className="rv-muted">{item.engineText}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <table className="rv-objects-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: '24%' }}>名称</th>
+                    <th className="is-num" style={{ width: '9%' }}>行</th>
+                    <th className="is-num" style={{ width: '12%' }}>数据长度</th>
+                    <th style={{ width: '11%' }}>引擎</th>
+                    <th style={{ width: '19%' }}>修改日期</th>
+                    <th style={{ width: '25%' }}>注释</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((item) => {
+                    const isSelected = selectedId === item.id;
+                    return (
+                      <tr
+                        key={item.id}
+                        className={isSelected ? 'is-selected' : ''}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSelectItem(item);
+                        }}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenItem(item);
+                        }}
+                        onContextMenu={(e) => openContextMenuForItem(e, item)}
+                      >
+                        <td>
+                          <div className="rv-objects-name-cell">
+                            {renderCategoryIcon(item.category, 15)}
+                            <span className="rv-truncate" title={item.name}>
+                              {item.name}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="is-num">{item.rowCountText}</td>
+                        <td className="is-num">{item.dataLengthText}</td>
+                        <td>{item.engineText}</td>
+                        <td className="rv-muted">{item.updateTimeText}</td>
+                        <td title={item.commentText || undefined}>{item.commentText}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )
           ) : (
             <table className="rv-objects-table">
               <thead>
@@ -825,6 +979,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
           <button
             type="button"
             className={`rv-objects-view-btn ${viewMode === 'grid' ? 'is-active' : ''}`}
+            disabled={isDisconnected}
             onClick={() => setViewMode('grid')}
             title="图标视图"
             aria-label="图标视图"
@@ -835,6 +990,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
           <button
             type="button"
             className={`rv-objects-view-btn ${viewMode === 'list' ? 'is-active' : ''}`}
+            disabled={isDisconnected}
             onClick={() => setViewMode('list')}
             title="列表视图"
             aria-label="列表视图"
@@ -845,6 +1001,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
           <button
             type="button"
             className={`rv-objects-view-btn ${viewMode === 'details' ? 'is-active' : ''}`}
+            disabled={isDisconnected}
             onClick={() => setViewMode('details')}
             title="详细信息视图"
             aria-label="详细信息视图"

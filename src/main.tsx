@@ -17,6 +17,7 @@ import {
   IconCheck,
   IconChevronDown,
   IconChevronRight,
+  IconChevronsUp,
   IconColumns,
   IconDatabase,
   IconEdit,
@@ -33,7 +34,6 @@ import {
   IconPlay,
   IconPlus,
   IconRefresh,
-  IconRivetMark,
   IconRotateCcw,
   IconSearch,
   IconSettings,
@@ -1976,8 +1976,11 @@ function GridTabPane({
 
 function SchemaTabPane({
   tab,
+  connName,
+  schemaName,
   engine,
   isProd,
+  readOnly = false,
   generation,
   tableMeta,
   schemaSnapshot,
@@ -1985,10 +1988,14 @@ function SchemaTabPane({
   onRequestUnlockProd,
   onSchemaChanged,
   onTableCreated,
+  onAskAi,
 }: {
   tab: TabView;
+  connName?: string;
+  schemaName?: string | null;
   engine: 'sqlite' | 'mysql' | 'postgres';
   isProd: boolean;
+  readOnly?: boolean;
   generation: number;
   tableMeta?: SchemaTableDto;
   schemaSnapshot?: SchemaSnapshotDto | null;
@@ -1996,10 +2003,11 @@ function SchemaTabPane({
   onRequestUnlockProd: () => void;
   onSchemaChanged: () => void;
   onTableCreated?: (tableName: string) => void;
+  onAskAi?: (prompt: string) => void;
 }) {
   const isCreateMode = tab.schemaMode === 'create';
   const [draftTableName, setDraftTableName] = useState(
-    isCreateMode ? tab.tableName ?? 'new_table' : tab.tableName ?? tableMeta?.name ?? 'spike_records',
+    isCreateMode ? tab.tableName ?? '' : tab.tableName ?? tableMeta?.name ?? 'spike_records',
   );
   const tableName = isCreateMode
     ? draftTableName.trim()
@@ -2041,25 +2049,18 @@ function SchemaTabPane({
     if (isCreateMode) {
       return [
         {
-          name: 'id',
-          dataType: engine === 'sqlite' ? 'INTEGER' : 'BIGINT',
-          nullable: false,
-          isPrimaryKey: true,
-          autoIncrement: engine !== 'postgres',
-          defaultExpr: null,
-        },
-        {
-          name: 'name',
-          dataType: engine === 'sqlite' ? 'TEXT' : 'VARCHAR(255)',
-          nullable: false,
+          name: '',
+          dataType: '',
+          nullable: true,
           isPrimaryKey: false,
           autoIncrement: false,
           defaultExpr: null,
+          comment: null,
         },
       ];
     }
     return baselineColumns;
-  }, [baselineColumns, engine, isCreateMode]);
+  }, [baselineColumns, isCreateMode]);
 
   const [columns, setColumns] = useState<ColumnDraftDto[]>(initialColumns);
   const [indexes, setIndexes] = useState<IndexDraftDto[]>(baselineIndexes);
@@ -2098,10 +2099,26 @@ function SchemaTabPane({
     setDraftTableName(nextName);
   };
 
-  const handleDryRun = async () => {
-    if (!tableName) {
+  const handleDryRun = async (overrideTableName?: string): Promise<MigrationPlanDto | null> => {
+    const effectiveTableName = (overrideTableName ?? tableName).trim();
+    if (!effectiveTableName) {
       toast.warn('请先输入新表名');
-      return;
+      return null;
+    }
+    const desiredCols = columns
+      .filter((c) => c.name.trim().length > 0)
+      .map((c) => ({
+        ...c,
+        name: c.name.trim(),
+        dataType: c.dataType.trim() || (engine === 'sqlite' ? 'TEXT' : 'varchar(255)'),
+      }));
+    if (desiredCols.length === 0) {
+      toast.warn('请至少填写一个有效字段');
+      return null;
+    }
+    if (!isTauriRuntime) {
+      toast.info(`已更新表「${effectiveTableName}」的实时 SQL 预览（桌面端连接后端后可直接执行建表）`);
+      return null;
     }
     const reqDraftVersion = draftVersionRef.current;
     setStatusMsg(null);
@@ -2114,9 +2131,12 @@ function SchemaTabPane({
         draft: {
           sourceEngine: engine,
           targetEngine: engine,
-          table: { schema: isCreateMode ? null : (tableMeta?.schema ?? null), name: tableName },
+          table: {
+            schema: isCreateMode ? (schemaName ?? null) : (tableMeta?.schema ?? null),
+            name: effectiveTableName,
+          },
           existingColumns: baselineColumns,
-          desiredColumns: columns,
+          desiredColumns: desiredCols,
           existingForeignKeys: baselineForeignKeys,
           desiredForeignKeys: foreignKeys,
           existingIndexes: baselineIndexes,
@@ -2127,14 +2147,16 @@ function SchemaTabPane({
           allowDestructiveDrop,
         },
       });
-      if (reqDraftVersion !== draftVersionRef.current) return;
+      if (reqDraftVersion !== draftVersionRef.current) return null;
       setPlan(next);
       toast.info(`已生成${isCreateMode ? '建表' : '迁移'}计划 ${next.planId.slice(0, 8)}（${next.statements.length} 条语句）`);
+      return next;
     } catch (err) {
-      if (reqDraftVersion !== draftVersionRef.current) return;
+      if (reqDraftVersion !== draftVersionRef.current) return null;
       const text = `Dry-Run 失败: ${formatIpcError(err)}`;
       setStatusMsg({ kind: 'err', text });
       toast.error(text);
+      return null;
     }
   };
 
@@ -2189,9 +2211,12 @@ function SchemaTabPane({
       )}
       <SchemaDesigner
         connId={tab.connId}
+        connName={connName}
+        schemaName={schemaName}
         engine={engine}
         generation={generation}
         isProd={isProd}
+        readOnly={readOnly}
         mode={isCreateMode ? 'create' : 'alter'}
         initialSection={tab.schemaSection ?? 'columns'}
         tableName={isCreateMode ? draftTableName : tableName}
@@ -2227,9 +2252,10 @@ function SchemaTabPane({
           invalidatePlan();
           setAllowDestructiveDrop(next);
         }}
-        onRunDryRun={() => void handleDryRun()}
+        onRunDryRun={(overrideName) => handleDryRun(overrideName)}
         onExecutePlan={(planId, confirmed) => void handleExecute(planId, confirmed)}
         onRequestUnlockProd={onRequestUnlockProd}
+        onAskAi={onAskAi}
       />
     </div>
   );
@@ -2328,8 +2354,38 @@ function App() {
   const [schemasByConnId, setSchemasByConnId] = useState<Record<string, SchemaSnapshotDto>>({});
   const [schemaErrorsByConnId, setSchemaErrorsByConnId] = useState<Record<string, string>>({});
 
+  const [explorerConnId, setExplorerConnId] = useState<string | null>(null);
   const activeTab = useWorkspaceStore(selectActiveTab);
-  const activeConn = useWorkspaceStore(selectActiveTabConnection);
+  const tabActiveConn = useWorkspaceStore(selectActiveTabConnection);
+  const tabActiveGen = useWorkspaceStore(selectActiveTabGeneration);
+  const activeTask = useWorkspaceStore(selectActiveTabTask);
+  const tabs = useWorkspaceStore((s) => s.tabs.tabs);
+  const connectionsById = useWorkspaceStore((s) => s.connections.byId);
+  const generationById = useWorkspaceStore((s) => s.connections.generationById);
+
+  const resolvedExplorerConn = useMemo(() => {
+    if (explorerConnId && connectionsById[explorerConnId]) {
+      return connectionsById[explorerConnId];
+    }
+    if (tabActiveConn) return tabActiveConn;
+    const all = Object.values(connectionsById);
+    return (
+      all.find((c) => (c.state ?? (isTauriRuntime ? 'closed' : 'ready')) === 'ready') ??
+      all[0] ??
+      null
+    );
+  }, [connectionsById, explorerConnId, tabActiveConn]);
+
+  const activeConn = !objectsViewActive && tabActiveConn ? tabActiveConn : resolvedExplorerConn;
+  const activeGen = activeConn
+    ? (generationById[activeConn.id] ?? tabActiveGen)
+    : tabActiveGen;
+
+  useEffect(() => {
+    if (tabActiveConn?.id) {
+      setExplorerConnId(tabActiveConn.id);
+    }
+  }, [tabActiveConn?.id]);
 
   useEffect(() => {
     if (activeTab?.id) {
@@ -2354,11 +2410,6 @@ function App() {
       document.removeEventListener('keydown', onKey);
     };
   }, [moreMenuOpen]);
-  const activeGen = useWorkspaceStore(selectActiveTabGeneration);
-  const activeTask = useWorkspaceStore(selectActiveTabTask);
-  const tabs = useWorkspaceStore((s) => s.tabs.tabs);
-  const connectionsById = useWorkspaceStore((s) => s.connections.byId);
-  const generationById = useWorkspaceStore((s) => s.connections.generationById);
   const history = useWorkspaceStore((s) => s.history);
   const modalStack = useWorkspaceStore((s) => s.security.modalStack);
   const aiEnabled = useWorkspaceStore((s) => s.security.aiEnabled);
@@ -3474,15 +3525,19 @@ function App() {
 
   const openCreateTableTab = useCallback(
     (connId: string, connName: string) => {
+      const conn = connectionsById[connId];
+      const dbLabel =
+        objectsActiveSchema ||
+        (conn?.engine === 'sqlite' ? 'main' : conn?.database || conn?.defaultSchema || 'default');
       openTab({
         kind: 'schema',
         schemaMode: 'create',
-        title: `新建表 · ${connName}`,
+        title: `无标题 @${dbLabel} (${connName}) - 表`,
         connId,
-        tableName: 'new_table',
+        tableName: '',
       });
     },
-    [openTab],
+    [connectionsById, objectsActiveSchema, openTab],
   );
 
   const openOpsTab = useCallback(
@@ -4134,6 +4189,85 @@ function App() {
     sidebarPromptValue,
   ]);
 
+  const activateObjectsCategory = (nextCat: ObjectsCategory) => {
+    setRailPanel('explorer');
+    setObjectsCategory(nextCat);
+    setObjectsViewActive(true);
+    if (nextCat !== 'tables') {
+      setObjectsSelectedTable(null);
+    }
+    if (activeConn) {
+      setExplorerConnId(activeConn.id);
+      const schema =
+        objectsActiveSchema ||
+        (activeConn.engine === 'sqlite'
+          ? 'main'
+          : activeConn.database || activeConn.defaultSchema) ||
+        schemasByConnId[activeConn.id]?.schemas?.[0] ||
+        null;
+      if (schema) {
+        const treeCat = nextCat === 'functions' ? 'routines' : nextCat;
+        if (
+          treeCat === 'tables' ||
+          treeCat === 'views' ||
+          treeCat === 'routines' ||
+          treeCat === 'queries'
+        ) {
+          setSelectedTreeNodeKey(`${activeConn.id}:${schema}:${treeCat}`);
+        }
+      }
+    }
+    if (nextCat === 'queries' && isTauriRuntime) {
+      void refreshSavedQueries();
+    }
+  };
+
+  const handleCreateObjectTemplate = (
+    cat: Exclude<ObjectsCategory, 'tables' | 'queries'>,
+  ) => {
+    if (!activeConn) return;
+    const snap = schemasByConnId[activeConn.id];
+    const firstTblName = snap?.tables?.[0]?.name || 'table_name';
+    const quotedTbl = quoteSqlIdent(activeConn.engine, firstTblName);
+    setObjectsViewActive(false);
+    if (cat === 'views') {
+      openTab({
+        kind: 'sql',
+        title: '新建视图',
+        connId: activeConn.id,
+        sqlText: `CREATE VIEW new_view AS\nSELECT *\nFROM ${quotedTbl}\nLIMIT 100;`,
+      });
+      return;
+    }
+    if (cat === 'functions') {
+      openTab({
+        kind: 'sql',
+        title: '新建函数',
+        connId: activeConn.id,
+        sqlText:
+          activeConn.engine === 'postgres'
+            ? `CREATE OR REPLACE FUNCTION new_function()\nRETURNS INTEGER\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  RETURN 1;\nEND;\n$$;`
+            : `CREATE FUNCTION new_function()\nRETURNS INT\nDETERMINISTIC\nBEGIN\n  RETURN 1;\nEND;`,
+      });
+      return;
+    }
+    if (cat === 'indexes') {
+      openTab({
+        kind: 'sql',
+        title: '新建索引',
+        connId: activeConn.id,
+        sqlText: `CREATE INDEX idx_new_name\nON ${quotedTbl} (id);`,
+      });
+      return;
+    }
+    openTab({
+      kind: 'sql',
+      title: '新建触发器',
+      connId: activeConn.id,
+      sqlText: `CREATE TRIGGER trg_new_name\nAFTER INSERT ON ${quotedTbl}\nFOR EACH ROW\nBEGIN\n  -- TODO\nEND;`,
+    });
+  };
+
   return (
     <div className={`rv-app ${activeConn?.environment === 'PROD' ? 'is-prod' : ''}`}>
       <div className="rv-prod-accent-line" />
@@ -4141,12 +4275,6 @@ function App() {
       {/* Navicat 17 Unified Single-Tier Desktop Toolbar */}
       <header className="rv-nv-topbar" aria-label="主工具栏">
         <div className="rv-nv-topbar-left">
-          <span className="rv-nv-brand" title="Rivet DB">
-            <IconRivetMark size={18} />
-            <span className="rv-nv-brand-text">Rivet</span>
-          </span>
-          <span className="rv-nv-sep" aria-hidden="true" />
-
           {/* Primary Actions */}
           <button
             type="button"
@@ -4173,11 +4301,7 @@ function App() {
           <button
             type="button"
             className={`rv-nv-tool-btn ${(objectsViewActive || !activeTab) && objectsCategory === 'tables' ? 'is-active' : ''}`}
-            onClick={() => {
-              setRailPanel('explorer');
-              setObjectsCategory('tables');
-              setObjectsViewActive(true);
-            }}
+            onClick={() => activateObjectsCategory('tables')}
             title="浏览当前连接数据表"
           >
             <span className="rv-nv-tool-icon"><NvIconTable size={26} /></span>
@@ -4186,11 +4310,7 @@ function App() {
           <button
             type="button"
             className={`rv-nv-tool-btn ${(objectsViewActive || !activeTab) && objectsCategory === 'views' ? 'is-active' : ''}`}
-            onClick={() => {
-              setRailPanel('explorer');
-              setObjectsCategory('views');
-              setObjectsViewActive(true);
-            }}
+            onClick={() => activateObjectsCategory('views')}
             title="浏览视图对象"
           >
             <span className="rv-nv-tool-icon"><NvIconView size={26} /></span>
@@ -4199,11 +4319,7 @@ function App() {
           <button
             type="button"
             className={`rv-nv-tool-btn ${(objectsViewActive || !activeTab) && objectsCategory === 'functions' ? 'is-active' : ''}`}
-            onClick={() => {
-              setRailPanel('explorer');
-              setObjectsCategory('functions');
-              setObjectsViewActive(true);
-            }}
+            onClick={() => activateObjectsCategory('functions')}
             title="浏览函数与存储过程"
           >
             <span className="rv-nv-tool-icon"><NvIconFunction size={26} /></span>
@@ -4212,13 +4328,7 @@ function App() {
           <button
             type="button"
             className={`rv-nv-tool-btn ${((objectsViewActive || !activeTab) && objectsCategory === 'queries') || railPanel === 'saved' ? 'is-active' : ''}`}
-            onClick={() => {
-              setObjectsCategory('queries');
-              setObjectsViewActive(true);
-              if (isTauriRuntime) {
-                void refreshSavedQueries();
-              }
-            }}
+            onClick={() => activateObjectsCategory('queries')}
             title="已保存的查询"
           >
             <span className="rv-nv-tool-icon"><NvIconSavedQuery size={26} /></span>
@@ -4460,8 +4570,46 @@ function App() {
           </div>
         </div>
 
-        {/* Right Utility Cluster (Navicat-Calm Icon-Only Controls; PROD Safety Guard Shown Only on PROD) */}
+        {/* Right Utility Cluster (Active Connection Context Pill + Quick Search + Utility Controls) */}
         <div className="rv-nv-topbar-right">
+          {activeConn && (
+            <button
+              type="button"
+              className={`rv-nv-conn-pill ${activeConnState === 'ready' ? 'is-ready' : activeConnState === 'degraded' ? 'is-degraded' : 'is-closed'}`}
+              onClick={() => {
+                if (activeConnState !== 'ready' && activeConnState !== 'connecting') {
+                  void handleReconnect(activeConn);
+                } else {
+                  setStatusConnPopoverOpen((v) => !v);
+                }
+              }}
+              title={
+                activeConnState === 'ready'
+                  ? `当前连接: ${activeConn.name}${objectsActiveSchema ? ` / ${objectsActiveSchema}` : ''} (${activeConn.environment}) · 点击查看连接诊断`
+                  : `连接「${activeConn.name}」尚未打开 · 点击立即连接`
+              }
+            >
+              <span
+                className={`rv-nv-conn-dot ${
+                  activeConnState === 'ready'
+                    ? 'is-ok'
+                    : activeConnState === 'degraded'
+                      ? 'is-err'
+                      : 'is-idle'
+                }`}
+              />
+              <span className="rv-nv-conn-name rv-truncate">{activeConn.name}</span>
+              {objectsActiveSchema && activeConnState === 'ready' && (
+                <span className="rv-nv-conn-schema rv-truncate">/ {objectsActiveSchema}</span>
+              )}
+              {activeConn.environment !== 'DEV' && (
+                <span className={`rv-nv-conn-env ${envClass} mono`}>
+                  {activeConn.environment}
+                </span>
+              )}
+            </button>
+          )}
+
           {activeConn?.environment === 'PROD' && (
             <>
               {isProdUnlocked ? (
@@ -4491,12 +4639,14 @@ function App() {
 
           <button
             type="button"
-            className="rv-nv-icon-btn"
+            className="rv-nv-quick-search"
             onClick={toggleCommandPalette}
-            title="命令面板 (Ctrl+K)"
+            title="打开命令面板与全局对象搜索 (Ctrl+K)"
             aria-label="打开命令面板"
           >
-            <IconSearch size={14} />
+            <IconSearch size={13} />
+            <span className="rv-nv-quick-search-text">搜索...</span>
+            <kbd className="rv-nv-kbd mono">Ctrl+K</kbd>
           </button>
 
           <button
@@ -4569,7 +4719,23 @@ function App() {
                     <button
                       type="button"
                       className="rv-icon-btn-xs"
+                      title="刷新当前连接对象"
+                      aria-label="刷新当前连接对象"
+                      onClick={() => {
+                        if (activeConn && activeConnState === 'ready') {
+                          void refreshSchemaForConn(activeConn.id, activeGen, false);
+                        } else if (activeConn) {
+                          toast.info(`连接「${activeConn.name}」尚未打开，请先双击或右键打开连接`);
+                        }
+                      }}
+                    >
+                      <IconRefresh size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="rv-icon-btn-xs"
                       title="新建连接"
+                      aria-label="新建连接"
                       onClick={openCreateConnectionModal}
                     >
                       <IconPlus size={13} />
@@ -4706,11 +4872,15 @@ function App() {
                             : undefined
                         }
                         onClick={() => {
+                          setExplorerConnId(conn.id);
+                          setSelectedTreeNodeKey(`conn:${conn.id}`);
                           if (activeConn?.id !== conn.id) {
                             setObjectsActiveSchema(null);
                             setObjectsSelectedTable(null);
                           }
-                          selectConnection(conn.id);
+                          if (!objectsViewActive && activeTab) {
+                            selectConnection(conn.id);
+                          }
                           if (isClosed) return;
                           setCollapsedConns((prev) => ({ ...prev, [conn.id]: !prev[conn.id] }));
                           if (!snap && !isDegraded && !isConnecting) {
@@ -5303,6 +5473,7 @@ function App() {
                             };
                             const toggleCat = (cat: DbNavCategoryKey) => {
                               const k = `${schemaKey}:${cat}`;
+                              setExplorerConnId(conn.id);
                               setSelectedTreeNodeKey(k);
                               setObjectsActiveSchema(bucket.schema);
                               setObjectsSelectedTable(null);
@@ -5374,7 +5545,10 @@ function App() {
                                   type="button"
                                   className={`rv-tree-db-row rv-tree-schema-btn ${isActiveMysqlDb ? 'is-active' : ''} ${isSchemaOpened ? 'is-open-db' : 'is-closed-db'} ${isSchemaCollapsed ? 'is-collapsed' : 'is-expanded'} ${selectedTreeNodeKey === schemaKey ? 'is-tree-selected' : ''}`}
                                   onClick={() => {
-                                    selectConnection(conn.id);
+                                    setExplorerConnId(conn.id);
+                                    if (!objectsViewActive && activeTab) {
+                                      selectConnection(conn.id);
+                                    }
                                     setSelectedTreeNodeKey(schemaKey);
                                     setObjectsActiveSchema(bucket.schema);
                                     setObjectsSelectedTable(null);
@@ -5928,9 +6102,11 @@ function App() {
                                                 {cat.icon}
                                               </span>
                                               <span>{cat.label}</span>
-                                              {loadingCatByKey[catKey] && (
+                                              {loadingCatByKey[catKey] ? (
                                                 <span className="rv-tree-cat-count mono">…</span>
-                                              )}
+                                              ) : cat.count > 0 ? (
+                                                <span className="rv-tree-cat-count mono">{cat.count}</span>
+                                              ) : null}
                                             </span>
                                             <span
                                               className="rv-tree-cat-actions"
@@ -6039,6 +6215,10 @@ function App() {
                                                 <div
                                                   className={`rv-tree-table-row ${isActiveTbl ? 'is-active' : ''}`}
                                                   onClick={() => {
+                                                    setExplorerConnId(conn.id);
+                                                    setObjectsActiveSchema(bucket.schema);
+                                                    setObjectsSelectedTable(tbl.name);
+                                                    setObjectsCategory('tables');
                                                     setSelectedTreeNodeKey(tableKey);
                                                     openTableWithDbEnsure(tbl.name, 'grid');
                                                   }}
@@ -6910,6 +7090,10 @@ function App() {
                                                 key={`${conn.id}-${bucket.schema}-view-${v.name}`}
                                                 className={`rv-tree-table-row ${selectedTreeNodeKey === viewKey ? 'is-tree-selected' : ''}`}
                                                 onClick={() => {
+                                                  setExplorerConnId(conn.id);
+                                                  setObjectsActiveSchema(bucket.schema);
+                                                  setObjectsSelectedTable(null);
+                                                  setObjectsCategory('views');
                                                   setSelectedTreeNodeKey(viewKey);
                                                   openTab({
                                                     kind: 'object',
@@ -6975,6 +7159,10 @@ function App() {
                                                 key={`${conn.id}-${bucket.schema}-rt-${rt.kind}-${rt.name}`}
                                                 className={`rv-tree-table-row ${selectedTreeNodeKey === rtKey ? 'is-tree-selected' : ''}`}
                                                 onClick={() => {
+                                                  setExplorerConnId(conn.id);
+                                                  setObjectsActiveSchema(bucket.schema);
+                                                  setObjectsSelectedTable(null);
+                                                  setObjectsCategory('functions');
                                                   setSelectedTreeNodeKey(rtKey);
                                                   openTab({
                                                     kind: 'object',
@@ -7034,6 +7222,10 @@ function App() {
                                                 className={`rv-tree-table-row ${selectedTreeNodeKey === sqKey ? 'is-tree-selected' : ''}`}
                                                 title={sq.title}
                                                 onClick={() => {
+                                                  setExplorerConnId(conn.id);
+                                                  setObjectsActiveSchema(bucket.schema);
+                                                  setObjectsSelectedTable(null);
+                                                  setObjectsCategory('queries');
                                                   setSelectedTreeNodeKey(sqKey);
                                                   openTab({
                                                     kind: 'sql',
@@ -7195,15 +7387,29 @@ function App() {
                   <input
                     className="rv-search-input"
                     placeholder="搜索"
+                    aria-label="搜索连接与对象"
                     value={treeSearch}
                     onChange={(e) => setTreeSearch(e.target.value)}
                   />
+                  {treeSearch && (
+                    <button
+                      type="button"
+                      className="rv-icon-btn-xs"
+                      title="清空搜索"
+                      aria-label="清空搜索"
+                      onClick={() => setTreeSearch('')}
+                    >
+                      <IconX size={11} />
+                    </button>
+                  )}
                 </div>
                 <div className="rv-sidebar-footer-icons">
                   <button
                     type="button"
                     className={`rv-icon-btn-xs ${explorerOnlyFavorites ? 'is-active' : ''}`}
                     title={explorerOnlyFavorites ? '显示全部连接' : '仅显示收藏连接'}
+                    aria-label={explorerOnlyFavorites ? '显示全部连接' : '仅显示收藏连接'}
+                    aria-pressed={explorerOnlyFavorites}
                     onClick={() => setExplorerOnlyFavorites((v) => !v)}
                   >
                     <IconStar size={12} filled={explorerOnlyFavorites} />
@@ -7211,28 +7417,15 @@ function App() {
                   <button
                     type="button"
                     className="rv-icon-btn-xs"
-                    title="刷新当前连接对象"
-                    onClick={() => {
-                      if (activeConn && activeConnState === 'ready') {
-                        void refreshSchemaForConn(activeConn.id, activeGen, false);
-                      } else if (activeConn) {
-                        toast.info(`连接「${activeConn.name}」尚未打开，请先双击或右键打开连接`);
-                      }
-                    }}
-                  >
-                    <IconRefresh size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="rv-icon-btn-xs"
                     title="全部收起连接节点"
+                    aria-label="全部收起连接节点"
                     onClick={() => {
                       const next: Record<string, boolean> = {};
                       for (const id of Object.keys(connectionsById)) next[id] = true;
                       setCollapsedConns(next);
                     }}
                   >
-                    <IconX size={12} />
+                    <IconChevronsUp size={12} />
                   </button>
                 </div>
               </div>
@@ -7606,10 +7799,18 @@ function App() {
                     aria-selected={objectsViewActive || !activeTab}
                     title="对象浏览器（表 / 视图 / 函数 / 索引 / 触发器 / 查询）"
                     className={`rv-tab is-pinned-objects ${objectsViewActive || !activeTab ? 'is-active' : ''}`}
-                    onClick={() => setObjectsViewActive(true)}
+                    onClick={() => {
+                      if (activeTab?.tableName && objectsCategory === 'tables') {
+                        setObjectsSelectedTable(activeTab.tableName);
+                      }
+                      setObjectsViewActive(true);
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
+                        if (activeTab?.tableName && objectsCategory === 'tables') {
+                          setObjectsSelectedTable(activeTab.tableName);
+                        }
                         setObjectsViewActive(true);
                       }
                     }}
@@ -7942,13 +8143,25 @@ function App() {
               <ObjectsBrowserPane
                 activeConn={activeConn}
                 connectionState={activeConnState}
+                readOnly={effectiveReadOnly}
                 activeSchema={objectsActiveSchema}
                 schemaSnapshot={activeConn ? schemasByConnId[activeConn.id] ?? null : null}
                 savedQueries={savedQueries}
                 category={objectsCategory}
                 onChangeCategory={setObjectsCategory}
                 selectedTableName={objectsSelectedTable}
-                onSelectTable={setObjectsSelectedTable}
+                onSelectTable={(tblName) => {
+                  setObjectsSelectedTable(tblName);
+                  if (tblName && activeConn) {
+                    const schema =
+                      objectsActiveSchema ||
+                      (activeConn.engine === 'sqlite'
+                        ? 'main'
+                        : activeConn.database || activeConn.defaultSchema) ||
+                      'main';
+                    setSelectedTreeNodeKey(`${activeConn.id}:${schema}:tbl:${tblName}`);
+                  }
+                }}
                 onConnectConnection={() => {
                   if (activeConn) void handleReconnect(activeConn);
                 }}
@@ -7956,20 +8169,42 @@ function App() {
                   if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, false);
                 }}
                 onOpenTableData={(tblName) => {
+                  const targetConnId = activeConn?.id ?? 'sqlite-default';
                   setObjectsViewActive(false);
+                  const existing = tabs.find(
+                    (t) =>
+                      t.kind === 'grid' &&
+                      t.connId === targetConnId &&
+                      t.tableName === tblName,
+                  );
+                  if (existing) {
+                    setActiveTab(existing.id);
+                    return;
+                  }
                   openTab({
                     kind: 'grid',
                     title: tblName,
-                    connId: activeConn?.id ?? 'sqlite-default',
+                    connId: targetConnId,
                     tableName: tblName,
                   });
                 }}
                 onDesignTable={(tblName) => {
+                  const targetConnId = activeConn?.id ?? 'sqlite-default';
                   setObjectsViewActive(false);
+                  const existing = tabs.find(
+                    (t) =>
+                      t.kind === 'schema' &&
+                      t.connId === targetConnId &&
+                      t.tableName === tblName,
+                  );
+                  if (existing) {
+                    setActiveTab(existing.id);
+                    return;
+                  }
                   openTab({
                     kind: 'schema',
                     title: `结构 · ${tblName}`,
-                    connId: activeConn?.id ?? 'sqlite-default',
+                    connId: targetConnId,
                     tableName: tblName,
                   });
                 }}
@@ -7979,6 +8214,7 @@ function App() {
                     openCreateTableTab(activeConn.id, activeConn.name);
                   }
                 }}
+                onCreateObject={handleCreateObjectTemplate}
                 onRequestDropTable={(table) => {
                   if (!activeConn) return;
                   setTableActionInput('');
@@ -8219,8 +8455,11 @@ function App() {
               <SchemaTabPane
                 key={activeTab.id}
                 tab={activeTab}
+                connName={activeConn?.name}
+                schemaName={objectsActiveSchema || (activeConn?.engine === 'sqlite' ? 'main' : activeConn?.database)}
                 engine={activeConn?.engine ?? 'sqlite'}
                 isProd={activeConn?.environment === 'PROD'}
+                readOnly={effectiveReadOnly}
                 generation={activeGen}
                 tableMeta={schemasByConnId[activeTab.connId]?.tables.find(
                   (t) => t.name === (activeTab.tableName ?? 'spike_records'),
@@ -8228,6 +8467,7 @@ function App() {
                 schemaSnapshot={schemasByConnId[activeTab.connId] ?? null}
                 capability={activeCap}
                 onRequestUnlockProd={() => openModal('unlockProd')}
+                onAskAi={(prompt) => openDockedAiAssistant(prompt)}
                 onSchemaChanged={() => {
                   if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, true);
                 }}
@@ -8455,7 +8695,7 @@ function App() {
               objectsViewActive={objectsViewActive || !activeTab}
               generation={activeGen}
               activeWorkspaceTab={activeTab}
-              selectedObjectTableName={objectsViewActive ? objectsSelectedTable : null}
+              selectedObjectTableName={objectsViewActive || !activeTab ? objectsSelectedTable : null}
               schemaSnapshot={activeConn ? schemasByConnId[activeConn.id] ?? null : null}
               aiTurns={activeConn ? aiTurnsByConnId[activeConn.id] ?? [] : []}
               aiExternalPrompt={aiExternalPrompt}
@@ -8500,22 +8740,40 @@ function App() {
             onRefreshSchema={() => {
               if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, false);
             }}
-            onOpenTable={(tbl) =>
+            onOpenTable={(tbl) => {
+              const targetConnId = activeConn?.id ?? 'sqlite-default';
+              setObjectsViewActive(false);
+              const existing = tabs.find(
+                (t) => t.kind === 'grid' && t.connId === targetConnId && t.tableName === tbl,
+              );
+              if (existing) {
+                setActiveTab(existing.id);
+                return;
+              }
               openTab({
                 kind: 'grid',
                 title: tbl,
-                connId: activeConn?.id ?? 'sqlite-default',
+                connId: targetConnId,
                 tableName: tbl,
-              })
-            }
-            onOpenTableSchema={(tbl) =>
+              });
+            }}
+            onOpenTableSchema={(tbl) => {
+              const targetConnId = activeConn?.id ?? 'sqlite-default';
+              setObjectsViewActive(false);
+              const existing = tabs.find(
+                (t) => t.kind === 'schema' && t.connId === targetConnId && t.tableName === tbl,
+              );
+              if (existing) {
+                setActiveTab(existing.id);
+                return;
+              }
               openTab({
                 kind: 'schema',
                 title: `结构 · ${tbl}`,
-                connId: activeConn?.id ?? 'sqlite-default',
+                connId: targetConnId,
                 tableName: tbl,
-              })
-            }
+              });
+            }}
           />
           </>
         )}
@@ -8645,10 +8903,10 @@ function App() {
         </div>
 
         <div className="rv-statusbar-right">
-          {activeTab && activeTab.result.rows.length > 0 && (
+          {!objectsViewActive && activeTab && activeTab.result.rows.length > 0 && (
             <span>{activeTab.result.rows.length.toLocaleString()} 行</span>
           )}
-          {activeTab && activeTab.result.elapsedMs > 0 && (
+          {!objectsViewActive && activeTab && activeTab.result.elapsedMs > 0 && (
             <span>{formatElapsedMs(activeTab.result.elapsedMs)}</span>
           )}
           <span>{activeTask?.status === 'Running' ? '执行中...' : '就绪'}</span>
@@ -9412,7 +9670,7 @@ function App() {
 
         return (
           <TransferWizard
-            canImport={activeConn.engine === 'sqlite'}
+            canImport={activeConn.engine === 'sqlite' && !effectiveReadOnly}
             key={`${activeConn.id}:${targetTableName}:${transferSessionKey}`}
             tableName={targetTableName}
             tableColumns={targetCols}

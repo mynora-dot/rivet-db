@@ -48,11 +48,18 @@
   --bg-floating: rgba(37, 39, 44, 0.96);
   --bg-backdrop: rgba(10, 11, 14, 0.58);
 
-  /* Navicat Solid Selection Bar (Tree & Objects) */
+  /* Navicat Solid & Row Selection Tokens (Dark) */
   --nv-select-bg: #2675E8;
   --nv-select-bg-hover: #2E7EF0;
   --nv-select-fg: #FFFFFF;
   --nv-select-fg-muted: rgba(255, 255, 255, 0.80);
+  --nv-row-select-bg: rgba(50, 130, 246, 0.24);
+  --nv-row-select-hover: rgba(50, 130, 246, 0.30);
+  --nv-row-select-border: rgba(77, 155, 255, 0.48);
+  --nv-row-select-fg: #F1F5F9;
+  --nv-view-active-bg: rgba(50, 130, 246, 0.24);
+  --nv-view-active-border: #3282F6;
+  --nv-view-active-fg: #F1F5F9;
 
   /* Crisp Native Borders */
   --border-subtle: #2F323B;
@@ -63,8 +70,8 @@
 
   /* Text Hierarchy (WCAG AA >= 4.5:1) */
   --text-primary: #EEF0F4;
-  --text-secondary: #B4BCC9;
-  --text-muted: #868F9E;
+  --text-secondary: #B8C0CE;
+  --text-muted: #949EAD;
 
   /* Navicat Accents */
   --accent: #3282F6;
@@ -183,11 +190,18 @@
   --bg-floating: rgba(255, 255, 255, 0.98);
   --bg-backdrop: rgba(15, 23, 42, 0.24);
 
-  /* Navicat Selection Bar (Tree & Objects) */
+  /* Navicat Selection Bar & Row Selection Tokens (Light) */
   --nv-select-bg: #1B73E8;
   --nv-select-bg-hover: #1565D0;
   --nv-select-fg: #FFFFFF;
   --nv-select-fg-muted: rgba(255, 255, 255, 0.84);
+  --nv-row-select-bg: #E5F3FF;
+  --nv-row-select-hover: #D8ECFF;
+  --nv-row-select-border: #99D1FF;
+  --nv-row-select-fg: #111827;
+  --nv-view-active-bg: #CCE8FF;
+  --nv-view-active-border: #60A5FA;
+  --nv-view-active-fg: #111827;
 
   /* Whisper Native Hairline Borders */
   --border-subtle: #ECEEF2;
@@ -199,7 +213,7 @@
   /* Text Hierarchy (WCAG AA >= 4.5:1 on #FFFFFF) */
   --text-primary: #1F2329;
   --text-secondary: #4E5969;
-  --text-muted: #6B7280;
+  --text-muted: #5B6472;
 
   /* Navicat Accents */
   --accent: #1B73E8;

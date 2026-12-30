@@ -458,13 +458,15 @@
 
 .rv-conn-nv-btn.is-next-btn {
   border-color: var(--accent);
-  background: var(--bg-surface);
-  color: var(--text-primary);
+  background: var(--accent);
+  color: #FFFFFF;
+  font-weight: 500;
 }
 
 .rv-conn-nv-btn.is-next-btn:hover {
-  background: var(--accent-soft);
+  background: var(--accent-hover);
   border-color: var(--accent-hover);
+  color: #FFFFFF;
 }
 
 /* ---- Step 2: Authentic Navicat 17 Connection Properties (Flat Tabs + Minimal Diagram + Centered Form) ---- */

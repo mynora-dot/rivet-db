@@ -112,7 +112,15 @@ export interface TabObjectMeta {
 
 export type SqlReview = 'incomplete' | 'history';
 
-export type SchemaDesignerSection = 'columns' | 'indexes' | 'checks' | 'fks' | 'options';
+export type SchemaDesignerSection =
+  | 'columns'
+  | 'indexes'
+  | 'fks'
+  | 'checks'
+  | 'triggers'
+  | 'options'
+  | 'comment'
+  | 'sql';
 
 export interface TabView {
   id: string;

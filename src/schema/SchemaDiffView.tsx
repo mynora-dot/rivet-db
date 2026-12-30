@@ -109,10 +109,11 @@ export const SchemaDiffView: React.FC<SchemaDiffViewProps> = ({
       <div className="rv-sql-toolbar">
         <div className="rv-grid-toolbar-group">
           <IconGitCompare size={14} />
-          <strong>结构比对 (Schema Diff)</strong>
-          <span className="rv-muted">源端（基准）</span>
+          <strong>结构比对</strong>
+          <span className="rv-grid-tb-sep" aria-hidden="true" />
+          <span className="rv-muted">源端</span>
           <CustomSelect
-            style={{ width: 220 }}
+            style={{ width: 268 }}
             ariaLabel="源连接"
             value={sourceId}
             options={connOptions}
@@ -124,9 +125,9 @@ export const SchemaDiffView: React.FC<SchemaDiffViewProps> = ({
           <button type="button" className="rv-icon-btn" title="互换源端与目标端" onClick={handleSwap}>
             <IconTransfer size={13} />
           </button>
-          <span className="rv-muted">目标端（待迁移）</span>
+          <span className="rv-muted">目标端</span>
           <CustomSelect
-            style={{ width: 220 }}
+            style={{ width: 268 }}
             ariaLabel="目标连接"
             value={targetId}
             options={connOptions}
@@ -150,11 +151,13 @@ export const SchemaDiffView: React.FC<SchemaDiffViewProps> = ({
 
       {error && <div className="rv-error-banner mono">{error}</div>}
 
-      <div className="rv-history-list">
+      <div className="rv-history-list" style={!report ? { justifyContent: 'center' } : undefined}>
         {!report ? (
-          <div className="rv-grid-empty">
-            <IconGitCompare size={24} />
-            <span>选择源端与目标端连接并点击「开始结构比对」</span>
+          <div className="rv-grid-empty" style={{ minHeight: 240 }}>
+            <IconGitCompare size={26} />
+            <strong style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
+              选择源端与目标端连接并点击「开始结构比对」
+            </strong>
             <span className="rv-muted">
               同引擎将自动生成方言安全的迁移计划（危险 DROP 默认注释）；跨引擎严格返回只读差异报告
             </span>

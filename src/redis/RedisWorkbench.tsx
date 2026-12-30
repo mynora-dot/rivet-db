@@ -378,18 +378,19 @@ export const RedisWorkbench: React.FC<RedisWorkbenchProps> = ({
         {/* Left: Cursor SCAN Key Browser */}
         <div className="rv-redis-keys-pane">
           <form
-            className="rv-sidebar-top"
+            className="rv-redis-keys-head"
             onSubmit={(e) => {
               e.preventDefault();
               if (activeSession) void runScan(activeSession.sessionId, '0', false, pattern);
             }}
           >
-            <div style={{ display: 'flex', gap: 6 }}>
-              <div className="rv-search-box" style={{ flex: 1 }}>
+            <div style={{ display: 'flex', gap: 6, width: '100%' }}>
+              <div className="rv-search-box" style={{ flex: 1, minWidth: 0 }}>
                 <IconSearch size={12} />
                 <input
                   className="rv-search-input mono"
                   placeholder="SCAN pattern (如 session:*)"
+                  disabled={!activeSession}
                   value={pattern}
                   onChange={(e) => setPattern(e.target.value)}
                 />
@@ -404,9 +405,9 @@ export const RedisWorkbench: React.FC<RedisWorkbenchProps> = ({
                 <span>SCAN</span>
               </button>
             </div>
-            <div className="rv-muted mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+            <div className="rv-muted mono rv-redis-keys-meta">
               <span>已扫描 {keys.length} Keys</span>
-              <span>nextCursor={nextCursor}</span>
+              <span>cursor={nextCursor}</span>
             </div>
           </form>
 
@@ -449,7 +450,29 @@ export const RedisWorkbench: React.FC<RedisWorkbenchProps> = ({
         <div className="rv-redis-detail-pane">
           <div className="rv-redis-inspector">
             {!selectedKey ? (
-              <div className="rv-grid-empty">从左侧点击任意 Key 查看值与 TTL（支持游标 SCAN 分页）</div>
+              <div className="rv-redis-empty">
+                <IconLayers size={24} />
+                <div className="rv-redis-empty-title">
+                  {activeSession
+                    ? '从左侧点击任意 Key 查看值与 TTL'
+                    : '尚未连接 Redis 实例'}
+                </div>
+                <div className="rv-muted" style={{ fontSize: 11.5 }}>
+                  {activeSession
+                    ? '支持游标 SCAN 分页检索，生产环境自动禁用 KEYS *'
+                    : '点击下方或右上角连接按钮建立安全 Redis 会话'}
+                </div>
+                {!activeSession && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ marginTop: 4 }}
+                    onClick={() => setShowConnectForm(true)}
+                  >
+                    + 连接真实 Redis
+                  </button>
+                )}
+              </div>
             ) : (
               <>
                 <div className="rv-sql-toolbar">
@@ -532,11 +555,21 @@ export const RedisWorkbench: React.FC<RedisWorkbenchProps> = ({
               <input
                 className="rv-input mono"
                 style={{ flex: 1, height: 27 }}
-                placeholder="输入允许的 Redis 命令，如 PING / SCAN 0 MATCH * COUNT 10 / GET <key>..."
+                disabled={!activeSession}
+                placeholder={
+                  activeSession
+                    ? '输入允许的 Redis 命令，如 PING / SCAN 0 MATCH * COUNT 10 / GET <key>...'
+                    : '请先连接 Redis 会话后再执行命令...'
+                }
                 value={cliInput}
                 onChange={(e) => setCliInput(e.target.value)}
               />
-              <button type="submit" className="btn btn-primary" style={{ height: 27 }}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                style={{ height: 27 }}
+                disabled={!activeSession || !cliInput.trim()}
+              >
                 <IconPlay size={11} />
                 <span>执行</span>
               </button>

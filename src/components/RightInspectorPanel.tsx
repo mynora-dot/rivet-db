@@ -625,12 +625,17 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
 
       {/* Tab 2: Object & Connection Info Inspector (1:1 Navicat Pure-White Calm) */}
       {activeTabKind === 'info' && (
-        <div className="rv-inspector-scroll rv-inspector-info-body">
-          {!activeConn ? (
-            <div className="rv-muted" style={{ padding: 16, fontSize: 12, textAlign: 'center' }}>
-              未选择活动连接
-            </div>
-          ) : (
+        <>
+          <div className="rv-inspector-scroll rv-inspector-info-body">
+            {!activeConn ? (
+              <div className="rv-inspector-empty">
+                <IconInfo size={20} />
+                <div className="rv-inspector-empty-title">未选择活动连接</div>
+                <div className="rv-inspector-empty-hint">
+                  选择左侧连接或表对象以查看元数据、字段与 DDL
+                </div>
+              </div>
+            ) : (
             <>
               {/* Frameless 3D Navicat Hero (Table / Database / Connection) */}
               <div className="rv-nv-inspector-hero">
@@ -687,26 +692,41 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                         ? '数据库'
                         : getEngineDisplayName(activeConn.engine)}
                   </div>
-                  {focusedTable && (
-                    <div className="rv-nv-inspector-hero-links">
-                      <button
-                        type="button"
-                        className="rv-nv-inspector-link"
-                        onClick={() => onOpenTable(focusedTable.name)}
-                      >
-                        <IconPlay size={10} />
-                        <span>打开表</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="rv-nv-inspector-link"
-                        onClick={() => onOpenTableSchema(focusedTable.name)}
-                      >
-                        <IconEdit size={10} />
-                        <span>设计表</span>
-                      </button>
-                    </div>
-                  )}
+                  {focusedTable && (() => {
+                    const isAlreadyViewingGrid =
+                      !objectsViewActive &&
+                      activeWorkspaceTab?.kind === 'grid' &&
+                      activeWorkspaceTab.tableName === focusedTable.name;
+                    const isAlreadyDesigningSchema =
+                      !objectsViewActive &&
+                      activeWorkspaceTab?.kind === 'schema' &&
+                      activeWorkspaceTab.tableName === focusedTable.name;
+                    if (isAlreadyViewingGrid && isAlreadyDesigningSchema) return null;
+                    return (
+                      <div className="rv-nv-inspector-hero-links">
+                        {!isAlreadyViewingGrid && (
+                          <button
+                            type="button"
+                            className="rv-nv-inspector-link"
+                            onClick={() => onOpenTable(focusedTable.name)}
+                          >
+                            <IconPlay size={10} />
+                            <span>打开表</span>
+                          </button>
+                        )}
+                        {!isAlreadyDesigningSchema && (
+                          <button
+                            type="button"
+                            className="rv-nv-inspector-link"
+                            onClick={() => onOpenTableSchema(focusedTable.name)}
+                          >
+                            <IconEdit size={10} />
+                            <span>设计表</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
                 <button
                   type="button"
@@ -890,7 +910,17 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
               )}
             </>
           )}
-        </div>
+          </div>
+          <div className="rv-inspector-footer-meta">
+            <span className="rv-truncate">
+              {activeConn
+                ? focusedTable
+                  ? `${focusedTable.name} · ${focusedTable.columns.length} 字段`
+                  : `${getEngineDisplayName(activeConn.engine)} · ${scopedDatabaseName || activeConn.name}`
+                : '对象信息检查器'}
+            </span>
+          </div>
+        </>
       )}
 
       {/* Tab 3: Quick Schema Outline & Field Click-to-Insert */}

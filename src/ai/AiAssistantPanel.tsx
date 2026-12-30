@@ -350,6 +350,11 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
 
   const latestTurn = turns[turns.length - 1];
 
+  const isMac =
+    typeof navigator !== 'undefined' &&
+    /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  const sendKeyLabel = isMac ? '⌘↵' : 'Ctrl+↵';
+
   return (
     <div className="rv-ai-dock" aria-label="AI SQL 多轮助手">
       {/* Compact Sub-Header: Model Profile Selector + Clear + Settings */}
@@ -784,8 +789,8 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
             }}
             placeholder={
               latestTurn
-                ? '继续追问修改上一条 SQL… (⌘↵ 发送)'
-                : '描述查询需求，如：按用户汇总订单金额 Top 20… (⌘↵ 发送)'
+                ? `继续追问修改上一条 SQL… (${sendKeyLabel} 发送)`
+                : `描述查询需求，如：按用户汇总订单 Top 20 (${sendKeyLabel} 发送)`
             }
           />
 
@@ -803,7 +808,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
               className="btn btn-primary rv-ai-send-btn"
               disabled={!canSend}
               onClick={() => void submitPrompt(input)}
-              title="发送并经 Rust SQL Guard 校验 (⌘↵)"
+              title={`发送并经 Rust SQL Guard 校验 (${sendKeyLabel})`}
             >
               <IconArrowUp size={12} />
               <span>{busy ? '生成中…' : turns.length > 0 ? '追问' : '生成 SQL'}</span>

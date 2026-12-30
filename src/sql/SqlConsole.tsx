@@ -2103,6 +2103,9 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     if (engine === 'postgres' && catalog && catalog.schemas.length > 0) {
       return catalog.schemas;
     }
+    if (engine === 'sqlite') {
+      return ['main'];
+    }
     if (catalog && catalog.databases.length > 0) {
       return catalog.databases;
     }
@@ -2111,6 +2114,9 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   }, [catalog, databaseName, engine]);
 
   const currentDbSelectorValue = useMemo(() => {
+    if (engine === 'sqlite') {
+      return 'main';
+    }
     if (engine === 'postgres') {
       return catalog?.currentSchema ?? databaseName ?? dbSelectorChoices[0] ?? 'public';
     }

@@ -223,6 +223,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         keywords: `table data grid ${tbl}`,
         onSelect: () => onOpenTable(tbl),
       });
+    }
+
+    for (const tbl of tables) {
       items.push({
         id: `tbl-schema-${tbl}`,
         group: '表结构设计器',
@@ -360,7 +363,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         </div>
 
         <div className="rv-palette-footer mono">
-          <span>↑↓ 选择 · ⏎ 执行 · Esc 关闭</span>
+          <span>↑↓ 选择 · Enter 执行 · Esc 关闭</span>
           <span>{filtered.length} 项可用</span>
         </div>
       </div>

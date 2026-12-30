@@ -960,7 +960,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
             {conn.name}
           </span>
           <span className="rv-muted">·</span>
-          <span>{conn.database || conn.engine.toUpperCase()}</span>
+          <span>{conn.engine === 'sqlite' ? 'main' : conn.database || conn.engine.toUpperCase()}</span>
           <span className="rv-muted">·</span>
           <span className="rv-ops-cap-inline">
             {conn.environment === 'PROD' ? (
@@ -1020,7 +1020,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
               </button>
             </div>
             <span className="rv-nv-ops-subbar-meta mono">
-              {conn.engine.toUpperCase()} · {conn.database || 'main'} · {availableTables.length} 张表
+              {conn.engine.toUpperCase()} · {conn.engine === 'sqlite' ? 'main' : conn.database || 'main'} · {availableTables.length} 张表
             </span>
           </div>
 
