@@ -8,15 +8,70 @@ use rivet_db_lib::commands::ai::{
     generate_ai_sql_with_stores, inline_complete_sql_with_stores, AiGenerateSqlRequest,
     AiInlineCompleteRequest,
 };
+use rivet_db_lib::commands::query::{execute_sql_write_with_stores, SqlExecuteWriteRequest};
 use rivet_db_lib::drivers::lease::ConnectionRegistry;
 use rivet_db_lib::drivers::sqlite::SqliteDriver;
 use rivet_db_lib::drivers::{DriverConnectionConfig, EngineDriver, EngineKind};
+use rivet_db_lib::security::audit::InMemoryAuditSink;
+use rivet_db_lib::security::capability::InMemoryCapabilityStore;
 use rivet_db_lib::security::keyring::InMemoryCredentialStore;
+use rivet_db_lib::security::sql_guard::{
+    DefaultSqlGuard, SqlDialect, SqlExecutionMode, SqlGuard, SqlGuardError, SqlGuardRequest,
+};
 use rivet_db_lib::storage::meta::Environment;
 use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+#[test]
+fn ai_index_suggestions_are_reviewable_but_still_require_ddl_access() {
+    let mysql = "CREATE INDEX idx_orders_user_id_created_at ON orders (user_id, created_at DESC);";
+    for (engine, sql) in [
+        (EngineKind::Mysql, mysql),
+        (EngineKind::Mysql, "/* plan */ ALTER TABLE `shop`.`orders` ADD INDEX `by_user` (`user_id`, `created_at` DESC);"),
+        (EngineKind::Mysql, "ALTER TABLE orders ADD UNIQUE KEY by_number (order_no)"),
+        (EngineKind::Postgres, "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS by_number ON public.orders (order_no)"),
+        (EngineKind::Sqlite, "create index if not exists \"orders;by_date\" on [orders] (user_id ASC, created_at DESC); -- note"),
+    ] {
+        let (verdict, warnings) = analyze_generated_sql_with_guard(engine, sql);
+        assert_eq!(verdict, AiSqlGuardVerdict::WriteRequiresUnlock, "{sql}");
+        assert!(warnings.iter().any(|w| w.contains("索引")), "{sql}");
+    }
+
+    for mode in [SqlExecutionMode::ReadOnly, SqlExecutionMode::Write] {
+        let result = DefaultSqlGuard.analyze(SqlGuardRequest {
+            dialect: SqlDialect::Mysql,
+            sql: mysql,
+            mode,
+            allow_multi_statement: false,
+        });
+        assert!(matches!(result, Err(SqlGuardError::WriteBlocked { .. })));
+    }
+}
+
+#[test]
+fn ai_rejects_non_index_ddl_mixed_actions_and_incomplete_suggestions() {
+    for sql in [
+        "DROP INDEX by_user ON orders",
+        "TRUNCATE TABLE orders",
+        "ALTER TABLE orders DROP COLUMN remark",
+        "ALTER TABLE orders ADD INDEX by_user (user_id), DROP COLUMN remark",
+        "CREATE INDEX by_user ON orders (user_id); DELETE FROM orders",
+        "CREATE INDEX by_user ON orders (user_id) /*!80000 INVISIBLE */",
+        "CREATE INDEX by_user ON orders ()",
+        "CREATE INDEX by_user ON orders (user_id",
+        "CREATE INDEX by_user ON orders (user_id) unexpected",
+        "CREATE OR REPLACE VIEW v AS SELECT * FROM orders",
+        "CREATE USER reader",
+        "GRANT ALL ON orders TO reader",
+        "UPDATE orders SET status = 'cancelled'",
+    ] {
+        let (verdict, warnings) = analyze_generated_sql_with_guard(EngineKind::Mysql, sql);
+        assert_eq!(verdict, AiSqlGuardVerdict::DangerousBlocked, "{sql}");
+        assert!(!warnings.is_empty(), "{sql}");
+    }
+}
 
 #[tokio::test]
 async fn t4_03_ai_enforces_schema_only_keyring_endpoint_ssrf_and_sql_guard() {
@@ -206,6 +261,33 @@ async fn t4_03_ai_enforces_schema_only_keyring_endpoint_ssrf_and_sql_guard() {
 
     let (v_del, _) = analyze_generated_sql_with_guard(EngineKind::Sqlite, "DELETE FROM orders;");
     assert_eq!(v_del, AiSqlGuardVerdict::DangerousBlocked);
+
+    // A reviewable suggestion grants no execution rights on this protected connection.
+    let index_sql = "CREATE INDEX by_user ON orders(user_id)";
+    let (verdict, _) = analyze_generated_sql_with_guard(EngineKind::Sqlite, index_sql);
+    assert_eq!(verdict, AiSqlGuardVerdict::WriteRequiresUnlock);
+    let denied = execute_sql_write_with_stores(
+        "main",
+        &registry,
+        &InMemoryCapabilityStore::new(),
+        &InMemoryAuditSink::new(),
+        SqlExecuteWriteRequest {
+            conn_id: "sq-ai".into(),
+            generation: 1,
+            owner_id: "tab".into(),
+            sql: index_sql.into(),
+            write_capability: None,
+            confirmed_target_name: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.code, ErrorCode::Forbidden);
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let mut check = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE name = 'by_user'")
+        .unwrap();
+    assert!(!check.exists([]).unwrap());
 }
 
 #[tokio::test]

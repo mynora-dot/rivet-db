@@ -343,6 +343,7 @@ pub fn run() {
             commands::ai::ai_list_models,
             commands::ai::ai_generate_sql,
             commands::ai::ai_inline_complete,
+            commands::ai::ai_explain_plan,
             // Redis Workbench (T4-04: cursor SCAN + command allowlist + WriteCapability)
             commands::redis::redis_session_list,
             commands::redis::redis_session_connect,

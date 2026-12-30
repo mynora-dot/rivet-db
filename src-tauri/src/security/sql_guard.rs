@@ -1328,6 +1328,89 @@ fn analyze_ddl_simple(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexCreation {
+    Ordinary,
+    Unique,
+}
+
+/// Recognize only a standalone column index, never arbitrary CREATE/ALTER or
+/// additional ALTER actions. This refines a preview, not execution permissions.
+pub(crate) fn simple_index_creation(dialect: SqlDialect, sql: &str) -> Option<IndexCreation> {
+    let tokens = tokenize_sql(dialect, sql).ok()?;
+    let statements = split_statements(&tokens).ok()?;
+    let [stmt] = statements.as_slice() else {
+        return None;
+    };
+
+    let mut i = 1;
+    let alter = match word_at(stmt, 0)? {
+        "CREATE" => false,
+        "ALTER" if dialect == SqlDialect::Mysql && word_at(stmt, i) == Some("TABLE") => {
+            let (_, next) = parse_qualified_name(stmt, i + 1)?;
+            if word_at(stmt, next) != Some("ADD") {
+                return None;
+            }
+            i = next + 1;
+            true
+        }
+        _ => return None,
+    };
+    let kind = if word_at(stmt, i) == Some("UNIQUE") {
+        i += 1;
+        IndexCreation::Unique
+    } else {
+        IndexCreation::Ordinary
+    };
+    match word_at(stmt, i)? {
+        "INDEX" => {}
+        "KEY" if alter => {}
+        _ => return None,
+    }
+    i += 1;
+    if alter {
+        // MySQL can assign a name when ADD INDEX omits it.
+        if ident_at(stmt, i).is_some() {
+            i += 1;
+        }
+    } else {
+        if dialect == SqlDialect::Postgres && word_at(stmt, i) == Some("CONCURRENTLY") {
+            i += 1;
+        }
+        if dialect != SqlDialect::Mysql && word_at(stmt, i) == Some("IF") {
+            if word_at(stmt, i + 1) != Some("NOT") || word_at(stmt, i + 2) != Some("EXISTS") {
+                return None;
+            }
+            i += 3;
+        }
+        let (_, next) = parse_qualified_name(stmt, i)?;
+        if word_at(stmt, next) != Some("ON") {
+            return None;
+        }
+        (_, i) = parse_qualified_name(stmt, next + 1)?;
+        if dialect == SqlDialect::Postgres && word_at(stmt, i) == Some("USING") {
+            if word_at(stmt, i + 1) != Some("BTREE") {
+                return None;
+            }
+            i += 2;
+        }
+    }
+    if stmt.get(i) != Some(&Token::LParen) || stmt.last() != Some(&Token::RParen) {
+        return None;
+    }
+    for column in stmt[i + 1..stmt.len() - 1].split(|t| *t == Token::Comma) {
+        if ident_at(column, 0)?.is_empty() {
+            return None;
+        }
+        match column.len() {
+            1 => {}
+            2 if matches!(word_at(column, 1), Some("ASC" | "DESC")) => {}
+            _ => return None,
+        }
+    }
+    Some(kind)
+}
+
 fn analyze_pragma(
     dialect: SqlDialect,
     index: usize,

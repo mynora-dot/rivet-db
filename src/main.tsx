@@ -4,6 +4,7 @@ import ReactDOM from 'react-dom/client';
 import type { AiChatTurn } from './ai/chatUtils';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectionDiagnosticsPopover } from './components/ConnectionDiagnosticsPopover';
+import { ConnectionErrorCard } from './components/ConnectionErrorCard';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
 import {
   RightInspectorPanel,
@@ -71,6 +72,7 @@ import {
 import { CustomSelect } from './components/Select';
 import { toast, ToastContainer } from './components/Toast';
 import { NewConnectionModal } from './connection/NewConnectionModal';
+import { formatConnectionFailureToast } from './connection/errorPresentation';
 import {
   groupConnections,
   type ConnectionSortMode,
@@ -3161,6 +3163,8 @@ function App() {
     [refreshSchemaForConn, registerConnection],
   );
 
+  const handleReconnectRef = useRef<((conn: ConnectionView) => Promise<void>) | null>(null);
+
   const handleReconnect = useCallback(
     async (conn: ConnectionView) => {
       if (reconnectingByConnId[conn.id]) return;
@@ -3173,6 +3177,12 @@ function App() {
         }
         const view = connectionSummaryToView(updated);
         registerConnection(view, updated.generation);
+        setSchemaErrorsByConnId((prev) => {
+          if (!(view.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[view.id];
+          return next;
+        });
         setCollapsedConns((prev) => ({ ...prev, [conn.id]: false }));
         toast.success(
           wasClosed
@@ -3181,8 +3191,15 @@ function App() {
         );
         void refreshSchemaForConn(view.id, updated.generation, true);
       } catch (err) {
-        const msg = formatIpcError(err);
-        setSchemaErrorsByConnId((prev) => ({ ...prev, [conn.id]: msg }));
+        const failure = formatConnectionFailureToast({ conn, wasClosed, err });
+        const currentGen = generationById[conn.id] ?? 1;
+        const failedConn: ConnectionView = {
+          ...conn,
+          state: 'degraded',
+          lastError: failure.diagnostic,
+        };
+        registerConnection(failedConn, currentGen);
+        setSchemaErrorsByConnId((prev) => ({ ...prev, [conn.id]: failure.description }));
         setCollapsedConns((prev) => ({ ...prev, [conn.id]: false }));
         // Refresh connection list so lastError diagnostic stays synchronized
         void listConnections().then((list) => {
@@ -3190,7 +3207,23 @@ function App() {
             registerConnection(connectionSummaryToView(item), item.generation);
           }
         });
-        toast.error(wasClosed ? `连接失败: ${msg}` : `重连失败: ${msg}`);
+        toast.error({
+          title: failure.title,
+          badge: failure.badge,
+          description: failure.description,
+          copyText: failure.copyText,
+          actions: [
+            {
+              label: '重试',
+              primary: true,
+              onClick: () => void handleReconnectRef.current?.(failedConn),
+            },
+            {
+              label: '编辑连接',
+              onClick: () => openEditConnectionModal(failedConn, currentGen),
+            },
+          ],
+        });
       } finally {
         setReconnectingByConnId((prev) => ({ ...prev, [conn.id]: false }));
       }
@@ -3198,11 +3231,14 @@ function App() {
     [
       bumpConnectionGeneration,
       generationById,
+      openEditConnectionModal,
       reconnectingByConnId,
       refreshSchemaForConn,
       registerConnection,
     ],
   );
+
+  handleReconnectRef.current = handleReconnect;
 
   const handleSelectMysqlDatabase = useCallback(
     async (conn: ConnectionView, connGen: number, targetDb: string): Promise<boolean> => {
@@ -4252,7 +4288,7 @@ function App() {
                               isDisconnected
                                 ? {
                                     id: 'conn-open',
-                                    label: '打开连接',
+                                    label: isDegraded ? '重新连接' : '打开连接',
                                     disabled: isConnecting,
                                     onSelect: () => void handleReconnect(conn),
                                   }
@@ -4460,7 +4496,7 @@ function App() {
                               isClosed
                                 ? '打开连接'
                                 : isDegraded
-                                  ? '重试重连'
+                                  ? '重新连接'
                                   : '刷新表结构'
                             }
                             onClick={() =>
@@ -4481,37 +4517,14 @@ function App() {
                       </div>
 
                       {!isCollapsed &&
-                        (isDegraded ? (
-                          <div className="rv-tree-degraded-box">
-                            <span className="warn" style={{ fontSize: 11 }}>
-                              {conn.lastError?.summary ?? (conn.state === 'closed' ? '连接已断开' : '连接不可用')}
-                            </span>
-                            {conn.lastError?.detail && (
-                              <span className="rv-muted mono rv-truncate" style={{ fontSize: 10 }} title={conn.lastError.detail}>
-                                {conn.lastError.detail}
-                              </span>
-                            )}
-                            <div className="rv-tree-empty-actions">
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                                disabled={isConnecting}
-                                onClick={() => void handleReconnect(conn)}
-                              >
-                                <IconRotateCcw size={11} />
-                                <span>{isConnecting ? '重连中...' : '重试重连'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                                onClick={() => openEditConnectionModal(conn, connGen)}
-                              >
-                                编辑
-                              </button>
-                            </div>
-                          </div>
+                        (isDegraded || (connState === 'degraded' && isConnecting) ? (
+                          <ConnectionErrorCard
+                            connection={conn}
+                            fallbackError={schemaErrorsByConnId[conn.id]}
+                            isConnecting={isConnecting}
+                            onReconnect={() => void handleReconnect(conn)}
+                            onEdit={() => openEditConnectionModal(conn, connGen)}
+                          />
                         ) : !snap ? (
                           schemaErrorsByConnId[conn.id] ? (
                             <div
@@ -6162,11 +6175,11 @@ function App() {
                                 </span>
                                 <div className="rv-tab-popover-meta">
                                   <span className="rv-truncate">{tab.title}</span>
-                                  <span className="rv-tab-popover-sub mono rv-truncate">
-                                    <span>{tabConn?.name ?? tab.connId}</span>
-                                    {tabConnState === 'closed' && <span>· 未连接</span>}
-                                    {tabConnState === 'degraded' && <span>· 离线</span>}
-                                    {isDirty && <span>· 未提交</span>}
+                                  <span className="rv-tab-popover-sub mono">
+                                    <span className="rv-truncate">{tabConn?.name ?? tab.connId}</span>
+                                    {tabConnState === 'closed' && <span className="rv-tab-popover-status">· 未连接</span>}
+                                    {tabConnState === 'degraded' && <span className="rv-tab-popover-status">· 离线</span>}
+                                    {isDirty && <span className="rv-tab-popover-status">· 未提交</span>}
                                   </span>
                                 </div>
                                 <button
@@ -6501,6 +6514,7 @@ function App() {
                 onOpenAiAssistant={(prompt) => {
                   openDockedAiAssistant(prompt);
                 }}
+                onOpenAiSettings={() => openSettingsModal('ai')}
                 onSchemaChanged={() => {
                   if (activeConn) void refreshSchemaForConn(activeConn.id, activeGen, true);
                 }}

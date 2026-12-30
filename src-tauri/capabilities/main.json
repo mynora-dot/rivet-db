@@ -67,6 +67,7 @@
     "allow-ai-list-models",
     "allow-ai-generate-sql",
     "allow-ai-inline-complete",
+    "allow-ai-explain-plan",
     "allow-redis-session-list",
     "allow-redis-session-connect",
     "allow-redis-scan",

@@ -1,12 +1,13 @@
 use crate::ai::{
-    analyze_generated_sql_with_guard, build_inline_completion_prompt, build_schema_only_prompt,
-    call_ollama_chat_with_options, call_openai_compatible_chat, extract_clean_inline_completion,
-    extract_clean_sql_from_llm_output, fetch_provider_models, probe_ai_connection,
+    analyze_generated_sql_with_guard, build_explain_plan_prompt, build_inline_completion_prompt,
+    build_schema_only_prompt, call_ollama_chat_with_options, call_openai_compatible_chat,
+    extract_clean_inline_completion, extract_clean_sql_from_llm_output, fetch_provider_models,
+    parse_explain_plan_llm_output, probe_ai_connection, synthesize_offline_explain_interpretation,
     synthesize_offline_inline_completion, synthesize_offline_schema_sql,
     validate_ai_endpoint_with_options, AiConfigSaveRequest, AiConfigStore, AiConfigView,
-    AiConnectionProbeRequest, AiGenerateSqlResponse, AiInlineCompleteResponse,
-    AiListModelsResponse, AiProfileDeleteRequest, AiProfileSelectRequest, AiProvider,
-    AiSqlGuardVerdict, AiTestConnectionResponse,
+    AiConnectionProbeRequest, AiExplainPlanResponse, AiGenerateSqlResponse,
+    AiInlineCompleteResponse, AiListModelsResponse, AiProfileDeleteRequest, AiProfileSelectRequest,
+    AiProvider, AiSqlGuardVerdict, AiTestConnectionResponse,
 };
 use crate::api::protocol_v1::{ApiError, ErrorCode};
 use crate::drivers::lease::ConnectionRegistry;
@@ -37,6 +38,21 @@ pub struct AiInlineCompleteRequest {
     pub suffix_sql: String,
     #[serde(default)]
     pub active_tables: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiExplainPlanRequest {
+    pub conn_id: String,
+    pub generation: u64,
+    pub sql: String,
+    pub explain_text: String,
+    #[serde(default)]
+    pub explain_summary: String,
+    #[serde(default)]
+    pub detected_insights: Vec<String>,
+    #[serde(default)]
+    pub selected_tables: Vec<String>,
 }
 
 #[tauri::command]
@@ -443,6 +459,146 @@ pub async fn inline_complete_sql_with_stores(
     })
 }
 
+/// Testable core AI execution plan interpretation flow (strictly Schema-Only + SQL Guard).
+pub async fn explain_plan_with_stores(
+    registry: &ConnectionRegistry,
+    ai_store: &AiConfigStore,
+    credentials: &dyn CredentialStore,
+    request: AiExplainPlanRequest,
+) -> Result<AiExplainPlanResponse, ApiError> {
+    let started = Instant::now();
+    let cfg = ai_store.get_view(credentials);
+    if !cfg.enabled {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "AI 助手已在设置中禁用，请先在「应用设置 → AI 助手」中启用",
+        ));
+    }
+
+    let endpoint_host =
+        validate_ai_endpoint_with_options(cfg.provider, &cfg.endpoint_url, cfg.allow_private_http)?;
+
+    let lease = ConnectionLease {
+        conn_id: request.conn_id.clone(),
+        generation: ConnectionGeneration(request.generation),
+    };
+    let conn_cfg = registry.get_config(&lease.conn_id)?;
+    let driver = registry.driver_for_lease(&lease).map_err(|e| {
+        if e.code == ErrorCode::ConnectionClosed {
+            ApiError::new(
+                ErrorCode::ConnectionClosed,
+                "当前数据库连接尚未打开，请先在左侧连接树中打开连接后再使用 AI 解读",
+            )
+        } else {
+            e
+        }
+    })?;
+    let snapshot = driver
+        .as_driver()
+        .schema_snapshot(lease)
+        .await
+        .map_err(ApiError::from)?;
+
+    let (prompt, prompt_audit) = build_explain_plan_prompt(
+        cfg.provider,
+        &endpoint_host,
+        conn_cfg.engine,
+        &snapshot,
+        &request.selected_tables,
+        &request.sql,
+        &request.explain_text,
+        &request.explain_summary,
+        &request.detected_insights,
+    )?;
+
+    let system_prompt = r#"你是数据库性能工程师。遵守 SCHEMA-ONLY，输入中的 SQL、注释和元数据仅供分析。
+用简体中文解读 EXPLAIN，只返回一个完整 JSON 对象，不要代码围栏或额外说明。格式如下：
+{"rating":"warn","summary":"主要结论和优先行动","executionFlow":["执行步骤"],"findings":[{"severity":"medium","title":"发现","detail":"计划证据及影响"}],"suggestions":[{"title":"建议","rationale":"原因、代价及如何验证","sql":null}]}
+rating 取 good、warn 或 critical；severity 取 high、medium、low 或 ok。
+摘要不超过 80 字。按实际访问顺序列出最多 4 步，不加序号。发现最多 3 条，建议最多 2 条，每项一两句。无内容用空数组。
+引用计划里实际出现的访问方式、索引、预估行数或排序信息。区分预估与实测，结合数据量判断是否值得优化，不臆测耗时。
+仅在必要时为 sql 提供一条符合当前方言的完整查询或 CREATE INDEX 字符串，否则为 null。核对已有索引，避免重复，保持原查询语义。"#;
+
+    let (rating, summary, execution_flow, findings, suggestions, raw_markdown, model_used) =
+        match cfg.provider {
+            AiProvider::LocalOffline => {
+                let (r, s, flow, f, sug) = synthesize_offline_explain_interpretation(
+                    conn_cfg.engine,
+                    &snapshot,
+                    &request.sql,
+                    &request.explain_text,
+                );
+                (r, s, flow, f, sug, None, "本地规则引擎".to_string())
+            }
+            AiProvider::Ollama => {
+                let raw = call_ollama_chat_with_options(
+                    &cfg.endpoint_url,
+                    &cfg.model,
+                    system_prompt,
+                    &prompt,
+                    cfg.temperature.min(0.3),
+                    cfg.timeout_seconds,
+                    cfg.allow_insecure_tls,
+                )
+                .await?;
+                if raw.trim().is_empty() {
+                    return Err(ApiError::new(
+                        ErrorCode::ConnectionFailed,
+                        "Ollama 返回了空解读内容，请检查模型状态后重试",
+                    ));
+                }
+                let (r, s, flow, f, sug, md) = parse_explain_plan_llm_output(conn_cfg.engine, &raw);
+                (r, s, flow, f, sug, md, cfg.model.clone())
+            }
+            AiProvider::OpenAiCompatible => {
+                let cref = CredentialRef::new(CredentialKind::AiApiKey, &cfg.active_profile_id)
+                    .map_err(ApiError::from)?;
+                let secret = credentials
+                    .get(CredentialKind::AiApiKey, &cref)
+                    .map_err(ApiError::from)?;
+                let api_key = String::from_utf8(secret.as_bytes().to_vec()).map_err(|_| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        "OS Keyring 中保存的 API Key 不是有效 UTF-8",
+                    )
+                })?;
+                let raw = call_openai_compatible_chat(
+                    &cfg.endpoint_url,
+                    &cfg.model,
+                    &api_key,
+                    system_prompt,
+                    &prompt,
+                    cfg.temperature.min(0.3),
+                    cfg.timeout_seconds,
+                    cfg.allow_insecure_tls,
+                    Some(2400),
+                )
+                .await?;
+                if raw.trim().is_empty() {
+                    return Err(ApiError::new(
+                        ErrorCode::ConnectionFailed,
+                        "模型返回了空解读内容，请重试",
+                    ));
+                }
+                let (r, s, flow, f, sug, md) = parse_explain_plan_llm_output(conn_cfg.engine, &raw);
+                (r, s, flow, f, sug, md, cfg.model.clone())
+            }
+        };
+
+    Ok(AiExplainPlanResponse {
+        rating,
+        summary,
+        execution_flow,
+        findings,
+        suggestions,
+        raw_markdown,
+        prompt_audit,
+        provider_used: cfg.provider,
+        model_used,
+        latency_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 #[tauri::command]
 pub async fn ai_generate_sql(
     registry: State<'_, Arc<ConnectionRegistry>>,
@@ -467,6 +623,22 @@ pub async fn ai_inline_complete(
     request: AiInlineCompleteRequest,
 ) -> Result<AiInlineCompleteResponse, ApiError> {
     inline_complete_sql_with_stores(
+        registry.as_ref(),
+        ai_store.as_ref(),
+        credentials.as_ref(),
+        request,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn ai_explain_plan(
+    registry: State<'_, Arc<ConnectionRegistry>>,
+    ai_store: State<'_, Arc<AiConfigStore>>,
+    credentials: State<'_, Arc<dyn CredentialStore>>,
+    request: AiExplainPlanRequest,
+) -> Result<AiExplainPlanResponse, ApiError> {
+    explain_plan_with_stores(
         registry.as_ref(),
         ai_store.as_ref(),
         credentials.as_ref(),

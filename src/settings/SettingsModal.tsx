@@ -3,6 +3,7 @@ import {
   IconActivity,
   IconAlertTriangle,
   IconCheck,
+  IconChevronRight,
   IconCopy,
   IconDownload,
   IconExternalLink,
@@ -12,7 +13,6 @@ import {
   IconKeyboard,
   IconLock,
   IconMonitor,
-  IconMoon,
   IconRefresh,
   IconRivetMark,
   IconRotateCcw,
@@ -20,7 +20,6 @@ import {
   IconSettings,
   IconShield,
   IconSparkles,
-  IconSun,
   IconTerminal,
   IconTrash,
   IconX,
@@ -115,17 +114,43 @@ const SHORTCUT_GROUPS: Array<{
 const NAV_ITEMS: Array<{
   id: SettingsSectionId;
   label: string;
-  desc: string;
   icon: React.ReactNode;
 }> = [
-  { id: 'updates', label: '更新与关于', desc: 'ShipHub 自动更新', icon: <IconDownload size={14} /> },
-  { id: 'appearance', label: '外观与常规', desc: '主题、密度与启动', icon: <IconMonitor size={14} /> },
-  { id: 'editorGrid', label: '编辑器与网格', desc: 'SQL 与分页复制', icon: <IconTerminal size={14} /> },
-  { id: 'security', label: '安全与审计', desc: '生产锁与保留期', icon: <IconShield size={14} /> },
-  { id: 'ai', label: 'AI 助手', desc: 'Provider 与 Keyring', icon: <IconSparkles size={14} /> },
-  { id: 'storage', label: '存储与诊断', desc: '目录、缓存与统计', icon: <IconHardDrive size={14} /> },
-  { id: 'shortcuts', label: '快捷键', desc: '键盘操作速查', icon: <IconKeyboard size={14} /> },
+  { id: 'updates', label: '更新与关于', icon: <IconDownload size={14} /> },
+  { id: 'appearance', label: '外观与常规', icon: <IconMonitor size={14} /> },
+  { id: 'editorGrid', label: '编辑器与网格', icon: <IconTerminal size={14} /> },
+  { id: 'security', label: '安全与审计', icon: <IconShield size={14} /> },
+  { id: 'ai', label: 'AI 助手', icon: <IconSparkles size={14} /> },
+  { id: 'storage', label: '存储与诊断', icon: <IconHardDrive size={14} /> },
+  { id: 'shortcuts', label: '快捷键', icon: <IconKeyboard size={14} /> },
 ];
+
+const ToggleSwitch: React.FC<{
+  checked: boolean;
+  ariaLabel: string;
+  onChange: (checked: boolean) => void;
+}> = ({ checked, ariaLabel, onChange }) => (
+  <label className="rv-toggle">
+    <input
+      type="checkbox"
+      role="switch"
+      aria-label={ariaLabel}
+      checked={checked}
+      onChange={(e) => onChange(e.target.checked)}
+    />
+    <span className="rv-toggle-track" aria-hidden="true">
+      <span className="rv-toggle-thumb" />
+    </span>
+  </label>
+);
+
+function extractHostLabel(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host;
+  } catch {
+    return rawUrl;
+  }
+}
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   initialSection = 'updates',
@@ -359,9 +384,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <IconSettings size={15} />
             <strong style={{ fontSize: 13 }}>应用设置</strong>
-            <span className="rv-muted mono" style={{ fontSize: 11 }}>
-              Ctrl+,
-            </span>
+            <kbd className="rv-nv-kbd mono">Ctrl+,</kbd>
           </span>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             {saving && (
@@ -389,13 +412,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onClick={() => setSection(item.id)}
                 >
                   <span className="rv-settings-nav-icon">{item.icon}</span>
-                  <span className="rv-settings-nav-text">
-                    <span className="rv-settings-nav-title">
-                      {item.label}
-                      {showBadge && <span className="rv-update-dot" title="有可用更新" />}
-                    </span>
-                    <span className="rv-settings-nav-desc">{item.desc}</span>
-                  </span>
+                  <span className="rv-settings-nav-title">{item.label}</span>
+                  {showBadge && <span className="rv-update-dot" title="有可用更新" />}
                 </button>
               );
             })}
@@ -406,13 +424,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {section === 'updates' && (
               <div className="rv-settings-section">
                 <div className="rv-settings-hero">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
                     <div className="rv-settings-brand-badge">
-                      <IconRivetMark size={24} />
+                      <IconRivetMark size={22} />
                     </div>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <strong style={{ fontSize: 15 }}>Rivet DB</strong>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 14.5 }}>Rivet DB</strong>
                         <span className="rv-badge mono">
                           v{diag?.appVersion ?? updateResult?.currentVersion ?? '0.1.0-dev'}
                         </span>
@@ -421,30 +439,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {diag?.arch ?? updateResult?.arch ?? 'x64'}
                         </span>
                       </div>
-                      <div className="rv-muted" style={{ fontSize: 11.5, marginTop: 3 }}>
-                        更新源：ShipHub（<span className="mono">{settings.updateServerUrl}</span> ·{' '}
-                        <span className="mono">{settings.updateAppId}</span>）
+                      <div
+                        className="rv-muted mono rv-truncate"
+                        style={{ fontSize: 11, marginTop: 3 }}
+                        title={`${settings.updateServerUrl} · ${settings.updateAppId}`}
+                      >
+                        ShipHub · {settings.updateAppId}
                       </div>
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                     <button
                       type="button"
                       className="btn btn-primary"
                       onClick={() => void handleCheckUpdates()}
                       disabled={updateChecking}
                     >
-                      <IconRefresh size={13} />
-                      <span>{updateChecking ? '检查中…' : '立即检查更新'}</span>
+                      <IconRefresh size={12} />
+                      <span>{updateChecking ? '检查中…' : '检查更新'}</span>
                     </button>
                     <button
                       type="button"
                       className="btn"
                       onClick={() => void handleOpenDownloadPage()}
-                      title="在浏览器中打开 ShipHub 应用下载页"
+                      title="打开 ShipHub 下载页"
                     >
-                      <IconExternalLink size={13} />
+                      <IconExternalLink size={12} />
                       <span>下载页</span>
                     </button>
                   </div>
@@ -452,30 +473,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 {/* Update Status Banner */}
                 {updateError && (
-                  <div className="rv-error-banner">
+                  <div className="rv-error-banner rv-settings-banner">
                     <IconAlertTriangle size={14} />
                     <span>{updateError}</span>
                   </div>
                 )}
 
                 {updateResult && updateResult.status === 'upToDate' && (
-                  <div className="rv-ok-banner">
+                  <div className="rv-ok-banner rv-settings-banner">
                     <IconCheck size={14} />
                     <span>
-                      当前已是最新{updateResult.channel === 'beta' ? '内测' : '稳定'}版本
-                      {updateResult.latestVersion ? `（线上最新 v${updateResult.latestVersion}）` : ''}
-                      {updateResult.message ? ` · ${updateResult.message}` : ''}
-                      {' · '}上次检查：{formatIsoTime(updateResult.checkedAt)}
+                      已是最新{updateResult.channel === 'beta' ? '内测' : '稳定'}版
+                      {updateResult.latestVersion ? ` v${updateResult.latestVersion}` : ''}
+                      {' · '}
+                      {formatIsoTime(updateResult.checkedAt)}
                     </span>
                   </div>
                 )}
 
                 {updateResult && updateResult.status === 'notConfigured' && (
-                  <div className="rv-warn-banner">
+                  <div className="rv-warn-banner rv-settings-banner">
                     <IconInfo size={14} />
                     <span>
                       {updateResult.message ??
-                        `ShipHub 上尚未找到应用「${updateResult.appId}」，请在 ShipHub 后台创建该应用并开启「应用更新」模块。`}
+                        `ShipHub 未配置应用「${updateResult.appId}」，请在后台创建并开启更新模块。`}
                     </span>
                   </div>
                 )}
@@ -493,38 +514,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         )}
                       </div>
                       <span className="rv-muted" style={{ fontSize: 11.5 }}>
-                        发布于 {formatIsoTime(updateResult.publishedAt)}
+                        {formatIsoTime(updateResult.publishedAt)}
                       </span>
                     </div>
 
                     {updateResult.forceUpdate && (
-                      <div className="rv-warn-banner" style={{ marginTop: 8 }}>
+                      <div className="rv-warn-banner rv-settings-banner">
                         <IconAlertTriangle size={14} />
                         <span>
-                          此版本包含强制升级要求
+                          强制升级版本
                           {updateResult.minSupportedVersion
-                            ? `（最低支持版本 v${updateResult.minSupportedVersion}）`
+                            ? `（最低支持 v${updateResult.minSupportedVersion}）`
                             : ''}
-                          ，建议立即下载并安装。
                         </span>
                       </div>
                     )}
 
                     <div className="rv-update-meta mono">
-                      <span>安装包：{updateResult.asset.fileName}</span>
-                      <span>体积：{formatBytes(updateResult.asset.sizeBytes)}</span>
-                      <span>
-                        SHA-256：{updateResult.asset.sha256.slice(0, 16)}…
+                      <span>{updateResult.asset.fileName}</span>
+                      <span>{formatBytes(updateResult.asset.sizeBytes)}</span>
+                      <span title={updateResult.asset.sha256}>
+                        SHA-256: {updateResult.asset.sha256.slice(0, 12)}…
                       </span>
                     </div>
 
                     {updateResult.changelog && (
-                      <div className="rv-update-changelog">
-                        <div className="rv-settings-label" style={{ marginBottom: 4 }}>
-                          更新日志
-                        </div>
-                        <pre className="rv-changelog-pre">{updateResult.changelog}</pre>
-                      </div>
+                      <pre className="rv-changelog-pre">{updateResult.changelog}</pre>
                     )}
 
                     {/* Download Progress & Actions */}
@@ -533,8 +548,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <div className="rv-download-progress-top">
                           <span>
                             {download.phase === 'verifying'
-                              ? '正在校验安装包 SHA-256 完整性…'
-                              : `正在下载 ${download.fileName ?? ''} (${formatBytes(download.downloadedBytes)} / ${formatBytes(download.totalBytes)})`}
+                              ? '校验 SHA-256…'
+                              : `${download.fileName ?? ''} (${formatBytes(download.downloadedBytes)} / ${formatBytes(download.totalBytes)})`}
                           </span>
                           <span className="mono">{downloadPercent}%</span>
                         </div>
@@ -548,17 +563,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     )}
 
                     {download.phase === 'error' && download.error && (
-                      <div className="rv-error-banner" style={{ marginTop: 8 }}>
+                      <div className="rv-error-banner rv-settings-banner">
                         <IconAlertTriangle size={14} />
                         <span>{download.error}</span>
                       </div>
                     )}
 
                     {download.phase === 'ready' && (
-                      <div className="rv-ok-banner" style={{ marginTop: 8 }}>
+                      <div className="rv-ok-banner rv-settings-banner">
                         <IconCheck size={14} />
                         <span>
-                          SHA-256 校验通过{download.reusedCache ? '（已复用本地缓存）' : ''}：
+                          校验通过{download.reusedCache ? '（已缓存）' : ''}：
                           <span className="mono">{download.fileName}</span>
                         </span>
                       </div>
@@ -582,7 +597,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onClick={() => void handleLaunchInstaller()}
                           >
                             <IconDownload size={13} />
-                            <span>启动安装程序</span>
+                            <span>启动安装</span>
                           </button>
                           <button
                             type="button"
@@ -590,7 +605,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onClick={() => void handleOpenDir('updates')}
                           >
                             <IconFolderOpen size={13} />
-                            <span>打开安装包目录</span>
+                            <span>安装包目录</span>
                           </button>
                         </>
                       ) : (
@@ -601,7 +616,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           disabled={download.phase === 'verifying'}
                         >
                           <IconDownload size={13} />
-                          <span>下载并校验更新</span>
+                          <span>下载更新</span>
                         </button>
                       )}
 
@@ -611,81 +626,70 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onClick={() => void handleOpenDownloadPage()}
                       >
                         <IconExternalLink size={13} />
-                        <span>前往 ShipHub 下载页</span>
+                        <span>下载页</span>
                       </button>
                     </div>
                   </div>
                 )}
 
                 {/* Update Preferences */}
-                <div className="rv-settings-group">
-                  <div className="rv-settings-group-title">更新策略</div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">更新通道</div>
-                      <div className="rv-settings-hint">
-                        Stable 为稳定正式版；Beta 接收预发布与灰度内测版本（支持 ShipHub 白名单）
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-title">更新策略</div>
+                  <div className="rv-settings-group">
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">更新通道</span>
+                      <div className="rv-segmented">
+                        {(['stable', 'beta'] as UpdateChannel[]).map((ch) => (
+                          <button
+                            key={ch}
+                            type="button"
+                            className={`rv-seg-btn ${settings.updateChannel === ch ? 'is-active' : ''}`}
+                            onClick={() =>
+                              void patchSetting(
+                                { updateChannel: ch },
+                                `已切换为 ${ch === 'beta' ? '内测版' : '稳定版'}通道`,
+                              )
+                            }
+                          >
+                            {ch === 'stable' ? '稳定版' : '内测版'}
+                          </button>
+                        ))}
                       </div>
                     </div>
-                    <div className="rv-segmented">
-                      {(['stable', 'beta'] as UpdateChannel[]).map((ch) => (
-                        <button
-                          key={ch}
-                          type="button"
-                          className={`rv-seg-btn ${settings.updateChannel === ch ? 'is-active' : ''}`}
-                          onClick={() =>
-                            void patchSetting(
-                              { updateChannel: ch },
-                              `已切换为 ${ch === 'beta' ? 'Beta 内测' : 'Stable 稳定'}通道`,
-                            )
-                          }
-                        >
-                          {ch === 'stable' ? 'Stable 稳定版' : 'Beta 内测版'}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
 
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">启动时自动检查更新</div>
-                      <div className="rv-settings-hint">
-                        应用启动后在后台静默检查一次；仅在发现更新时于顶栏显示提示徽标
-                      </div>
-                    </div>
-                    <label className="rv-switch">
-                      <input
-                        type="checkbox"
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">启动时自动检查更新</span>
+                      <ToggleSwitch
+                        ariaLabel="启动时自动检查更新"
                         checked={settings.updateAutoCheck}
-                        onChange={(e) =>
-                          void patchSetting({ updateAutoCheck: e.target.checked })
-                        }
+                        onChange={(checked) => void patchSetting({ updateAutoCheck: checked })}
                       />
-                      <span>{settings.updateAutoCheck ? '已开启' : '已关闭'}</span>
-                    </label>
-                  </div>
-
-                  <div className="rv-settings-row">
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="rv-settings-label">设备标识（Device ID）</div>
-                      <div className="rv-settings-hint">
-                        用于 ShipHub 灰度分桶（rollout）与 Beta 白名单放行，重置设置时保持不变
-                      </div>
                     </div>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <code className="rv-code-pill mono">
-                        {settings.updateDeviceId || '初始化中…'}
-                      </code>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => void handleCopyText(settings.updateDeviceId, 'Device ID')}
-                        disabled={!settings.updateDeviceId}
+
+                    <div className="rv-settings-row">
+                      <span
+                        className="rv-settings-label"
+                        title="用于 ShipHub 灰度分桶与 Beta 白名单放行，重置设置时保持不变"
                       >
-                        <IconCopy size={12} />
-                        <span>复制</span>
-                      </button>
+                        设备 ID
+                      </span>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        <code
+                          className="rv-code-pill mono"
+                          title={settings.updateDeviceId || undefined}
+                        >
+                          {settings.updateDeviceId || '初始化中…'}
+                        </code>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => void handleCopyText(settings.updateDeviceId, '设备 ID')}
+                          disabled={!settings.updateDeviceId}
+                        >
+                          <IconCopy size={12} />
+                          <span>复制</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -695,22 +699,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <button
                     type="button"
                     className="rv-settings-collapse-btn"
+                    aria-expanded={showShipHubAdvanced}
                     onClick={() => setShowShipHubAdvanced((v) => !v)}
                   >
-                    <span>ShipHub 更新源高级配置</span>
+                    <span className="rv-settings-collapse-left">
+                      <IconChevronRight
+                        size={13}
+                        className={`rv-settings-chevron ${showShipHubAdvanced ? 'is-open' : ''}`}
+                      />
+                      <span>ShipHub 更新源</span>
+                    </span>
                     <span className="rv-muted mono" style={{ fontSize: 11 }}>
-                      {showShipHubAdvanced ? '收起' : '展开'}
+                      {extractHostLabel(settings.updateServerUrl)}
                     </span>
                   </button>
 
                   {showShipHubAdvanced && (
                     <form
                       onSubmit={(e) => void handleSaveShipHubConfig(e)}
-                      style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}
+                      style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}
                     >
                       <div className="rv-form-row">
                         <label className="rv-field">
-                          <span>ShipHub 服务地址（远程仅允许 HTTPS）</span>
+                          <span>服务地址 (HTTPS)</span>
                           <input
                             className="rv-input mono"
                             value={serverUrlDraft}
@@ -719,7 +730,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           />
                         </label>
                         <label className="rv-field">
-                          <span>ShipHub App ID</span>
+                          <span>App ID</span>
                           <input
                             className="rv-input mono"
                             value={appIdDraft}
@@ -728,12 +739,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           />
                         </label>
                       </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span className="rv-muted" style={{ fontSize: 11 }}>
-                          更新请求统一由 Rust 后端发起，不放宽前端 WebView CSP。
-                        </span>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                         <button type="submit" className="btn btn-primary" disabled={saving}>
-                          <IconSave size={13} />
+                          <IconSave size={12} />
                           <span>保存更新源</span>
                         </button>
                       </div>
@@ -746,15 +754,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {/* 2. APPEARANCE & GENERAL */}
             {section === 'appearance' && (
               <div className="rv-settings-section">
-                <div className="rv-settings-group">
-                  <div className="rv-settings-group-title">主题外观</div>
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-title">主题外观</div>
                   <div className="rv-theme-cards">
                     {(
                       [
-                        { id: 'light', label: '浅色主题', desc: '明亮清晰的日常办公观感', icon: <IconSun size={16} /> },
-                        { id: 'dark', label: '深色主题', desc: '低眩光夜间高对比度界面', icon: <IconMoon size={16} /> },
-                        { id: 'system', label: '跟随系统', desc: '自动响应操作系统深浅模式', icon: <IconMonitor size={16} /> },
-                      ] as Array<{ id: ThemePreference; label: string; desc: string; icon: React.ReactNode }>
+                        { id: 'light', label: '浅色' },
+                        { id: 'dark', label: '深色' },
+                        { id: 'system', label: '跟随系统' },
+                      ] as Array<{ id: ThemePreference; label: string }>
                     ).map((opt) => (
                       <button
                         key={opt.id}
@@ -762,62 +770,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className={`rv-theme-card ${settings.theme === opt.id ? 'is-active' : ''}`}
                         onClick={() => void patchSetting({ theme: opt.id })}
                       >
-                        <span className="rv-theme-card-icon">{opt.icon}</span>
-                        <strong>{opt.label}</strong>
-                        <span className="rv-muted" style={{ fontSize: 11 }}>
-                          {opt.desc}
+                        <div className={`rv-theme-thumb is-${opt.id}`} aria-hidden="true">
+                          <div className="rv-theme-thumb-bar">
+                            <span />
+                            <span />
+                            <span />
+                          </div>
+                          <div className="rv-theme-thumb-body">
+                            <div className="rv-theme-thumb-side" />
+                            <div className="rv-theme-thumb-main">
+                              <span className="is-accent" />
+                              <span />
+                              <span className="is-short" />
+                            </div>
+                          </div>
+                        </div>
+                        <span className="rv-theme-card-label">
+                          <strong>{opt.label}</strong>
+                          {settings.theme === opt.id && (
+                            <IconCheck size={12} className="rv-theme-card-check" />
+                          )}
                         </span>
                       </button>
                     ))}
                   </div>
                 </div>
 
-                <div className="rv-settings-group">
-                  <div className="rv-settings-group-title">界面密度与启动行为</div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">信息密度</div>
-                      <div className="rv-settings-hint">
-                        紧凑模式会适当收窄工具栏、侧边栏与网格行高，同屏展示更多数据
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-title">布局与启动</div>
+                  <div className="rv-settings-group">
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">界面密度</span>
+                      <div className="rv-segmented">
+                        {(
+                          [
+                            { id: 'standard', label: '标准' },
+                            { id: 'compact', label: '紧凑' },
+                          ] as Array<{ id: UiDensity; label: string }>
+                        ).map((d) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            className={`rv-seg-btn ${settings.density === d.id ? 'is-active' : ''}`}
+                            onClick={() => void patchSetting({ density: d.id })}
+                          >
+                            {d.label}
+                          </button>
+                        ))}
                       </div>
                     </div>
-                    <div className="rv-segmented">
-                      {(
-                        [
-                          { id: 'standard', label: '标准' },
-                          { id: 'compact', label: '紧凑' },
-                        ] as Array<{ id: UiDensity; label: string }>
-                      ).map((d) => (
-                        <button
-                          key={d.id}
-                          type="button"
-                          className={`rv-seg-btn ${settings.density === d.id ? 'is-active' : ''}`}
-                          onClick={() => void patchSetting({ density: d.id })}
-                        >
-                          {d.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
 
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">启动时恢复上次打开的标签页</div>
-                      <div className="rv-settings-hint">
-                        仅恢复标签结构与非敏感 SQL 草稿；连接本身仍保持关闭，需手动连接
-                      </div>
-                    </div>
-                    <label className="rv-switch">
-                      <input
-                        type="checkbox"
+                    <div className="rv-settings-row">
+                      <span
+                        className="rv-settings-label"
+                        title="仅恢复标签结构与非敏感 SQL 草稿，连接仍保持关闭"
+                      >
+                        启动时恢复上次标签页
+                      </span>
+                      <ToggleSwitch
+                        ariaLabel="启动时恢复上次标签页"
                         checked={settings.restoreTabsOnStartup}
-                        onChange={(e) =>
-                          void patchSetting({ restoreTabsOnStartup: e.target.checked })
+                        onChange={(checked) =>
+                          void patchSetting({ restoreTabsOnStartup: checked })
                         }
                       />
-                      <span>{settings.restoreTabsOnStartup ? '已开启' : '已关闭'}</span>
-                    </label>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -826,194 +843,170 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {/* 3. EDITOR & DATA GRID */}
             {section === 'editorGrid' && (
               <div className="rv-settings-section">
-                <div className="rv-settings-group">
-                  <div className="rv-settings-group-title">SQL 编辑器</div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">字体大小</div>
-                      <div className="rv-settings-hint">实时作用于所有已打开的 CodeMirror SQL 控制台</div>
-                    </div>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-                      <input
-                        type="range"
-                        min={11}
-                        max={20}
-                        step={1}
-                        value={settings.editorFontSize}
-                        onChange={(e) =>
-                          void patchSetting({ editorFontSize: Number(e.target.value) })
-                        }
-                      />
-                      <span className="rv-badge mono">{settings.editorFontSize} px</span>
-                    </div>
-                  </div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">行高</div>
-                      <div className="rv-settings-hint">控制 SQL 代码行间距</div>
-                    </div>
-                    <div className="rv-segmented">
-                      {[1.4, 1.55, 1.65, 1.8].map((lh) => (
-                        <button
-                          key={lh}
-                          type="button"
-                          className={`rv-seg-btn mono ${Math.abs(settings.editorLineHeight - lh) < 0.03 ? 'is-active' : ''}`}
-                          onClick={() => void patchSetting({ editorLineHeight: lh })}
-                        >
-                          {lh.toFixed(2)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">Tab 缩进宽度</div>
-                      <div className="rv-settings-hint">缩进与格式化使用的空格数</div>
-                    </div>
-                    <div className="rv-segmented">
-                      {([2, 4] as const).map((ts) => (
-                        <button
-                          key={ts}
-                          type="button"
-                          className={`rv-seg-btn mono ${settings.editorTabSize === ts ? 'is-active' : ''}`}
-                          onClick={() => void patchSetting({ editorTabSize: ts })}
-                        >
-                          {ts} 空格
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">自动换行</div>
-                      <div className="rv-settings-hint">长 SQL 语句按编辑器宽度折行显示</div>
-                    </div>
-                    <label className="rv-switch">
-                      <input
-                        type="checkbox"
-                        checked={settings.editorWordWrap}
-                        onChange={(e) =>
-                          void patchSetting({ editorWordWrap: e.target.checked })
-                        }
-                      />
-                      <span>{settings.editorWordWrap ? '已开启' : '已关闭'}</span>
-                    </label>
-                  </div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">输入时自动补全 Schema</div>
-                      <div className="rv-settings-hint">
-                        关闭后仍可手动按 Ctrl+Space 唤出表名与列名补全
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-title">SQL 编辑器</div>
+                  <div className="rv-settings-group">
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">字体大小</span>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                        <input
+                          type="range"
+                          className="rv-range"
+                          min={11}
+                          max={20}
+                          step={1}
+                          value={settings.editorFontSize}
+                          onChange={(e) =>
+                            void patchSetting({ editorFontSize: Number(e.target.value) })
+                          }
+                        />
+                        <span className="rv-badge mono" style={{ minWidth: 46, justifyContent: 'center' }}>
+                          {settings.editorFontSize} px
+                        </span>
                       </div>
                     </div>
-                    <label className="rv-switch">
-                      <input
-                        type="checkbox"
-                        checked={settings.editorAutocomplete}
-                        onChange={(e) =>
-                          void patchSetting({ editorAutocomplete: e.target.checked })
-                        }
+
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">行高</span>
+                      <div className="rv-segmented">
+                        {[1.4, 1.55, 1.65, 1.8].map((lh) => (
+                          <button
+                            key={lh}
+                            type="button"
+                            className={`rv-seg-btn mono ${Math.abs(settings.editorLineHeight - lh) < 0.03 ? 'is-active' : ''}`}
+                            onClick={() => void patchSetting({ editorLineHeight: lh })}
+                          >
+                            {lh.toFixed(2)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">Tab 缩进</span>
+                      <div className="rv-segmented">
+                        {([2, 4] as const).map((ts) => (
+                          <button
+                            key={ts}
+                            type="button"
+                            className={`rv-seg-btn mono ${settings.editorTabSize === ts ? 'is-active' : ''}`}
+                            onClick={() => void patchSetting({ editorTabSize: ts })}
+                          >
+                            {ts} 空格
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">自动换行</span>
+                      <ToggleSwitch
+                        ariaLabel="自动换行"
+                        checked={settings.editorWordWrap}
+                        onChange={(checked) => void patchSetting({ editorWordWrap: checked })}
                       />
-                      <span>{settings.editorAutocomplete ? '已开启' : '已关闭'}</span>
-                    </label>
+                    </div>
+
+                    <div className="rv-settings-row">
+                      <span
+                        className="rv-settings-label"
+                        title="关闭后仍可按 Ctrl+Space 手动触发补全"
+                      >
+                        输入时自动补全 Schema
+                      </span>
+                      <ToggleSwitch
+                        ariaLabel="输入时自动补全 Schema"
+                        checked={settings.editorAutocomplete}
+                        onChange={(checked) => void patchSetting({ editorAutocomplete: checked })}
+                      />
+                    </div>
                   </div>
                 </div>
 
-                <div className="rv-settings-group">
-                  <div className="rv-settings-group-title">数据网格（DataGrid）</div>
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-title">数据网格</div>
+                  <div className="rv-settings-group">
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">默认分页行数</span>
+                      <div className="rv-segmented">
+                        {([50, 100, 500, 1000] as const).map((ps) => (
+                          <button
+                            key={ps}
+                            type="button"
+                            className={`rv-seg-btn mono ${settings.gridDefaultPageSize === ps ? 'is-active' : ''}`}
+                            onClick={() => void patchSetting({ gridDefaultPageSize: ps })}
+                          >
+                            {ps}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
 
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">新开表标签默认分页行数</div>
-                      <div className="rv-settings-hint">仅影响新打开的数据表分页初始值</div>
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">默认复制格式 (Ctrl+C)</span>
+                      <div className="rv-segmented">
+                        {(
+                          [
+                            { id: 'tsv', label: 'TSV' },
+                            { id: 'csv', label: 'CSV' },
+                            { id: 'json', label: 'JSON' },
+                            { id: 'markdown', label: 'MD' },
+                            { id: 'sql', label: 'SQL' },
+                          ] as Array<{ id: GridCopyFormatPref; label: string }>
+                        ).map((fmt) => (
+                          <button
+                            key={fmt.id}
+                            type="button"
+                            className={`rv-seg-btn mono ${settings.gridDefaultCopyFormat === fmt.id ? 'is-active' : ''}`}
+                            onClick={() => void patchSetting({ gridDefaultCopyFormat: fmt.id })}
+                          >
+                            {fmt.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                    <div className="rv-segmented">
-                      {([50, 100, 500, 1000] as const).map((ps) => (
-                        <button
-                          key={ps}
-                          type="button"
-                          className={`rv-seg-btn mono ${settings.gridDefaultPageSize === ps ? 'is-active' : ''}`}
-                          onClick={() => void patchSetting({ gridDefaultPageSize: ps })}
-                        >
-                          {ps}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
 
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">默认剪贴板复制格式（Ctrl+C）</div>
-                      <div className="rv-settings-hint">表格选区按 Ctrl+C 时默认使用的格式</div>
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">NULL 占位符</span>
+                      <div className="rv-segmented">
+                        {(['NULL', '(null)', '∅'] as const).map((nd) => (
+                          <button
+                            key={nd}
+                            type="button"
+                            className={`rv-seg-btn mono ${settings.gridNullDisplay === nd ? 'is-active' : ''}`}
+                            onClick={() => void patchSetting({ gridNullDisplay: nd })}
+                          >
+                            {nd}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                    <div className="rv-segmented">
-                      {(
-                        [
-                          { id: 'tsv', label: 'TSV' },
-                          { id: 'csv', label: 'CSV' },
-                          { id: 'json', label: 'JSON' },
-                          { id: 'markdown', label: 'MD' },
-                          { id: 'sql', label: 'SQL' },
-                        ] as Array<{ id: GridCopyFormatPref; label: string }>
-                      ).map((fmt) => (
-                        <button
-                          key={fmt.id}
-                          type="button"
-                          className={`rv-seg-btn mono ${settings.gridDefaultCopyFormat === fmt.id ? 'is-active' : ''}`}
-                          onClick={() => void patchSetting({ gridDefaultCopyFormat: fmt.id })}
-                        >
-                          {fmt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
 
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">NULL 值占位显示</div>
-                      <div className="rv-settings-hint">数据网格中空值的视觉标识</div>
-                    </div>
-                    <div className="rv-segmented">
-                      {(['NULL', '(null)', '∅'] as const).map((nd) => (
-                        <button
-                          key={nd}
-                          type="button"
-                          className={`rv-seg-btn mono ${settings.gridNullDisplay === nd ? 'is-active' : ''}`}
-                          onClick={() => void patchSetting({ gridNullDisplay: nd })}
-                        >
-                          {nd}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">时间戳显示格式</div>
-                      <div className="rv-settings-hint">仅影响前端展示，提交编辑与导出仍保持原始无损值</div>
-                    </div>
-                    <div className="rv-segmented">
-                      {(
-                        [
-                          { id: 'raw', label: '原始值' },
-                          { id: 'local', label: '本地时间' },
-                          { id: 'utc', label: 'UTC' },
-                        ] as Array<{ id: GridDatetimeFormatPref; label: string }>
-                      ).map((dt) => (
-                        <button
-                          key={dt.id}
-                          type="button"
-                          className={`rv-seg-btn ${settings.gridDatetimeFormat === dt.id ? 'is-active' : ''}`}
-                          onClick={() => void patchSetting({ gridDatetimeFormat: dt.id })}
-                        >
-                          {dt.label}
-                        </button>
-                      ))}
+                    <div className="rv-settings-row">
+                      <span
+                        className="rv-settings-label"
+                        title="仅影响前端展示，提交与导出保持原始无损值"
+                      >
+                        时间戳显示
+                      </span>
+                      <div className="rv-segmented">
+                        {(
+                          [
+                            { id: 'raw', label: '原始值' },
+                            { id: 'local', label: '本地时间' },
+                            { id: 'utc', label: 'UTC' },
+                          ] as Array<{ id: GridDatetimeFormatPref; label: string }>
+                        ).map((dt) => (
+                          <button
+                            key={dt.id}
+                            type="button"
+                            className={`rv-seg-btn ${settings.gridDatetimeFormat === dt.id ? 'is-active' : ''}`}
+                            onClick={() => void patchSetting({ gridDatetimeFormat: dt.id })}
+                          >
+                            {dt.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1023,138 +1016,130 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {/* 4. SECURITY & AUDIT */}
             {section === 'security' && (
               <div className="rv-settings-section">
-                <div className="rv-warn-banner">
-                  <IconLock size={14} />
-                  <span>
-                    安全底线由 Rust 内核强制执行：生产连接默认只读、写入能力最长不超过 15 分钟、敏感字段由后端
-                    MaskingPolicy 脱敏、密钥仅存于操作系统 Keyring。
+                <div className="rv-policy-pills" aria-label="内核安全基线">
+                  <span className="rv-policy-pill">
+                    <IconLock size={12} />
+                    <span>生产默认只读</span>
+                  </span>
+                  <span className="rv-policy-pill">
+                    <IconShield size={12} />
+                    <span>解锁上限 15 分钟</span>
+                  </span>
+                  <span className="rv-policy-pill">
+                    <IconCheck size={12} />
+                    <span>密钥仅存系统 Keyring</span>
                   </span>
                 </div>
 
-                <div className="rv-settings-group">
-                  <div className="rv-settings-group-title">默认安全策略</div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">生产环境临时解锁默认有效期</div>
-                      <div className="rv-settings-hint">
-                        解锁弹窗默认选中的有效时长（受 Rust 硬上限 15 分钟约束）
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-title">写入与审计</div>
+                  <div className="rv-settings-group">
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">生产解锁默认时长</span>
+                      <div className="rv-segmented">
+                        {[
+                          { sec: 300, label: '5 分钟' },
+                          { sec: 600, label: '10 分钟' },
+                          { sec: 900, label: '15 分钟' },
+                        ].map((opt) => (
+                          <button
+                            key={opt.sec}
+                            type="button"
+                            className={`rv-seg-btn ${settings.prodUnlockDefaultTtlSeconds === opt.sec ? 'is-active' : ''}`}
+                            onClick={() =>
+                              void patchSetting({ prodUnlockDefaultTtlSeconds: opt.sec })
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
                       </div>
                     </div>
-                    <div className="rv-segmented">
-                      {[
-                        { sec: 300, label: '5 分钟' },
-                        { sec: 600, label: '10 分钟' },
-                        { sec: 900, label: '15 分钟' },
-                      ].map((opt) => (
-                        <button
-                          key={opt.sec}
-                          type="button"
-                          className={`rv-seg-btn ${settings.prodUnlockDefaultTtlSeconds === opt.sec ? 'is-active' : ''}`}
-                          onClick={() =>
-                            void patchSetting({ prodUnlockDefaultTtlSeconds: opt.sec })
-                          }
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
 
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">本地 AEAD 审计日志保留天数</div>
-                      <div className="rv-settings-hint">
-                        保存后立即生效于后续新写入的加密审计记录（rivet_meta.db）
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">审计日志保留期</span>
+                      <div className="rv-segmented">
+                        {[7, 30, 90, 180, 365].map((days) => (
+                          <button
+                            key={days}
+                            type="button"
+                            className={`rv-seg-btn mono ${settings.auditRetentionDays === days ? 'is-active' : ''}`}
+                            onClick={() =>
+                              void patchSetting(
+                                { auditRetentionDays: days },
+                                `审计保留期已更新为 ${days} 天`,
+                              )
+                            }
+                          >
+                            {days}天
+                          </button>
+                        ))}
                       </div>
                     </div>
-                    <div className="rv-segmented">
-                      {[7, 30, 90, 180, 365].map((days) => (
-                        <button
-                          key={days}
-                          type="button"
-                          className={`rv-seg-btn mono ${settings.auditRetentionDays === days ? 'is-active' : ''}`}
-                          onClick={() =>
-                            void patchSetting(
-                              { auditRetentionDays: days },
-                              `审计保留期已更新为 ${days} 天`,
-                            )
-                          }
-                        >
-                          {days}天
-                        </button>
-                      ))}
-                    </div>
-                  </div>
 
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">SQL 提交前确认行数</div>
-                      <div className="rv-settings-hint">单句、脚本或手动事务累计影响行数超过此值时，需核对行数才能提交。</div>
-                    </div>
-                    <div className="rv-segmented">
-                      {[1, 10, 100, 1000, 10000].map((rows) => (
-                        <button type="button" key={rows}
-                          className={`rv-seg-btn mono ${settings.sqlWriteConfirmRows === rows ? 'is-active' : ''}`}
-                          onClick={() => void patchSetting({ sqlWriteConfirmRows: rows })}>
-                          {rows} 行
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">高危 SQL 写入提示增强</div>
-                      <div className="rv-settings-hint">
-                        执行 DELETE/UPDATE/DDL 前在控制台突出显示 SQL Guard 风险摘要
+                    <div className="rv-settings-row">
+                      <span
+                        className="rv-settings-label"
+                        title="影响行数超过此阈值时提交前需确认"
+                      >
+                        SQL 写入确认阈值
+                      </span>
+                      <div className="rv-segmented">
+                        {[1, 10, 100, 1000, 10000].map((rows) => (
+                          <button
+                            type="button"
+                            key={rows}
+                            className={`rv-seg-btn mono ${settings.sqlWriteConfirmRows === rows ? 'is-active' : ''}`}
+                            onClick={() => void patchSetting({ sqlWriteConfirmRows: rows })}
+                          >
+                            {rows} 行
+                          </button>
+                        ))}
                       </div>
                     </div>
-                    <label className="rv-switch">
-                      <input
-                        type="checkbox"
+
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">高危 SQL 风险提示</span>
+                      <ToggleSwitch
+                        ariaLabel="高危 SQL 风险提示"
                         checked={settings.confirmDangerousSql}
-                        onChange={(e) =>
-                          void patchSetting({ confirmDangerousSql: e.target.checked })
+                        onChange={(checked) =>
+                          void patchSetting({ confirmDangerousSql: checked })
                         }
                       />
-                      <span>{settings.confirmDangerousSql ? '已开启' : '已关闭'}</span>
-                    </label>
+                    </div>
                   </div>
                 </div>
 
-                <div className="rv-settings-group">
-                  <div className="rv-settings-group-title">运维与脱敏规则管理</div>
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">PII 脱敏规则与 AEAD 审计中心</div>
-                      <div className="rv-settings-hint">
-                        按连接或全局自定义列脱敏规则、查看带防篡改校验的变更审计报告
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-title">脱敏与记录</div>
+                  <div className="rv-settings-group">
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">PII 脱敏规则与审计中心</span>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            onOpenOpsSubView?.('pii');
+                            onClose();
+                          }}
+                        >
+                          <IconShield size={12} />
+                          <span>PII 规则</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            onOpenOpsSubView?.('audit');
+                            onClose();
+                          }}
+                        >
+                          <IconActivity size={12} />
+                          <span>审计日志</span>
+                        </button>
                       </div>
-                    </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => {
-                          onOpenOpsSubView?.('pii');
-                          onClose();
-                        }}
-                      >
-                        <IconShield size={13} />
-                        <span>PII 规则</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => {
-                          onOpenOpsSubView?.('audit');
-                          onClose();
-                        }}
-                      >
-                        <IconActivity size={13} />
-                        <span>审计日志</span>
-                      </button>
                     </div>
                   </div>
                 </div>
@@ -1167,18 +1152,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {/* 6. STORAGE & DIAGNOSTICS */}
             {section === 'storage' && (
               <div className="rv-settings-section">
-                <div className="rv-settings-group">
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      marginBottom: 8,
-                    }}
-                  >
-                    <div className="rv-settings-group-title" style={{ marginBottom: 0 }}>
-                      本地元数据与统计
-                    </div>
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-head">
+                    <div className="rv-settings-block-title">本地统计</div>
                     <div style={{ display: 'flex', gap: 6 }}>
                       <button
                         type="button"
@@ -1195,7 +1171,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onClick={() => void handleCopyDiagnostics()}
                       >
                         <IconCopy size={12} />
-                        <span>复制诊断信息</span>
+                        <span>复制诊断</span>
                       </button>
                     </div>
                   </div>
@@ -1218,7 +1194,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <strong className="mono">{diag?.auditRecordCount ?? '—'}</strong>
                     </div>
                     <div className="rv-diag-stat">
-                      <span className="rv-muted">Meta DB 体积</span>
+                      <span className="rv-muted">Meta DB</span>
                       <strong className="mono">{formatBytes(diag?.metaDbBytes ?? 0)}</strong>
                     </div>
                     <div className="rv-diag-stat">
@@ -1228,91 +1204,89 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                <div className="rv-settings-group">
-                  <div className="rv-settings-group-title">应用目录</div>
-                  {(
-                    [
-                      { key: 'data', label: '应用数据目录', path: diag?.dataDir ?? '—' },
-                      { key: 'exports', label: '默认导出目录', path: diag?.exportDir ?? '—' },
-                      { key: 'updates', label: '更新安装包缓存目录', path: diag?.updatesDir ?? '—' },
-                    ] as Array<{ key: StorageDirTarget; label: string; path: string }>
-                  ).map((row) => (
-                    <div className="rv-settings-row" key={row.key}>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div className="rv-settings-label">{row.label}</div>
-                        <div className="rv-settings-hint mono rv-truncate" title={row.path}>
-                          {row.path}
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-title">本地目录</div>
+                  <div className="rv-settings-group">
+                    {(
+                      [
+                        { key: 'data', label: '数据目录', path: diag?.dataDir ?? '—' },
+                        { key: 'exports', label: '导出目录', path: diag?.exportDir ?? '—' },
+                        { key: 'updates', label: '更新缓存', path: diag?.updatesDir ?? '—' },
+                      ] as Array<{ key: StorageDirTarget; label: string; path: string }>
+                    ).map((row) => (
+                      <div className="rv-settings-row" key={row.key}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div className="rv-settings-label">{row.label}</div>
+                          <div className="rv-settings-path mono rv-truncate" title={row.path}>
+                            {row.path}
+                          </div>
                         </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => void handleOpenDir(row.key)}
-                      >
-                        <IconFolderOpen size={13} />
-                        <span>打开目录</span>
-                      </button>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="rv-settings-group">
-                  <div className="rv-settings-group-title">维护与清理</div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">清空本地 SQL 查询历史</div>
-                      <div className="rv-settings-hint">
-                        清除 rivet_meta.db 中的脱敏历史记录，不影响已收藏的查询和审计日志
-                      </div>
-                    </div>
-                    {confirmClearHistory ? (
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="btn btn-danger"
-                          onClick={() => void handleClearHistory()}
-                        >
-                          确认清空
-                        </button>
                         <button
                           type="button"
                           className="btn"
-                          onClick={() => setConfirmClearHistory(false)}
+                          onClick={() => void handleOpenDir(row.key)}
                         >
-                          取消
+                          <IconFolderOpen size={12} />
+                          <span>打开</span>
                         </button>
                       </div>
-                    ) : (
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rv-settings-block">
+                  <div className="rv-settings-block-title">清理与重置</div>
+                  <div className="rv-settings-group">
+                    <div className="rv-settings-row">
+                      <span
+                        className="rv-settings-label"
+                        title="仅清空本地查询历史，不影响收藏查询与审计日志"
+                      >
+                        本地 SQL 查询历史
+                      </span>
+                      {confirmClearHistory ? (
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-danger"
+                            onClick={() => void handleClearHistory()}
+                          >
+                            确认清空
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => setConfirmClearHistory(false)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setConfirmClearHistory(true)}
+                        >
+                          <IconTrash size={12} />
+                          <span>清空历史</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="rv-settings-row">
+                      <span className="rv-settings-label">界面布局缓存</span>
                       <button
                         type="button"
                         className="btn"
-                        onClick={() => setConfirmClearHistory(true)}
+                        onClick={() => {
+                          onResetUiLayout?.();
+                          toast.success('已重置侧边栏宽度与界面布局');
+                        }}
                       >
-                        <IconTrash size={13} />
-                        <span>清空历史</span>
+                        <IconRotateCcw size={12} />
+                        <span>重置布局</span>
                       </button>
-                    )}
-                  </div>
-
-                  <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">重置界面布局缓存</div>
-                      <div className="rv-settings-hint">
-                        将左右侧边栏宽度及折叠状态恢复为默认尺寸
-                      </div>
                     </div>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        onResetUiLayout?.();
-                        toast.success('已重置侧边栏宽度与界面布局');
-                      }}
-                    >
-                      <IconRotateCcw size={13} />
-                      <span>重置布局</span>
-                    </button>
                   </div>
                 </div>
               </div>
@@ -1322,18 +1296,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {section === 'shortcuts' && (
               <div className="rv-settings-section">
                 {SHORTCUT_GROUPS.map((grp) => (
-                  <div className="rv-settings-group" key={grp.group}>
-                    <div className="rv-settings-group-title">{grp.group}</div>
-                    <div className="rv-shortcut-table">
-                      {grp.items.map((item) => (
-                        <div className="rv-shortcut-row" key={item.keys}>
-                          <span className="rv-settings-label">{item.desc}</span>
-                          <span className="rv-muted" style={{ fontSize: 11 }}>
-                            {item.scope}
-                          </span>
-                          <kbd className="rv-kbd mono">{item.keys}</kbd>
-                        </div>
-                      ))}
+                  <div className="rv-settings-block" key={grp.group}>
+                    <div className="rv-settings-block-title">{grp.group}</div>
+                    <div className="rv-settings-group">
+                      <div className="rv-shortcut-table">
+                        {grp.items.map((item) => (
+                          <div className="rv-shortcut-row" key={item.keys}>
+                            <span className="rv-settings-label">{item.desc}</span>
+                            <span className="rv-muted" style={{ fontSize: 11 }}>
+                              {item.scope}
+                            </span>
+                            <kbd className="rv-kbd mono">{item.keys}</kbd>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 ))}

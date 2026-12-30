@@ -28,6 +28,7 @@ import {
 } from '../ipc/query_v1';
 import type { ConnectionState } from '../store/connection';
 import {
+  aiSqlGuardState,
   buildContextualSuggestions,
   buildMultiTurnQuestion,
   tokenizeSqlForDisplay,
@@ -281,11 +282,6 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
         onChangeTurns((prev) =>
           prev.map((t) => (t.id === turnId ? { ...t, status: 'done', response: res } : t)),
         );
-        if (res.guardVerdict === 'dangerousBlocked') {
-          toast.error('Rust SQL Guard 拦截了高危 AI 输出，禁止直接运行');
-        } else if (res.guardVerdict === 'writeRequiresUnlock') {
-          toast.warn('AI 生成了写语句，请人工核对后再决定是否运行');
-        }
       } catch (err) {
         const msg = formatIpcError(err);
         onChangeTurns((prev) =>
@@ -482,6 +478,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
             {turns.map((turn, index) => {
               const isLatest = index === turns.length - 1;
               const auditOpen = Boolean(openAuditIds[turn.id]);
+              const guard = aiSqlGuardState(turn.response?.guardVerdict);
               return (
                 <div key={turn.id} className="rv-ai-turn-group">
                   {/* User Turn Bubble */}
@@ -532,23 +529,9 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
                       {/* Crisp Syntax-Highlighted SQL Card */}
                       <div className="rv-ai-sql-card">
                         <div className="rv-ai-sql-card-bar">
-                          <span
-                            className={`rv-ai-guard-pill ${
-                              turn.response.guardVerdict === 'readOnlySafe'
-                                ? 'is-safe'
-                                : turn.response.guardVerdict === 'writeRequiresUnlock'
-                                  ? 'is-warn'
-                                  : 'is-blocked'
-                            }`}
-                          >
+                          <span className={`rv-ai-guard-pill is-${guard.tone}`}>
                             <IconShield size={11} />
-                            <span>
-                              {turn.response.guardVerdict === 'readOnlySafe'
-                                ? '只读安全'
-                                : turn.response.guardVerdict === 'writeRequiresUnlock'
-                                  ? '写操作 · 需解锁'
-                                  : 'Guard 已拦截'}
-                            </span>
+                            <span>{guard.label}</span>
                           </span>
 
                           <div className="rv-ai-sql-card-actions">
@@ -565,7 +548,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
                               )}
                               <span>{copiedTurnId === turn.id ? '已复制' : '复制'}</span>
                             </button>
-                            {canInsertIntoActiveEditor && onInsertIntoActiveEditor && (
+                            {guard.canInsert && canInsertIntoActiveEditor && onInsertIntoActiveEditor && (
                               <button
                                 type="button"
                                 className="rv-ai-card-btn is-primary"
@@ -578,15 +561,17 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
                                 <span>插入</span>
                               </button>
                             )}
-                            <button
-                              type="button"
-                              className={`rv-ai-card-btn ${!canInsertIntoActiveEditor ? 'is-primary' : ''}`}
-                              onClick={() => onInsertSqlNewTab(turn.response!.generatedSql)}
-                              title="在新建 SQL 标签页中打开"
-                            >
-                              <IconTerminal size={11} />
-                              <span>新标签</span>
-                            </button>
+                            {guard.canInsert && (
+                              <button
+                                type="button"
+                                className={`rv-ai-card-btn ${!canInsertIntoActiveEditor ? 'is-primary' : ''}`}
+                                onClick={() => onInsertSqlNewTab(turn.response!.generatedSql)}
+                                title="在新建 SQL 标签页中打开"
+                              >
+                                <IconTerminal size={11} />
+                                <span>新标签</span>
+                              </button>
+                            )}
                           </div>
                         </div>
 

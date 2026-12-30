@@ -1,24 +1,41 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconAlertTriangle,
   IconCheck,
   IconCopy,
   IconCpu,
   IconRefresh,
+  IconSettings,
   IconSparkles,
 } from '../components/Icons';
+import { ExplainAiReport } from './ExplainAiReport';
 import { toast } from '../components/Toast';
+import {
+  explainPlanWithAi,
+  formatIpcError,
+  type AiExplainPlanResponseDto,
+} from '../ipc/query_v1';
 import {
   buildReadOnlyExplainSql,
   type ExplainNode,
   type ParsedExplainPlan,
 } from './explain';
 import {
+  buildBrowserPreviewExplainInterpretation,
+  buildExplainPlanTextForAi,
+  extractPlanTableNames,
+  formatExplainAiAsMarkdown,
+} from './explainAi';
+import {
   formatElapsedMs,
   ResultSubToolbar,
   SqlHighlight,
   StatusBadge,
 } from './resultPanelPrimitives';
+
+const isTauriRuntime =
+  typeof window !== 'undefined' &&
+  Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 
 export interface ExplainStatementTabItem {
   id: string;
@@ -29,6 +46,8 @@ export interface ExplainStatementTabItem {
 }
 
 export interface ExplainPlanViewProps {
+  connId?: string;
+  generation?: number;
   plan: ParsedExplainPlan;
   sqlText: string;
   elapsedMs: number | null;
@@ -39,9 +58,11 @@ export interface ExplainPlanViewProps {
   onSelectStatement?: (index: number) => void;
   onRerunExplain: () => void;
   onAskAiOptimize?: (prompt: string) => void;
+  onAppendSql?: (sql: string) => void;
+  onOpenAiSettings?: () => void;
 }
 
-type NavicatExplainTab = 'visual' | 'json' | 'grid' | 'stats' | 'info';
+type NavicatExplainTab = 'visual' | 'json' | 'grid' | 'stats' | 'info' | 'ai';
 
 function isNumericCol(colName: string): boolean {
   const lower = colName.toLowerCase();
@@ -95,6 +116,8 @@ function renderTypeCell(val: string | null): React.ReactNode {
 }
 
 export const ExplainPlanView: React.FC<ExplainPlanViewProps> = ({
+  connId,
+  generation = 1,
   plan,
   sqlText,
   elapsedMs,
@@ -105,10 +128,24 @@ export const ExplainPlanView: React.FC<ExplainPlanViewProps> = ({
   onSelectStatement,
   onRerunExplain,
   onAskAiOptimize,
+  onAppendSql,
+  onOpenAiSettings,
 }) => {
   const [subTab, setSubTab] = useState<NavicatExplainTab>('grid');
   const [selectedRowIdx, setSelectedRowIdx] = useState<number>(-1);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [aiCache, setAiCache] = useState<Record<string, AiExplainPlanResponseDto>>({});
+  const [aiLoadingKey, setAiLoadingKey] = useState<string | null>(null);
+  const [aiErrorByKey, setAiErrorByKey] = useState<Record<string, string>>({});
+  const aiReqSeqRef = useRef(0);
+
+  const planCacheKey = useMemo(
+    () => `${connId ?? 'preview'}|${generation}|${sqlText.trim()}|${plan.rawText}`,
+    [connId, generation, plan.rawText, sqlText],
+  );
+  const aiReport = aiCache[planCacheKey] ?? null;
+  const aiLoading = aiLoadingKey === planCacheKey;
+  const aiError = aiErrorByKey[planCacheKey] ?? null;
 
   useEffect(() => {
     setSelectedRowIdx(-1);
@@ -140,7 +177,70 @@ export const ExplainPlanView: React.FC<ExplainPlanViewProps> = ({
 
   const activeStmtError = statements[activeStatementIndex]?.error ?? null;
 
+  const runAiInterpretation = useCallback(
+    async (force = false) => {
+      if (activeStmtError) return;
+      if (!force && aiCache[planCacheKey]) return;
+      const reqId = ++aiReqSeqRef.current;
+      setAiLoadingKey(planCacheKey);
+      setAiErrorByKey((prev) => {
+        if (!(planCacheKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[planCacheKey];
+        return next;
+      });
+      try {
+        let result: AiExplainPlanResponseDto;
+        if (!isTauriRuntime || !connId) {
+          result = buildBrowserPreviewExplainInterpretation(plan, sqlText);
+        } else {
+          result = await explainPlanWithAi({
+            connId,
+            generation,
+            sql: sqlText.trim(),
+            explainText: buildExplainPlanTextForAi(plan),
+            explainSummary: plan.summary,
+            detectedInsights: plan.insights.map(
+              (ins) => `[${ins.severity.toUpperCase()}] ${ins.title}: ${ins.detail}`,
+            ),
+            selectedTables: extractPlanTableNames(plan),
+          });
+        }
+        if (aiReqSeqRef.current !== reqId) return;
+        setAiCache((prev) => ({ ...prev, [planCacheKey]: result }));
+      } catch (err) {
+        if (aiReqSeqRef.current !== reqId) return;
+        setAiErrorByKey((prev) => ({ ...prev, [planCacheKey]: formatIpcError(err) }));
+      } finally {
+        if (aiReqSeqRef.current === reqId) {
+          setAiLoadingKey((cur) => (cur === planCacheKey ? null : cur));
+        }
+      }
+    },
+    [activeStmtError, aiCache, connId, generation, plan, planCacheKey, sqlText],
+  );
+
+  useEffect(() => {
+    if (
+      subTab === 'ai' &&
+      !activeStmtError &&
+      !aiReport &&
+      !aiLoading &&
+      !aiError
+    ) {
+      void runAiInterpretation(false);
+    }
+  }, [activeStmtError, aiError, aiLoading, aiReport, runAiInterpretation, subTab]);
+
   const handleCopyContent = () => {
+    if (subTab === 'ai' && aiReport) {
+      const md = formatExplainAiAsMarkdown(aiReport, sqlText);
+      void navigator.clipboard
+        ?.writeText(md)
+        .then(() => toast.success('已复制 AI 解读报告 (Markdown)'))
+        .catch(() => toast.warn('无法写入剪贴板'));
+      return;
+    }
     let text = plan.rawText;
     if (subTab === 'grid' && plan.gridColumns.length > 0) {
       const header = plan.gridColumns.join('\t');
@@ -229,21 +329,37 @@ export const ExplainPlanView: React.FC<ExplainPlanViewProps> = ({
                   { id: 'grid', label: '网格' },
                   { id: 'stats', label: '统计信息', warnCount: warningInsights.length },
                   { id: 'info', label: '信息' },
-                ] as Array<{ id: NavicatExplainTab; label: string; warnCount?: number }>
+                  { id: 'ai', label: 'AI 解读', isAi: true },
+                ] as Array<{
+                  id: NavicatExplainTab;
+                  label: string;
+                  warnCount?: number;
+                  isAi?: boolean;
+                }>
               ).map((t) => (
                 <button
                   key={t.id}
                   type="button"
                   role="tab"
                   aria-selected={subTab === t.id}
-                  className={`rv-seg-btn ${subTab === t.id ? 'is-active' : ''}`}
+                  className={`rv-seg-btn ${subTab === t.id ? 'is-active' : ''} ${
+                    t.isAi ? 'is-ai-tab' : ''
+                  }`}
                   onClick={() => setSubTab(t.id)}
                   title={
-                    t.warnCount && t.warnCount > 0
-                      ? warningInsights.map((w) => w.title).join('；')
-                      : undefined
+                    t.isAi
+                      ? '结合表结构与索引元数据，使用 AI 深度解读当前执行计划'
+                      : t.warnCount && t.warnCount > 0
+                        ? warningInsights.map((w) => w.title).join('；')
+                        : undefined
                   }
                 >
+                  {t.isAi && (
+                    <IconSparkles
+                      size={11}
+                      className={`rv-explain-ai-tab-icon ${aiLoading ? 'rv-spin' : ''}`}
+                    />
+                  )}
                   <span>{t.label}</span>
                   {t.warnCount != null && t.warnCount > 0 && (
                     <span
@@ -281,6 +397,7 @@ export const ExplainPlanView: React.FC<ExplainPlanViewProps> = ({
               type="button"
               className="rv-sql-flat-btn rv-sql-mini-btn"
               onClick={handleCopyContent}
+              disabled={subTab === 'ai' && !aiReport}
               title="复制当前视图内容"
             >
               <IconCopy size={11} />
@@ -545,7 +662,7 @@ export const ExplainPlanView: React.FC<ExplainPlanViewProps> = ({
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {plan.insights.map((ins) => (
               <div key={ins.id} className={`rv-explain-insight is-${ins.severity}`}>
                 <span className="rv-explain-insight-icon">
@@ -563,6 +680,69 @@ export const ExplainPlanView: React.FC<ExplainPlanViewProps> = ({
               </div>
             ))}
           </div>
+        </div>
+      ) : subTab === 'ai' ? (
+        <div className="rv-explain-ai-pane" key={planCacheKey}>
+          {aiReport ? (
+            <ExplainAiReport
+              report={aiReport}
+              plan={plan}
+              refreshing={aiLoading}
+              error={aiError}
+              onRefresh={() => void runAiInterpretation(true)}
+              onOpenAiSettings={onOpenAiSettings}
+              onAppendSql={onAppendSql}
+            />
+          ) : aiLoading ? (
+            <div className="rv-explain-ai-loading" role="status">
+              <div className="rv-explain-ai-loading-head">
+                <IconSparkles size={14} className="rv-explain-ai-sparkle rv-spin" />
+                <span>正在结合表结构与索引元数据解读执行计划...</span>
+              </div>
+              <div className="rv-explain-ai-skeleton-grid">
+                <div className="rv-explain-ai-skeleton-card">
+                  <span className="rv-explain-ai-skel-line is-w40" />
+                  <span className="rv-explain-ai-skel-line is-w90" />
+                  <span className="rv-explain-ai-skel-line is-w75" />
+                </div>
+                <div className="rv-explain-ai-skeleton-card">
+                  <span className="rv-explain-ai-skel-line is-w35" />
+                  <span className="rv-explain-ai-skel-line is-w85" />
+                  <span className="rv-explain-ai-skel-line is-w65" />
+                </div>
+              </div>
+            </div>
+          ) : aiError ? (
+            <div className="rv-explain-ai-error">
+              <div className="rv-explain-ai-error-head">
+                <IconAlertTriangle size={14} />
+                <strong>AI 解读失败</strong>
+              </div>
+              <p className="rv-explain-ai-error-detail mono">{aiError}</p>
+              <div className="rv-explain-ai-error-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                  onClick={() => void runAiInterpretation(true)}
+                >
+                  <IconRefresh size={11} />
+                  <span>重试解读</span>
+                </button>
+                {onOpenAiSettings && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                    onClick={onOpenAiSettings}
+                  >
+                    <IconSettings size={11} />
+                    <span>AI 模型设置</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : (
         <div className="rv-explain-info-pane">

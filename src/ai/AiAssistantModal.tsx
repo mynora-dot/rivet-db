@@ -20,6 +20,7 @@ import {
   type AiGenerateSqlResponseDto,
 } from '../ipc/query_v1';
 import type { ConnectionState } from '../store/connection';
+import { aiSqlGuardState } from './chatUtils';
 
 export interface AiAssistantModalProps {
   connId: string;
@@ -68,6 +69,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AiGenerateSqlResponseDto | null>(null);
+  const guard = aiSqlGuardState(result?.guardVerdict);
 
   useEffect(() => {
     if (initialQuestion !== undefined) {
@@ -121,13 +123,6 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
             : availableTables,
       });
       setResult(res);
-      if (res.guardVerdict === 'dangerousBlocked') {
-        toast.error('Rust SQL Guard 拦截了高危 AI 输出，禁止直接运行');
-      } else if (res.guardVerdict === 'writeRequiresUnlock') {
-        toast.warn('AI 生成了写语句，请人工核对后再决定是否运行');
-      } else {
-        toast.success('已通过 Schema-Only 生成 SQL 并完成 Rust SQL Guard 校验');
-      }
     } catch (err) {
       const msg = formatIpcError(err);
       setError(msg);
@@ -327,20 +322,8 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               <div className="rv-ddl-block" style={{ gap: 8 }}>
                 <div className="rv-history-meta mono" style={{ justifyContent: 'space-between' }}>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <span
-                      className={`rv-status-pill ${
-                        result.guardVerdict === 'readOnlySafe'
-                          ? 'rv-status-completed'
-                          : result.guardVerdict === 'writeRequiresUnlock'
-                            ? 'rv-status-cancelled'
-                            : 'rv-status-failed'
-                      }`}
-                    >
-                      {result.guardVerdict === 'readOnlySafe'
-                        ? 'SQL GUARD: READ-ONLY SAFE'
-                        : result.guardVerdict === 'writeRequiresUnlock'
-                          ? 'WRITE · 需解锁'
-                          : 'GUARD BLOCKED'}
+                    <span className={`rv-ai-guard-pill is-${guard.tone}`}>
+                      {guard.label}
                     </span>
                     <span>
                       {result.promptAudit.includedTables.length} 表 / {result.promptAudit.totalColumns} 列 · 0 行数据
@@ -392,7 +375,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                     <IconCopy size={12} />
                     <span>复制 SQL</span>
                   </button>
-                  {canInsertIntoActiveEditor && onInsertIntoActiveEditor && (
+                  {guard.canInsert && canInsertIntoActiveEditor && onInsertIntoActiveEditor && (
                     <button
                       type="button"
                       className="btn btn-primary"
@@ -405,17 +388,19 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       <span>插入当前编辑器</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className={canInsertIntoActiveEditor ? 'btn' : 'btn btn-primary'}
-                    onClick={() => {
-                      onInsertSql(result.generatedSql);
-                      onClose();
-                    }}
-                  >
-                    <IconTerminal size={12} />
-                    <span>新建 SQL 标签页</span>
-                  </button>
+                  {guard.canInsert && (
+                    <button
+                      type="button"
+                      className={canInsertIntoActiveEditor ? 'btn' : 'btn btn-primary'}
+                      onClick={() => {
+                        onInsertSql(result.generatedSql);
+                        onClose();
+                      }}
+                    >
+                      <IconTerminal size={12} />
+                      <span>新建 SQL 标签页</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )}

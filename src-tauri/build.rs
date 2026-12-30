@@ -62,6 +62,7 @@ fn main() {
         "ai_list_models",
         "ai_generate_sql",
         "ai_inline_complete",
+        "ai_explain_plan",
         "redis_session_list",
         "redis_session_connect",
         "redis_scan",

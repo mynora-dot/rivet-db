@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { IconCheck, IconChevronDown, IconSearch } from './Icons';
 
@@ -6,6 +6,8 @@ export interface SelectOption<T extends string = string> {
   value: T;
   label: string;
   badge?: string;
+  badgeTone?: 'default' | 'ok' | 'warn' | 'muted';
+  group?: string;
   icon?: React.ReactNode;
   muted?: boolean;
 }
@@ -21,8 +23,10 @@ export interface CustomSelectProps<T extends string = string> {
   size?: 'xs' | 'sm' | 'md';
   placement?: 'down' | 'up';
   searchable?: boolean;
+  searchPlaceholder?: string;
   menuMinWidth?: number;
   className?: string;
+  menuClassName?: string;
   style?: React.CSSProperties;
   onChange: (value: T) => void;
 }
@@ -47,8 +51,10 @@ export function CustomSelect<T extends string = string>({
   size = 'md',
   placement = 'down',
   searchable = false,
+  searchPlaceholder = '筛选…',
   menuMinWidth,
   className = '',
+  menuClassName = '',
   style,
   onChange,
 }: CustomSelectProps<T>) {
@@ -59,6 +65,8 @@ export function CustomSelect<T extends string = string>({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const listboxId = useId();
 
   const selected = options.find((o) => o.value === value);
 
@@ -68,9 +76,20 @@ export function CustomSelect<T extends string = string>({
     return options.filter(
       (o) =>
         o.label.toLowerCase().includes(q) ||
-        (o.badge && o.badge.toLowerCase().includes(q)),
+        (o.badge && o.badge.toLowerCase().includes(q)) ||
+        (o.group && o.group.toLowerCase().includes(q)),
     );
   }, [options, search]);
+
+  const hasAnyGroup = useMemo(
+    () => filteredOptions.some((o) => Boolean(o.group)),
+    [filteredOptions],
+  );
+
+  const hasAnyBadge = useMemo(
+    () => filteredOptions.some((o) => Boolean(o.badge)),
+    [filteredOptions],
+  );
 
   const computeMenuPosition = useCallback(() => {
     const el = triggerRef.current;
@@ -78,7 +97,7 @@ export function CustomSelect<T extends string = string>({
     const rect = el.getBoundingClientRect();
     const margin = 8;
     const desiredMin = Math.max(rect.width, menuMinWidth ?? 0);
-    const maxWidth = Math.min(340, window.innerWidth - margin * 2);
+    const maxWidth = Math.min(360, window.innerWidth - margin * 2);
     const minW = Math.min(desiredMin, maxWidth);
 
     let left = rect.left;
@@ -95,7 +114,7 @@ export function CustomSelect<T extends string = string>({
         left,
         bottom: window.innerHeight - rect.top + 4,
         minWidth: minW,
-        maxHeight: Math.max(120, Math.min(280, spaceAbove - 6)),
+        maxHeight: Math.max(120, Math.min(300, spaceAbove - 6)),
         direction: 'up',
       });
     } else {
@@ -103,7 +122,7 @@ export function CustomSelect<T extends string = string>({
         left,
         top: rect.bottom + 4,
         minWidth: minW,
-        maxHeight: Math.max(120, Math.min(280, spaceBelow - 6)),
+        maxHeight: Math.max(120, Math.min(300, spaceBelow - 6)),
         direction: 'down',
       });
     }
@@ -126,6 +145,12 @@ export function CustomSelect<T extends string = string>({
     const selIndex = filteredOptions.findIndex((o) => o.value === value);
     setHighlightIdx(selIndex >= 0 ? selIndex : 0);
   }, [open, filteredOptions, value]);
+
+  useEffect(() => {
+    if (!open || highlightIdx < 0) return;
+    const el = itemRefs.current[highlightIdx];
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [highlightIdx, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -156,6 +181,12 @@ export function CustomSelect<T extends string = string>({
             ? -1
             : (i - 1 + filteredOptions.length) % filteredOptions.length,
         );
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        if (filteredOptions.length > 0) setHighlightIdx(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        if (filteredOptions.length > 0) setHighlightIdx(filteredOptions.length - 1);
       } else if (e.key === 'Enter' && highlightIdx >= 0 && filteredOptions[highlightIdx]) {
         e.preventDefault();
         onChange(filteredOptions[highlightIdx]!.value);
@@ -178,15 +209,23 @@ export function CustomSelect<T extends string = string>({
   }, [computeMenuPosition, filteredOptions, highlightIdx, onChange, open]);
 
   const showSearch = searchable && options.length >= 7;
+  const activeOptionId =
+    open && highlightIdx >= 0 && filteredOptions[highlightIdx]
+      ? `${listboxId}-opt-${highlightIdx}`
+      : undefined;
+
+  itemRefs.current = [];
 
   const menuEl =
     open && menuPos
       ? createPortal(
           <div
             ref={menuRef}
-            className={`rv-cselect-menu rv-cselect-portal ${menuPos.direction === 'up' ? 'is-up' : ''}`}
+            id={listboxId}
+            className={`rv-cselect-menu rv-cselect-portal ${menuPos.direction === 'up' ? 'is-up' : ''} ${menuClassName}`}
             role="listbox"
             aria-label={ariaLabel}
+            aria-activedescendant={activeOptionId}
             style={{
               position: 'fixed',
               left: `${menuPos.left}px`,
@@ -202,7 +241,8 @@ export function CustomSelect<T extends string = string>({
                 <input
                   autoFocus
                   className="rv-cselect-search-input"
-                  placeholder="筛选..."
+                  placeholder={searchPlaceholder}
+                  aria-label={searchPlaceholder}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -215,28 +255,53 @@ export function CustomSelect<T extends string = string>({
                 filteredOptions.map((opt, idx) => {
                   const isSel = opt.value === value;
                   const isHi = idx === highlightIdx;
+                  const prevGroup = idx > 0 ? filteredOptions[idx - 1]?.group : undefined;
+                  const showGroupHeader = hasAnyGroup && Boolean(opt.group) && opt.group !== prevGroup;
+                  const showGroupDivider = showGroupHeader && idx > 0;
                   return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="option"
-                      aria-selected={isSel}
-                      className={`rv-cselect-item ${isSel ? 'is-selected' : ''} ${isHi ? 'is-highlighted' : ''} ${opt.muted ? 'is-muted-opt' : ''}`}
-                      onMouseEnter={() => setHighlightIdx(idx)}
-                      onClick={() => {
-                        onChange(opt.value);
-                        setOpen(false);
-                      }}
-                    >
-                      <span className="rv-cselect-item-left">
-                        {opt.icon && <span className="rv-cselect-opt-icon">{opt.icon}</span>}
-                        <span className="rv-truncate">{opt.label}</span>
-                      </span>
-                      <span className="rv-cselect-item-right">
-                        {opt.badge && <span className="rv-cselect-badge mono">{opt.badge}</span>}
-                        {isSel && <IconCheck size={12} className="rv-cselect-check" />}
-                      </span>
-                    </button>
+                    <React.Fragment key={opt.value}>
+                      {showGroupDivider && <div className="rv-cselect-group-sep" role="separator" />}
+                      {showGroupHeader && (
+                        <div className="rv-cselect-group-label" role="presentation">
+                          {opt.group}
+                        </div>
+                      )}
+                      <button
+                        ref={(el) => {
+                          itemRefs.current[idx] = el;
+                        }}
+                        id={`${listboxId}-opt-${idx}`}
+                        type="button"
+                        role="option"
+                        aria-selected={isSel}
+                        className={`rv-cselect-item ${isSel ? 'is-selected' : ''} ${isHi ? 'is-highlighted' : ''} ${opt.muted ? 'is-muted-opt' : ''}`}
+                        onMouseEnter={() => setHighlightIdx(idx)}
+                        onClick={() => {
+                          onChange(opt.value);
+                          setOpen(false);
+                          triggerRef.current?.focus();
+                        }}
+                      >
+                        <span className="rv-cselect-item-left">
+                          {opt.icon && <span className="rv-cselect-opt-icon">{opt.icon}</span>}
+                          <span className="rv-truncate">{opt.label}</span>
+                        </span>
+                        <span className="rv-cselect-item-right">
+                          {opt.badge && (
+                            <span
+                              className={`rv-cselect-badge mono ${opt.badgeTone ? `is-tone-${opt.badgeTone}` : ''}`}
+                            >
+                              {opt.badge}
+                            </span>
+                          )}
+                          {(hasAnyBadge || isSel) && (
+                            <span className="rv-cselect-check-slot" aria-hidden="true">
+                              {isSel && <IconCheck size={12} className="rv-cselect-check" />}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    </React.Fragment>
                   );
                 })
               )}
@@ -261,6 +326,7 @@ export function CustomSelect<T extends string = string>({
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-controls={open ? listboxId : undefined}
         onClick={() => {
           if (!disabled) setOpen((o) => !o);
         }}

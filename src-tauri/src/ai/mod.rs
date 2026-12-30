@@ -4,7 +4,8 @@ use crate::drivers::{EngineKind, SchemaSnapshot, TableMeta};
 use crate::security::audit::redact_log_message;
 use crate::security::keyring::{CredentialKind, CredentialRef, CredentialStore, SecretBytes};
 use crate::security::sql_guard::{
-    DefaultSqlGuard, SqlDialect, SqlExecutionMode, SqlGuard, SqlGuardError, SqlGuardRequest,
+    simple_index_creation, DefaultSqlGuard, IndexCreation, SqlDialect, SqlExecutionMode, SqlGuard,
+    SqlGuardError, SqlGuardRequest, StatementKind,
 };
 use crate::storage::meta::MetaStore;
 use serde::{Deserialize, Serialize};
@@ -301,6 +302,51 @@ pub struct AiInlineCompleteResponse {
     pub provider_used: AiProvider,
     pub model_used: String,
     pub included_tables: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExplainAiRating {
+    Good,
+    Warn,
+    Critical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainAiFinding {
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainAiSuggestion {
+    pub title: String,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_verdict: Option<AiSqlGuardVerdict>,
+    #[serde(default)]
+    pub guard_warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiExplainPlanResponse {
+    pub rating: ExplainAiRating,
+    pub summary: String,
+    pub execution_flow: Vec<String>,
+    pub findings: Vec<ExplainAiFinding>,
+    pub suggestions: Vec<ExplainAiSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_markdown: Option<String>,
+    pub prompt_audit: PromptAuditSummary,
+    pub provider_used: AiProvider,
+    pub model_used: String,
+    pub latency_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1495,55 +1541,59 @@ pub fn analyze_generated_sql_with_guard(
         EngineKind::Mysql => SqlDialect::Mysql,
     };
 
-    let ro_res = DefaultSqlGuard.analyze(SqlGuardRequest {
+    // Like the console, classify the statement in DDL mode. This does not grant
+    // execution rights: the write command rechecks the final SQL and capability.
+    let result = DefaultSqlGuard.analyze(SqlGuardRequest {
         dialect,
         sql,
-        mode: SqlExecutionMode::ReadOnly,
+        mode: SqlExecutionMode::Ddl,
         allow_multi_statement: false,
     });
 
-    match ro_res {
-        Ok(_) => (AiSqlGuardVerdict::ReadOnlySafe, vec![]),
-        Err(SqlGuardError::WriteBlocked { reason, .. }) => {
-            match DefaultSqlGuard.analyze(SqlGuardRequest {
-                dialect,
-                sql,
-                mode: SqlExecutionMode::Write,
-                allow_multi_statement: false,
-            }) {
-                Ok(analysis) => {
-                    if analysis.requires_confirmation
-                        || analysis.statements.iter().any(|s| s.is_dangerous)
-                    {
-                        (
-                            AiSqlGuardVerdict::DangerousBlocked,
-                            vec![
-                                "Rust SQL Guard 拦截高危 AI 语句（无 WHERE 的 DELETE/UPDATE 或破坏性操作）"
-                                    .to_string(),
-                            ],
-                        )
-                    } else {
-                        (
-                            AiSqlGuardVerdict::WriteRequiresUnlock,
-                            vec![format!(
-                                "AI 生成了写操作语句（{reason}）；执行前请人工核对，PROD 环境需临时解锁。"
-                            )],
-                        )
-                    }
-                }
-                Err(danger_err) => (
-                    AiSqlGuardVerdict::DangerousBlocked,
-                    vec![format!(
-                        "Rust SQL Guard 拦截高危/多语句 AI 输出：{danger_err}"
-                    )],
-                ),
+    let blocked = |reason: &str| (AiSqlGuardVerdict::DangerousBlocked, vec![reason.to_owned()]);
+    let analysis = match result {
+        Ok(analysis) => analysis,
+        Err(SqlGuardError::MultiStatementBlocked { count }) => {
+            return blocked(&format!("检测到 {count} 条 SQL，请让 AI 每次只生成一条。"));
+        }
+        Err(_) => {
+            return blocked("无法确认 SQL 的安全性，请检查语句是否完整、是否符合当前数据库方言。")
+        }
+    };
+    let [stmt] = analysis.statements.as_slice() else {
+        return blocked("请让 AI 生成一条完整的 SQL。");
+    };
+    if analysis.requires_confirmation || stmt.is_dangerous {
+        return blocked(match stmt.kind {
+            StatementKind::Update | StatementKind::Delete if !stmt.has_where => {
+                "缺少 WHERE 条件，可能修改或删除整表数据。请先限定范围。"
+            }
+            _ => "这条 SQL 包含删除对象、清空数据等高风险操作，已拦截。",
+        });
+    }
+    let warning = if stmt.is_ddl {
+        match simple_index_creation(dialect, sql) {
+            Some(IndexCreation::Ordinary) => {
+                "创建索引可能锁表。请核对目标表、索引列和已有索引，受保护的连接需先解锁 DDL。"
+            }
+            Some(IndexCreation::Unique) => {
+                "唯一索引会限制重复值。请先检查已有数据和写入影响，受保护的连接需先解锁 DDL。"
+            }
+            None => {
+                return blocked(
+                    "此类结构或权限变更仅供审阅。若只需新增索引，请单独生成建索引语句。",
+                )
             }
         }
-        Err(other) => (
-            AiSqlGuardVerdict::DangerousBlocked,
-            vec![format!("Rust SQL Guard 拦截 AI 输出：{other}")],
-        ),
-    }
+    } else if stmt.is_write {
+        "执行前请核对写入目标和影响范围，受保护的连接需先解锁写入。"
+    } else {
+        return (AiSqlGuardVerdict::ReadOnlySafe, vec![]);
+    };
+    (
+        AiSqlGuardVerdict::WriteRequiresUnlock,
+        vec![warning.to_owned()],
+    )
 }
 
 /// Deterministic offline schema-aware SQL synthesizer (zero network, 100% Schema-Only).
@@ -1697,4 +1747,590 @@ pub fn synthesize_offline_schema_sql(
             primary_tbl.columns.len()
         ),
     )
+}
+
+/// Strict Schema-Only Prompt Builder for AI Execution Plan Interpretation.
+/// Includes ONLY table/column/PK/FK/index metadata + redacted SQL + redacted EXPLAIN output (ZERO row data).
+#[allow(clippy::too_many_arguments)]
+pub fn build_explain_plan_prompt(
+    provider: AiProvider,
+    endpoint_host: &str,
+    engine: EngineKind,
+    snapshot: &SchemaSnapshot,
+    selected_tables: &[String],
+    sql: &str,
+    explain_text: &str,
+    explain_summary: &str,
+    detected_insights: &[String],
+) -> Result<(String, PromptAuditSummary), ApiError> {
+    let trimmed_sql = sql.trim();
+    let trimmed_explain = explain_text.trim();
+    if trimmed_sql.is_empty() && trimmed_explain.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "缺少待解读的 SQL 或执行计划内容",
+        ));
+    }
+
+    let clean_sql = redact_log_message(trimmed_sql);
+    let clean_explain_full = redact_log_message(trimmed_explain);
+    let clean_explain: String = clean_explain_full.chars().take(6000).collect();
+    let redacted_user_input = clean_sql != trimmed_sql || clean_explain_full != trimmed_explain;
+
+    let sql_lower = clean_sql.to_ascii_lowercase();
+    let explain_lower = clean_explain.to_ascii_lowercase();
+    let selected_set: HashSet<String> = selected_tables
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut matched_tables: Vec<&TableMeta> = snapshot
+        .tables
+        .iter()
+        .filter(|t| {
+            let lower = t.name.to_ascii_lowercase();
+            selected_set.contains(&lower)
+                || sql_lower.contains(&lower)
+                || explain_lower.contains(&lower)
+        })
+        .take(16)
+        .collect();
+
+    if matched_tables.is_empty() {
+        matched_tables = snapshot.tables.iter().take(12).collect();
+    }
+
+    let matched_names: HashSet<String> = matched_tables
+        .iter()
+        .map(|t| t.name.to_ascii_lowercase())
+        .collect();
+
+    let (schema_lines, included_tables, total_columns) = format_schema_lines(&matched_tables);
+
+    let index_lines: Vec<String> = snapshot
+        .indexes
+        .iter()
+        .filter(|idx| matched_names.contains(&idx.table_name.to_ascii_lowercase()))
+        .take(40)
+        .map(|idx| {
+            let kind = if idx.is_primary {
+                "PRIMARY"
+            } else if idx.unique {
+                "UNIQUE"
+            } else {
+                "INDEX"
+            };
+            format!(
+                "- {} {} ON {} ({})",
+                kind,
+                idx.name,
+                idx.table_name,
+                idx.columns.join(", ")
+            )
+        })
+        .collect();
+
+    let row_est_lines: Vec<String> = matched_tables
+        .iter()
+        .filter_map(|t| {
+            t.row_count_estimate
+                .map(|cnt| format!("- {}: ~{} rows", t.name, cnt))
+        })
+        .collect();
+
+    let mut sections = vec![
+        format!("Dialect: {engine:?}"),
+        "Policy: SCHEMA-ONLY (0 data rows attached).".to_string(),
+        format!(
+            "Tables:\n{}",
+            if schema_lines.is_empty() {
+                "- (no table metadata)".to_string()
+            } else {
+                schema_lines.join("\n")
+            }
+        ),
+    ];
+
+    if !index_lines.is_empty() {
+        sections.push(format!("Existing Indexes:\n{}", index_lines.join("\n")));
+    }
+    if !row_est_lines.is_empty() {
+        sections.push(format!(
+            "Estimated Table Sizes:\n{}",
+            row_est_lines.join("\n")
+        ));
+    }
+    sections.push(format!("SQL:\n{clean_sql}"));
+    if !explain_summary.trim().is_empty() {
+        sections.push(format!(
+            "Plan Summary: {}",
+            redact_log_message(explain_summary.trim())
+        ));
+    }
+    sections.push(format!("EXPLAIN Output:\n{clean_explain}"));
+    if !detected_insights.is_empty() {
+        let lines: Vec<String> = detected_insights
+            .iter()
+            .take(12)
+            .map(|s| format!("- {}", redact_log_message(s)))
+            .collect();
+        sections.push(format!("Static Diagnostics:\n{}", lines.join("\n")));
+    }
+
+    let prompt = sections.join("\n\n");
+    let audit = PromptAuditSummary {
+        provider,
+        endpoint_host: endpoint_host.to_string(),
+        schema_only: true,
+        included_tables,
+        total_columns,
+        redacted_user_input,
+        prompt_preview: prompt.clone(),
+    };
+
+    Ok((prompt, audit))
+}
+
+mod explain_output;
+pub use explain_output::parse_explain_plan_llm_output;
+
+fn parse_rating_str(raw: Option<&str>) -> ExplainAiRating {
+    match raw.unwrap_or("warn").trim().to_ascii_lowercase().as_str() {
+        "good" | "ok" | "healthy" => ExplainAiRating::Good,
+        "critical" | "danger" | "high" | "poor" => ExplainAiRating::Critical,
+        _ => ExplainAiRating::Warn,
+    }
+}
+
+fn normalize_finding_severity(raw: Option<&str>) -> String {
+    match raw.unwrap_or("medium").trim().to_ascii_lowercase().as_str() {
+        "high" | "danger" | "critical" => "high".to_string(),
+        "low" | "info" => "low".to_string(),
+        "ok" | "good" => "ok".to_string(),
+        _ => "medium".to_string(),
+    }
+}
+
+fn extract_sql_clause_columns(sql: &str, keyword: &str) -> Vec<String> {
+    let lower = sql.to_ascii_lowercase();
+    let Some(pos) = lower.find(keyword) else {
+        return vec![];
+    };
+    let tail = &sql[pos + keyword.len()..];
+    let stop_keywords = [
+        " order by",
+        " group by",
+        " limit",
+        " having",
+        " offset",
+        ";",
+    ];
+    let mut end = tail.len();
+    let tail_lower = tail.to_ascii_lowercase();
+    for stop in stop_keywords {
+        if stop.trim() == keyword.trim() {
+            continue;
+        }
+        if let Some(idx) = tail_lower.find(stop) {
+            if idx < end {
+                end = idx;
+            }
+        }
+    }
+    let clause = &tail[..end];
+    let mut cols = Vec::new();
+    for token in clause.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')) {
+        let t = token.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let col = t.rsplit('.').next().unwrap_or(t);
+        let col_lower = col.to_ascii_lowercase();
+        if matches!(
+            col_lower.as_str(),
+            "and"
+                | "or"
+                | "not"
+                | "in"
+                | "is"
+                | "null"
+                | "asc"
+                | "desc"
+                | "between"
+                | "like"
+                | "true"
+                | "false"
+        ) || col.chars().all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if !cols.iter().any(|c: &String| c.eq_ignore_ascii_case(col)) {
+            cols.push(col.to_string());
+        }
+    }
+    cols
+}
+
+/// Deterministic offline execution plan interpreter used when `AiProvider::LocalOffline` is active.
+pub fn synthesize_offline_explain_interpretation(
+    engine: EngineKind,
+    snapshot: &SchemaSnapshot,
+    sql: &str,
+    explain_text: &str,
+) -> (
+    ExplainAiRating,
+    String,
+    Vec<String>,
+    Vec<ExplainAiFinding>,
+    Vec<ExplainAiSuggestion>,
+) {
+    let lower_plan = explain_text.to_ascii_lowercase();
+    let lower_sql = sql.to_ascii_lowercase();
+
+    let has_full_scan = lower_plan.contains("| all |")
+        || lower_plan.contains("\tall\t")
+        || lower_plan.contains("\"access_type\": \"all\"")
+        || lower_plan.contains("seq scan")
+        || lower_plan.contains("scan table")
+        || (lower_plan.contains("scan ") && !lower_plan.contains("search "));
+    let has_filesort = lower_plan.contains("using filesort")
+        || lower_plan.contains("use temp b-tree for order by")
+        || lower_plan.contains("external merge");
+    let has_temp_table = lower_plan.contains("using temporary")
+        || lower_plan.contains("use temp b-tree for group by");
+    let has_covering =
+        lower_plan.contains("using index") && !lower_plan.contains("using index condition");
+    let has_ref_or_range = lower_plan.contains("ref")
+        || lower_plan.contains("range")
+        || lower_plan.contains("index scan")
+        || lower_plan.contains("search ");
+
+    let primary_table = snapshot
+        .tables
+        .iter()
+        .find(|t| lower_sql.contains(&t.name.to_ascii_lowercase()))
+        .or_else(|| snapshot.tables.first());
+
+    let where_cols = extract_sql_clause_columns(sql, "where ");
+    let order_cols = extract_sql_clause_columns(sql, "order by ");
+
+    let mut flow = Vec::new();
+    let mut findings = Vec::new();
+    let mut suggestions = Vec::new();
+
+    if let Some(tbl) = primary_table {
+        let valid_cols: HashSet<String> = tbl
+            .columns
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        let valid_where: Vec<String> = where_cols
+            .iter()
+            .filter(|c| valid_cols.contains(&c.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        let valid_order: Vec<String> = order_cols
+            .iter()
+            .filter(|c| valid_cols.contains(&c.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+
+        if has_full_scan {
+            flow.push(format!(
+                "1. 扫描阶段：数据库对表 `{}` 执行了全表扫描，需要逐行读取并过滤记录。",
+                tbl.name
+            ));
+            findings.push(ExplainAiFinding {
+                severity: "high".to_string(),
+                title: "存在全表扫描风险".to_string(),
+                detail: format!(
+                    "表 `{}` 未能通过高选择性索引定位数据，数据量增长后查询延迟和磁盘 I/O 会线性上升。",
+                    tbl.name
+                ),
+            });
+        } else if has_ref_or_range {
+            flow.push(format!(
+                "1. 索引定位：查询在表 `{}` 上成功命中了索引进行范围或等值查找，避免了全表扫描。",
+                tbl.name
+            ));
+            findings.push(ExplainAiFinding {
+                severity: "ok".to_string(),
+                title: "已命中索引过滤".to_string(),
+                detail: format!(
+                    "表 `{}` 的访问方式已利用现有索引快速缩小候选行集，基础过滤效率良好。",
+                    tbl.name
+                ),
+            });
+        } else {
+            flow.push(format!(
+                "1. 读取表 `{}` 并按执行计划顺序计算过滤与投影字段。",
+                tbl.name
+            ));
+        }
+
+        if has_filesort {
+            flow.push(
+                "2. 排序阶段：命中索引的顺序与 ORDER BY 不一致，触发了额外的 Filesort / 临时排序步骤。"
+                    .to_string(),
+            );
+            findings.push(ExplainAiFinding {
+                severity: "medium".to_string(),
+                title: "触发额外排序 (Using filesort)".to_string(),
+                detail:
+                    "当前索引虽然能过滤 WHERE 条件，但无法直接按 ORDER BY 顺序输出，当单次命中的行数增多时会消耗额外 CPU 与排序缓冲内存。"
+                        .to_string(),
+            });
+
+            if !valid_where.is_empty() && !valid_order.is_empty() {
+                let mut idx_cols = valid_where.clone();
+                for oc in &valid_order {
+                    if !idx_cols.iter().any(|c| c.eq_ignore_ascii_case(oc)) {
+                        idx_cols.push(oc.clone());
+                    }
+                }
+                let idx_name = format!("idx_{}_{}", tbl.name, idx_cols.join("_"));
+                let q_tbl =
+                    quote_ident_for_engine(engine, &tbl.name).unwrap_or_else(|_| tbl.name.clone());
+                let q_cols: Vec<String> = idx_cols
+                    .iter()
+                    .map(|c| quote_ident_for_engine(engine, c).unwrap_or_else(|_| c.clone()))
+                    .collect();
+                let ddl = format!(
+                    "CREATE INDEX {idx_name} ON {q_tbl} ({});",
+                    q_cols.join(", ")
+                );
+                let (verdict, warnings) = analyze_generated_sql_with_guard(engine, &ddl);
+                suggestions.push(ExplainAiSuggestion {
+                    title: format!("建立联合索引消除排序（{}）", idx_cols.join(", ")),
+                    rationale:
+                        "遵循最左前缀原则，将等值过滤列放在前面、排序列放在后面，可直接按索引有序扫描并消除 Using filesort。"
+                            .to_string(),
+                    sql: Some(ddl),
+                    guard_verdict: Some(verdict),
+                    guard_warnings: warnings,
+                });
+            }
+        }
+
+        if has_full_scan && !valid_where.is_empty() && suggestions.is_empty() {
+            let idx_cols: Vec<String> = valid_where.iter().take(3).cloned().collect();
+            let idx_name = format!("idx_{}_{}", tbl.name, idx_cols.join("_"));
+            let q_tbl =
+                quote_ident_for_engine(engine, &tbl.name).unwrap_or_else(|_| tbl.name.clone());
+            let q_cols: Vec<String> = idx_cols
+                .iter()
+                .map(|c| quote_ident_for_engine(engine, c).unwrap_or_else(|_| c.clone()))
+                .collect();
+            let ddl = format!(
+                "CREATE INDEX {idx_name} ON {q_tbl} ({});",
+                q_cols.join(", ")
+            );
+            let (verdict, warnings) = analyze_generated_sql_with_guard(engine, &ddl);
+            suggestions.push(ExplainAiSuggestion {
+                title: format!("为 WHERE 条件列添加索引（{}）", idx_cols.join(", ")),
+                rationale: "为高频过滤列创建索引可将全表扫描优化为索引查找，显著减少扫描行数。"
+                    .to_string(),
+                sql: Some(ddl),
+                guard_verdict: Some(verdict),
+                guard_warnings: warnings,
+            });
+        }
+    } else {
+        flow.push("1. 按执行计划节点顺序执行扫描、过滤与结果投影。".to_string());
+    }
+
+    if has_temp_table {
+        flow.push(
+            "3. 聚合/去重阶段：构建了内部临时表 (Using temporary) 以完成分组或排序。".to_string(),
+        );
+        findings.push(ExplainAiFinding {
+            severity: "medium".to_string(),
+            title: "使用内部临时表 (Using temporary)".to_string(),
+            detail: "GROUP BY / DISTINCT 无法直接复用索引顺序，数据量大时可能落盘临时表。"
+                .to_string(),
+        });
+    }
+
+    if has_covering {
+        findings.push(ExplainAiFinding {
+            severity: "ok".to_string(),
+            title: "命中覆盖索引 (Using index)".to_string(),
+            detail: "查询所需列可全部从索引页返回，无需回表读取主表数据。".to_string(),
+        });
+    }
+
+    if !lower_sql.contains("limit ") && lower_sql.trim_start().starts_with("select") {
+        suggestions.push(ExplainAiSuggestion {
+            title: "按需增加 LIMIT 分页限制".to_string(),
+            rationale:
+                "当前查询未限制返回行数；在列表查询场景下配合 LIMIT（或游标分页）可避免大结果集拖慢排序与网络传输。"
+                    .to_string(),
+            sql: None,
+            guard_verdict: None,
+            guard_warnings: vec![],
+        });
+    }
+
+    if suggestions.is_empty() {
+        suggestions.push(ExplainAiSuggestion {
+            title: "保持当前索引策略并持续关注数据量增长".to_string(),
+            rationale: "当前执行计划未发现明显全表扫描或高开销临时表，可定期结合真实慢日志复核。"
+                .to_string(),
+            sql: None,
+            guard_verdict: None,
+            guard_warnings: vec![],
+        });
+    }
+
+    let (rating, summary) = if has_full_scan {
+        (
+            ExplainAiRating::Critical,
+            "执行计划存在全表扫描瓶颈，建议优先为高频过滤字段补充索引以降低扫描成本。".to_string(),
+        )
+    } else if has_filesort || has_temp_table {
+        (
+            ExplainAiRating::Warn,
+            "查询已命中索引过滤，但存在额外排序或临时表开销，建议通过联合索引进一步优化排序路径。"
+                .to_string(),
+        )
+    } else {
+        (
+            ExplainAiRating::Good,
+            "当前执行计划整体表现良好，已有效利用索引定位数据且未发现明显性能瓶颈。".to_string(),
+        )
+    };
+
+    (rating, summary, flow, findings, suggestions)
+}
+
+#[cfg(test)]
+mod explain_ai_tests {
+    use super::*;
+    use crate::drivers::{ColumnMeta, IndexMeta, SchemaSnapshot, TableMeta};
+
+    fn sample_orders_snapshot() -> SchemaSnapshot {
+        SchemaSnapshot {
+            conn_id: "c1".to_string(),
+            generation: 1,
+            schema_hash: "h1".to_string(),
+            schemas: vec!["rivet_test".to_string()],
+            tables: vec![TableMeta {
+                schema: Some("rivet_test".to_string()),
+                name: "orders".to_string(),
+                columns: vec![
+                    ColumnMeta {
+                        name: "id".to_string(),
+                        data_type: "BIGINT".to_string(),
+                        nullable: false,
+                        is_primary_key: true,
+                    },
+                    ColumnMeta {
+                        name: "user_id".to_string(),
+                        data_type: "BIGINT".to_string(),
+                        nullable: false,
+                        is_primary_key: false,
+                    },
+                    ColumnMeta {
+                        name: "created_at".to_string(),
+                        data_type: "DATETIME".to_string(),
+                        nullable: false,
+                        is_primary_key: false,
+                    },
+                ],
+                foreign_keys: vec![],
+                row_count_estimate: Some(12000),
+            }],
+            views: vec![],
+            indexes: vec![IndexMeta {
+                schema: Some("rivet_test".to_string()),
+                name: "fk_orders_user".to_string(),
+                table_name: "orders".to_string(),
+                columns: vec!["user_id".to_string()],
+                unique: false,
+                is_primary: false,
+                method: Some("BTREE".to_string()),
+                definition_sql: None,
+            }],
+            triggers: vec![],
+            routines: vec![],
+        }
+    }
+
+    #[test]
+    fn build_explain_plan_prompt_includes_existing_indexes_and_zero_row_data() {
+        let snap = sample_orders_snapshot();
+        let (prompt, audit) = build_explain_plan_prompt(
+            AiProvider::LocalOffline,
+            "local-offline",
+            EngineKind::Mysql,
+            &snap,
+            &[],
+            "SELECT id FROM orders WHERE user_id = 71 ORDER BY created_at DESC",
+            "id | table | type | key | Extra\n1 | o | ref | fk_orders_user | Using filesort",
+            "Using filesort",
+            &["[WARN] Using filesort".to_string()],
+        )
+        .expect("prompt should build");
+
+        assert!(audit.schema_only);
+        assert_eq!(audit.included_tables, vec!["orders".to_string()]);
+        assert!(prompt.contains("Existing Indexes:"));
+        assert!(prompt.contains("fk_orders_user ON orders (user_id)"));
+        assert!(prompt.contains("Using filesort"));
+    }
+
+    #[test]
+    fn offline_interpreter_recommends_composite_index_for_filesort() {
+        let snap = sample_orders_snapshot();
+        let (rating, summary, flow, findings, suggestions) =
+            synthesize_offline_explain_interpretation(
+                EngineKind::Mysql,
+                &snap,
+                "SELECT o.id FROM orders AS o WHERE o.user_id = 71 ORDER BY o.created_at DESC;",
+                "1 | SIMPLE | o | ref | fk_orders_user | 2 | Using filesort",
+            );
+
+        assert_eq!(rating, ExplainAiRating::Warn);
+        assert!(summary.contains("排序"));
+        assert!(!flow.is_empty());
+        assert!(findings.iter().any(|f| f.title.contains("Using filesort")));
+        let ddl = suggestions
+            .iter()
+            .find_map(|s| s.sql.as_deref())
+            .expect("should synthesize CREATE INDEX DDL");
+        assert!(ddl.contains("CREATE INDEX"));
+        assert!(ddl.contains("user_id"));
+        assert!(ddl.contains("created_at"));
+    }
+
+    #[test]
+    fn parses_fenced_json_and_falls_back_cleanly_for_markdown() {
+        let raw_json = r#"```json
+{
+  "rating": "warn",
+  "summary": "已命中用户索引，但存在额外排序。",
+  "executionFlow": ["通过 fk_orders_user 定位 user_id=71 的记录", "对结果按 created_at 倒序做 Filesort"],
+  "findings": [{"severity": "medium", "title": "Using filesort", "detail": "单列索引无法覆盖排序列"}],
+  "suggestions": [{"title": "创建联合索引", "rationale": "消除排序", "sql": "CREATE INDEX idx_orders_user_created ON orders (user_id, created_at);"}]
+}
+```"#;
+        let (rating, summary, flow, findings, suggestions, md) =
+            parse_explain_plan_llm_output(EngineKind::Mysql, raw_json);
+        assert_eq!(rating, ExplainAiRating::Warn);
+        assert_eq!(summary, "已命中用户索引，但存在额外排序。");
+        assert_eq!(flow.len(), 2);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(suggestions.len(), 1);
+        assert!(suggestions[0]
+            .sql
+            .as_deref()
+            .unwrap()
+            .contains("CREATE INDEX"));
+        assert!(md.is_none());
+
+        let (_, fb_summary, _, _, _, fb_md) =
+            parse_explain_plan_llm_output(EngineKind::Mysql, "## 总体分析\n查询存在 filesort。");
+        assert_eq!(fb_summary, "总体分析");
+        assert!(fb_md.unwrap().contains("filesort"));
+    }
 }

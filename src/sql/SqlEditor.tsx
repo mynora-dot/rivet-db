@@ -44,6 +44,7 @@ import {
   rectangularSelection,
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
+import { aiSqlGuardState } from '../ai/chatUtils';
 import type {
   AiInlineCompleteResponseDto,
   AiInlineCompletionModeDto,
@@ -59,6 +60,7 @@ import {
   type SqlStatementRange,
 } from './editor';
 import {
+  clearGhostText,
   createInlineGhostTextExtension,
   setGhostTextEffect,
 } from './inlineGhostText';
@@ -289,11 +291,12 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
     const requestGhostCompletion = () => {
       const view = viewRef.current;
       const fetcher = onAiInlineRef.current;
-      if (!view || !fetcher) return;
+      if (!view || !fetcher || view.state.readOnly || aiInlineModeRef.current === 'off') return;
       const sel = view.state.selection.main;
       if (!sel.empty) return;
 
-      const docText = view.state.doc.toString();
+      const doc = view.state.doc;
+      const docText = doc.toString();
       const cursorPos = sel.head;
       const range = findCurrentStatementRange(docText, cursorPos, engineRef.current);
       const stmtFrom = range && cursorPos >= range.from && cursorPos <= range.to ? range.from : Math.max(0, docText.slice(0, cursorPos).lastIndexOf(';') + 1);
@@ -307,18 +310,20 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
       const activeTables = Array.from(new Set(Object.values(aliases)));
 
       const seq = ++aiSeqRef.current;
+      clearGhostText(view);
       void fetcher({ prefixSql, suffixSql, activeTables })
         .then((res) => {
-          if (seq !== aiSeqRef.current) return;
-          const liveView = viewRef.current;
-          if (!liveView) return;
-          if (liveView.state.selection.main.head !== cursorPos) return;
-          if (!res || !res.completionText) return;
-          liveView.dispatch({
+          // The verdict covers exactly the prefix and suffix that were sent.
+          if (seq !== aiSeqRef.current || view !== viewRef.current || fetcher !== onAiInlineRef.current) return;
+          if (view.state.doc !== doc || !view.state.selection.main.eq(sel) || view.state.readOnly) return;
+          if (!res?.completionText || aiInlineModeRef.current === 'off') return;
+          const guard = aiSqlGuardState(res.guardVerdict);
+          if (!guard.canInsert) return;
+          view.dispatch({
             effects: setGhostTextEffect.of({
               pos: cursorPos,
               text: res.completionText,
-              label: res.modelUsed || 'AI',
+              label: guard.tone === 'warn' ? guard.label : res.modelUsed || 'AI',
             }),
           });
         })

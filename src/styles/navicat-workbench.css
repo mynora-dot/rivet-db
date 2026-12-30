@@ -287,7 +287,7 @@
 /* ---- SQL Console: Authentic Navicat 17 Two-Tier macOS Query Window ---- */
 .rv-nv-bar-primary {
   background: var(--bg-header-grad);
-  border-bottom: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-subtle);
   height: 36px;
   min-height: 36px;
   padding: 0 10px;
@@ -299,21 +299,36 @@
   height: 28px;
   min-height: 28px;
   padding: 0 10px;
+  container-type: inline-size;
+  container-name: sql-secondary-bar;
 }
 
-/* Native macOS Navicat Run Split Button (Clean Chrome + Vibrant Emerald Play Triangle) */
+/* Native macOS Navicat Run Split Button (Distinct Emerald Primary Action) */
 .rv-nv-run-split {
-  height: 25px;
+  height: 26px;
   border-radius: 5px;
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
+  border: 1px solid var(--ok-border);
+  background: color-mix(in srgb, var(--ok) 9%, var(--bg-surface));
   box-shadow: var(--shadow-sm);
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.rv-nv-run-split:hover:not(:has(.rv-nv-run-main:disabled)),
+.rv-nv-run-split.is-open {
+  border-color: var(--ok);
+}
+
+.rv-nv-run-split:has(.rv-nv-run-main:disabled) {
+  border-color: var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: none;
 }
 
 .rv-nv-run-main {
-  color: var(--text-primary);
+  color: var(--ok-text);
   font-weight: 600;
   padding: 0 9px 0 8px;
+  border-radius: 4px 0 0 4px;
 }
 
 .rv-nv-run-main svg {
@@ -321,44 +336,292 @@
 }
 
 .rv-nv-run-main:hover:not(:disabled) {
-  background: var(--ok-soft);
+  background: color-mix(in srgb, var(--ok) 15%, var(--bg-surface));
   color: var(--ok-text);
 }
 
 .rv-nv-run-caret {
-  border-left: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
+  width: 20px;
+  border-left: 1px solid color-mix(in srgb, var(--ok) 26%, transparent);
+  color: var(--ok-text);
+  border-radius: 0 4px 4px 0;
 }
 
 .rv-nv-run-caret:hover:not(:disabled),
 .rv-nv-run-caret.is-open {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+  background: color-mix(in srgb, var(--ok) 16%, var(--bg-surface));
+  color: var(--ok-text);
 }
 
-/* Boxed Native macOS Connection & Database Selectors in Query Toolbar */
+/* Unified Seamless Joined Connection / Database Context Switcher */
 .rv-nv-ctx-group {
-  gap: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  height: 26px;
+  min-width: 0;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.rv-nv-ctx-group:hover {
+  border-color: var(--border-strong);
+}
+
+.rv-nv-ctx-group:has(.rv-cselect.is-open) {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.rv-nv-ctx-select {
+  height: 100%;
+  min-width: 0;
+  max-width: 210px;
+}
+
+.rv-nv-ctx-select.is-db {
+  max-width: 168px;
 }
 
 .rv-nv-ctx-select .rv-cselect-trigger {
-  height: 25px;
+  height: 24px;
+  min-width: 44px;
   padding: 0 7px 0 8px;
+  border-radius: 4px 0 0 4px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  gap: 5px;
+}
+
+.rv-nv-ctx-select.is-db .rv-cselect-trigger {
+  border-radius: 0 4px 4px 0;
+  padding: 0 7px 0 7px;
+}
+
+.rv-nv-ctx-select .rv-cselect-trigger:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: transparent;
+}
+
+.rv-nv-ctx-select.is-open .rv-cselect-trigger,
+.rv-nv-ctx-select.is-open .rv-cselect-trigger:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.rv-nv-ctx-select .rv-cselect-trigger:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+.rv-nv-ctx-sep {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 14px;
+  color: var(--border-strong);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+/* Uniform 26px Transaction Mode Toggle Pill */
+.rv-sql-tx-pill {
+  height: 26px;
+  padding: 0 9px;
   border-radius: 5px;
   border: 1px solid var(--border-default);
   background: var(--bg-surface);
   box-shadow: var(--shadow-sm);
   color: var(--text-primary);
+  font-size: 11.5px;
   font-weight: 500;
 }
 
-.rv-nv-ctx-select .rv-cselect-trigger:hover:not(:disabled) {
-  background: var(--bg-surface);
+.rv-sql-tx-pill:hover:not(:disabled) {
   border-color: var(--border-strong);
+  background: var(--bg-hover);
 }
 
-.rv-nv-ctx-sep {
-  display: none;
+.rv-sql-tx-pill.is-in-tx {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+  box-shadow: none;
+}
+
+.rv-sql-tx-dot.is-auto {
+  box-shadow: 0 0 0 2px var(--ok-soft);
+}
+
+.rv-sql-tx-dot.is-tx {
+  box-shadow: 0 0 0 2px var(--warn-soft);
+}
+
+/* Cohesive Row-2 Utility Controls & Zero-Gap Split Format Button */
+.rv-nv-util-btn {
+  height: 22px;
+  padding: 0 7px;
+  gap: 4px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+}
+
+.rv-nv-util-btn svg {
+  opacity: 0.82;
+  transition: opacity var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+
+.rv-nv-util-btn:hover:not(:disabled) svg,
+.rv-nv-util-btn.is-active svg {
+  opacity: 1;
+}
+
+.rv-nv-util-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.rv-nv-split-util {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-nv-split-util:hover,
+.rv-nv-split-util.is-open {
+  border-color: var(--border-subtle);
+  background: var(--bg-hover);
+}
+
+.rv-nv-split-util.is-open {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.rv-nv-split-util.is-open .rv-nv-split-util-main,
+.rv-nv-split-util.is-open .rv-nv-split-util-caret {
+  color: var(--accent-text);
+}
+
+.rv-nv-split-util.is-open .rv-nv-split-util-caret {
+  border-left-color: var(--accent-border);
+}
+
+.rv-nv-split-util-main {
+  height: 20px;
+  border: 0;
+  border-radius: 3px 0 0 3px;
+  padding: 0 5px 0 6px;
+}
+
+.rv-nv-split-util-main:hover:not(:disabled) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+}
+
+.rv-nv-split-util-caret {
+  width: 16px;
+  height: 20px;
+  border: 0;
+  border-left: 1px solid transparent;
+  border-radius: 0 3px 3px 0;
+  color: var(--text-muted);
+}
+
+.rv-nv-split-util:hover .rv-nv-split-util-caret,
+.rv-nv-split-util.is-open .rv-nv-split-util-caret {
+  border-left-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.rv-nv-split-util-caret:hover,
+.rv-nv-split-util-caret.is-active {
+  border-color: transparent;
+  border-left-color: var(--border-subtle);
+  background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  color: var(--text-primary);
+}
+
+.rv-nv-split-util.is-open .rv-nv-split-util-caret svg {
+  transform: rotate(180deg);
+}
+
+.rv-nv-split-util-caret svg {
+  transition: transform var(--dur-fast) ease;
+}
+
+/* Refined Native Keycap Shortcut Hint on Row 2 Right */
+.rv-nv-shortcut-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.rv-nv-kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  box-shadow: 0 1px 0 var(--border-subtle);
+}
+
+@container sql-secondary-bar (max-width: 540px) {
+  .rv-nv-shortcut-hint {
+    display: none;
+  }
+}
+
+/* Unified SQL Toolbar Dropdown Popovers (Matches CustomSelect Portal Aesthetic) */
+.rv-sql-format-menu {
+  top: calc(100% + 4px);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-floating);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.18);
+  padding: 4px;
+  gap: 1px;
+  animation: rv-cselect-pop 110ms var(--ease-ui);
+}
+
+:root[data-theme='light'] .rv-sql-format-menu {
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.13), 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+
+.rv-sql-format-menu-item {
+  min-height: 26px;
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
 }
 
 /* Clean Navicat Result Tab Bar & Contextual Strip */

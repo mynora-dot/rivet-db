@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   IconAlertTriangle,
   IconCheck,
+  IconChevronRight,
   IconLock,
   IconPlus,
   IconRefresh,
   IconSave,
+  IconShield,
   IconTrash,
   IconZap,
 } from '../components/Icons';
@@ -452,77 +454,74 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
 
   return (
     <div className="rv-settings-section">
-      <div className="rv-warn-banner">
-        <IconLock size={14} />
-        <span>
-          <strong>Schema-Only 安全策略锁定：</strong>AI 仅接收表/列/主外键元数据（0 行数据），API
-          Key 严格存 OS Keyring，且所有生成 SQL 必经 Rust SQL Guard 校验。
+      <div className="rv-policy-pills" aria-label="AI 安全基线">
+        <span className="rv-policy-pill">
+          <IconLock size={12} />
+          <span>Schema-Only（0 行数据）</span>
+        </span>
+        <span className="rv-policy-pill">
+          <IconCheck size={12} />
+          <span>Keyring 托管密钥</span>
+        </span>
+        <span className="rv-policy-pill">
+          <IconShield size={12} />
+          <span>SQL Guard 校验</span>
         </span>
       </div>
 
       {/* Global AI toggles */}
-      <div className="rv-settings-group">
-        <div className="rv-settings-group-title">全局开关与行内幽灵补全</div>
-
-        <div className="rv-settings-row">
-          <div>
-            <div className="rv-settings-label">启用 AI SQL 助手</div>
-            <div className="rv-settings-hint">启用后可使用 Ctrl+I 问答、报错一键修复及行内续写</div>
+      <div className="rv-settings-block">
+        <div className="rv-settings-block-title">功能开关</div>
+        <div className="rv-settings-group">
+          <div className="rv-settings-row">
+            <span className="rv-settings-label">启用 AI SQL 助手</span>
+            <label className="rv-toggle">
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label="启用 AI SQL 助手"
+                checked={config.enabled}
+                onChange={(e) => void handleSaveGlobalToggle({ enabled: e.target.checked })}
+              />
+              <span className="rv-toggle-track" aria-hidden="true">
+                <span className="rv-toggle-thumb" />
+              </span>
+            </label>
           </div>
-          <label className="rv-switch">
-            <input
-              type="checkbox"
-              checked={config.enabled}
-              onChange={(e) => void handleSaveGlobalToggle({ enabled: e.target.checked })}
-            />
-            <span>{config.enabled ? '已启用' : '已禁用'}</span>
-          </label>
-        </div>
 
-        <div className="rv-settings-row">
-          <div>
-            <div className="rv-settings-label">SQL 行内 AI 幽灵补全（Ghost Text）</div>
-            <div className="rv-settings-hint">
-              在光标处以灰色预览续写 SQL，按 Tab 采纳、Esc 取消；推荐手动模式以零打扰省 Token
+          <div className="rv-settings-row">
+            <span className="rv-settings-label" title="光标处灰色幽灵预览，Tab 采纳 / Esc 取消">
+              行内幽灵补全
+            </span>
+            <div className="rv-segmented">
+              {(
+                [
+                  { id: 'off', label: '关闭' },
+                  { id: 'manual', label: '手动 (Alt+\\)' },
+                  { id: 'auto', label: '停顿自动' },
+                ] as Array<{ id: AiInlineCompletionModeDto; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`rv-seg-btn ${config.inlineCompletionMode === opt.id ? 'is-active' : ''}`}
+                  onClick={() => void handleSaveGlobalToggle({ inlineCompletionMode: opt.id })}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
-          </div>
-          <div className="rv-segmented">
-            {(
-              [
-                { id: 'off', label: '关闭' },
-                { id: 'manual', label: '手动 (Alt+\\)' },
-                { id: 'auto', label: '停顿自动' },
-              ] as Array<{ id: AiInlineCompletionModeDto; label: string }>
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                className={`rv-seg-btn ${config.inlineCompletionMode === opt.id ? 'is-active' : ''}`}
-                onClick={() => void handleSaveGlobalToggle({ inlineCompletionMode: opt.id })}
-              >
-                {opt.label}
-              </button>
-            ))}
           </div>
         </div>
       </div>
 
       {/* Saved Profiles Selector */}
-      <div className="rv-settings-group">
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 8,
-          }}
-        >
-          <div className="rv-settings-group-title" style={{ marginBottom: 0 }}>
-            模型配置列表（多模型随时切换）
-          </div>
+      <div className="rv-settings-block">
+        <div className="rv-settings-block-head">
+          <div className="rv-settings-block-title">模型配置</div>
           <button type="button" className="btn" onClick={handleStartNewProfile}>
             <IconPlus size={12} />
-            <span>新建模型配置</span>
+            <span>新建配置</span>
           </button>
         </div>
 
@@ -600,12 +599,9 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
           }}
         >
           <div className="rv-settings-group-title" style={{ marginBottom: 0 }}>
-            {isCreatingNew ? '新建模型配置' : `编辑配置 · ${currentProfileView?.name ?? profileName}`}
+            {isCreatingNew ? '新建配置' : currentProfileView?.name ?? profileName}
           </div>
           <div className="rv-ai-presets">
-            <span className="rv-muted" style={{ fontSize: 11 }}>
-              快捷预设：
-            </span>
             {PROVIDER_PRESETS.map((preset) => (
               <button
                 key={preset.id}
@@ -626,11 +622,11 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
               className="rv-input"
               value={profileName}
               onChange={(e) => setProfileName(e.target.value)}
-              placeholder="例如：自建 Qwen / DeepSeek / 本地 Ollama"
+              placeholder="DeepSeek / Ollama / 自建网关"
             />
           </label>
           <label className="rv-field">
-            <span>接口协议（Provider）</span>
+            <span>接口协议</span>
             <select
               className="rv-select"
               value={provider}
@@ -644,9 +640,9 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
                 }
               }}
             >
-              <option value="openAiCompatible">OpenAI 兼容接口（/v1/chat/completions）</option>
-              <option value="ollama">Ollama（/api/chat）</option>
-              <option value="localOffline">本地离线 Schema 合成器（零外联）</option>
+              <option value="openAiCompatible">OpenAI 兼容 (/v1)</option>
+              <option value="ollama">Ollama (/api/chat)</option>
+              <option value="localOffline">离线 Schema 引擎</option>
             </select>
           </label>
         </div>
@@ -654,7 +650,7 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
         {provider !== 'localOffline' && (
           <>
             <label className="rv-field">
-              <span>Endpoint URL（填写到 /v1 即可，自动拼接 /chat/completions 与 /models）</span>
+              <span>Endpoint URL</span>
               <input
                 className="rv-input mono"
                 value={endpointUrl}
@@ -662,19 +658,19 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
                 placeholder={
                   provider === 'ollama'
                     ? 'http://127.0.0.1:11434'
-                    : 'https://api.openai.com/v1 或 https://your-gateway/v1'
+                    : 'https://api.openai.com/v1'
                 }
               />
             </label>
 
             <div className="rv-field">
               <span>模型名称</span>
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 6 }}>
                 <input
                   className="rv-input mono"
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
-                  placeholder="例如：qwen4-35b / deepseek-chat / gpt-4.1-mini"
+                  placeholder="gpt-4.1-mini / deepseek-chat / qwen2.5-coder:7b"
                   style={{ flex: 1 }}
                 />
                 <button
@@ -682,10 +678,10 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
                   className="btn"
                   onClick={() => void handleFetchModels()}
                   disabled={fetchingModels}
-                  title="从远端 /models 或 Ollama /api/tags 拉取模型列表"
+                  title="从远端拉取可用模型"
                 >
                   <IconRefresh size={12} />
-                  <span>{fetchingModels ? '拉取中…' : '拉取模型列表'}</span>
+                  <span>{fetchingModels ? '拉取中…' : '拉取模型'}</span>
                 </button>
               </div>
 
@@ -697,7 +693,7 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
                       style={{ height: 26, fontSize: 11.5, flex: 1 }}
                       value={modelFilter}
                       onChange={(e) => setModelFilter(e.target.value)}
-                      placeholder={`筛选已拉取的 ${fetchedModels.length} 个模型…`}
+                      placeholder={`筛选 ${fetchedModels.length} 个模型…`}
                     />
                     <button
                       type="button"
@@ -726,16 +722,16 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
 
             {provider === 'openAiCompatible' && (
               <div className="rv-field">
-                <span>
-                  API Key（OS Keyring 状态：
-                  <strong className={currentProfileView?.hasApiKey ? 'ok' : 'rv-muted'}>
-                    {currentProfileView?.hasApiKey
-                      ? `已安全托管 (${currentProfileView.credentialRef})`
-                      : '未配置'}
-                  </strong>
-                  ）
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span>API Key</span>
+                  <span
+                    className={`rv-badge mono ${currentProfileView?.hasApiKey ? 'is-ok' : ''}`}
+                    title={currentProfileView?.credentialRef ?? undefined}
+                  >
+                    {currentProfileView?.hasApiKey ? 'Keyring 已托管' : '未配置'}
+                  </span>
                 </span>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     className="rv-input mono"
                     type="password"
@@ -765,53 +761,68 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
               <button
                 type="button"
                 className="rv-settings-collapse-btn"
+                aria-expanded={showAdvanced}
                 onClick={() => setShowAdvanced((v) => !v)}
               >
-                <span>私有/自托管网关与采样参数（自签证书 / 内网 HTTP / 超时 / 温度）</span>
+                <span className="rv-settings-collapse-left">
+                  <IconChevronRight
+                    size={13}
+                    className={`rv-settings-chevron ${showAdvanced ? 'is-open' : ''}`}
+                  />
+                  <span>高级网络与采样参数</span>
+                </span>
                 <span className="rv-muted mono" style={{ fontSize: 11 }}>
-                  {showAdvanced ? '收起' : '展开'}
+                  {timeoutSeconds}s · T={temperature}
                 </span>
               </button>
 
               {showAdvanced && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
                   <div className="rv-settings-row" style={{ borderTop: 'none', paddingTop: 0 }}>
-                    <div>
-                      <div className="rv-settings-label">允许自签 TLS 证书（跳过证书链校验）</div>
-                      <div className="rv-settings-hint">
-                        适用于裸 IP 自建 HTTPS 网关（如 https://203.0.113.10/v1）；仅在信任目标服务器时开启
-                      </div>
-                    </div>
-                    <label className="rv-switch">
+                    <span
+                      className="rv-settings-label"
+                      title="适用于自建 HTTPS 网关，仅在信任目标服务器时开启"
+                    >
+                      允许自签 TLS 证书
+                    </span>
+                    <label className="rv-toggle">
                       <input
                         type="checkbox"
+                        role="switch"
+                        aria-label="允许自签 TLS 证书"
                         checked={allowInsecureTls}
                         onChange={(e) => setAllowInsecureTls(e.target.checked)}
                       />
-                      <span>{allowInsecureTls ? '已允许' : '严格校验'}</span>
+                      <span className="rv-toggle-track" aria-hidden="true">
+                        <span className="rv-toggle-thumb" />
+                      </span>
                     </label>
                   </div>
 
                   <div className="rv-settings-row">
-                    <div>
-                      <div className="rv-settings-label">允许私有 / 局域网明文 HTTP</div>
-                      <div className="rv-settings-hint">
-                        适用于局域网 Ollama / vLLM / OneAPI；云元数据地址（169.254.*）仍会被强制拦截
-                      </div>
-                    </div>
-                    <label className="rv-switch">
+                    <span
+                      className="rv-settings-label"
+                      title="适用于局域网 Ollama / vLLM / OneAPI，云元数据地址仍会被拦截"
+                    >
+                      允许内网明文 HTTP
+                    </span>
+                    <label className="rv-toggle">
                       <input
                         type="checkbox"
+                        role="switch"
+                        aria-label="允许内网明文 HTTP"
                         checked={allowPrivateHttp}
                         onChange={(e) => setAllowPrivateHttp(e.target.checked)}
                       />
-                      <span>{allowPrivateHttp ? '已允许' : '仅 HTTPS/本机'}</span>
+                      <span className="rv-toggle-track" aria-hidden="true">
+                        <span className="rv-toggle-thumb" />
+                      </span>
                     </label>
                   </div>
 
                   <div className="rv-form-row">
                     <label className="rv-field">
-                      <span>请求超时（秒，5–180）</span>
+                      <span>超时 (秒)</span>
                       <input
                         className="rv-input mono"
                         type="number"
@@ -822,7 +833,7 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
                       />
                     </label>
                     <label className="rv-field">
-                      <span>采样温度（SQL 推荐 0.0–0.2）</span>
+                      <span>温度 (0.0–1.5)</span>
                       <input
                         className="rv-input mono"
                         type="number"

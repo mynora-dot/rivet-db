@@ -1335,6 +1335,45 @@ export interface AiInlineCompleteResponseDto {
   includedTables: string[];
 }
 
+export type ExplainAiRatingDto = 'good' | 'warn' | 'critical';
+
+export interface ExplainAiFindingDto {
+  severity: 'high' | 'medium' | 'low' | 'ok' | string;
+  title: string;
+  detail: string;
+}
+
+export interface ExplainAiSuggestionDto {
+  title: string;
+  rationale: string;
+  sql?: string | null;
+  guardVerdict?: AiSqlGuardVerdictDto | null;
+  guardWarnings?: string[];
+}
+
+export interface AiExplainPlanRequestDto {
+  connId: string;
+  generation: number;
+  sql: string;
+  explainText: string;
+  explainSummary?: string;
+  detectedInsights?: string[];
+  selectedTables?: string[];
+}
+
+export interface AiExplainPlanResponseDto {
+  rating: ExplainAiRatingDto;
+  summary: string;
+  executionFlow: string[];
+  findings: ExplainAiFindingDto[];
+  suggestions: ExplainAiSuggestionDto[];
+  rawMarkdown?: string | null;
+  promptAudit: PromptAuditSummaryDto;
+  providerUsed: AiProviderDto;
+  modelUsed: string;
+  latencyMs: number;
+}
+
 export async function getAiConfig(): Promise<AiConfigViewDto> {
   return invoke<AiConfigViewDto>('ai_config_get');
 }
@@ -1380,6 +1419,12 @@ export async function inlineCompleteSql(request: {
   activeTables?: string[];
 }): Promise<AiInlineCompleteResponseDto> {
   return invoke<AiInlineCompleteResponseDto>('ai_inline_complete', { request });
+}
+
+export async function explainPlanWithAi(
+  request: AiExplainPlanRequestDto,
+): Promise<AiExplainPlanResponseDto> {
+  return invoke<AiExplainPlanResponseDto>('ai_explain_plan', { request });
 }
 
 export interface RedisSessionSummaryDto {

@@ -29,7 +29,7 @@ import {
   IconZap,
 } from '../components/Icons';
 import { NvMiniDb } from '../components/NavicatIcons';
-import { CustomSelect } from '../components/Select';
+import { CustomSelect, type SelectOption } from '../components/Select';
 import { toast } from '../components/Toast';
 import {
   ackQueryV1,
@@ -140,6 +140,7 @@ export interface SqlConsoleProps {
   onSaveQuery?: (title: string, sqlText: string, saveAsNew?: boolean) => Promise<void>;
   onOpenAudit?: () => void;
   onOpenAiAssistant?: (initialPrompt?: string) => void;
+  onOpenAiSettings?: () => void;
   onSchemaChanged?: () => void;
   onRequestUnlockProd?: () => void;
 }
@@ -335,6 +336,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   onSwitchDatabaseOrSchema,
   onSaveQuery,
   onOpenAiAssistant,
+  onOpenAiSettings,
   onOpenAudit,
   onSchemaChanged,
   onRequestUnlockProd,
@@ -477,7 +479,33 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   );
 
   const editorRef = useRef<SqlEditorHandle | null>(null);
+  const runMenuRef = useRef<HTMLDivElement | null>(null);
+  const formatMenuRef = useRef<HTMLDivElement | null>(null);
+  const templateMenuRef = useRef<HTMLDivElement | null>(null);
   const batchCancelRef = useRef(false);
+
+  useEffect(() => {
+    if (!showRunMenu && !showFormatMenu && !showTemplateMenu) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (showRunMenu && !runMenuRef.current?.contains(target)) setShowRunMenu(false);
+      if (showFormatMenu && !formatMenuRef.current?.contains(target)) setShowFormatMenu(false);
+      if (showTemplateMenu && !templateMenuRef.current?.contains(target)) setShowTemplateMenu(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowRunMenu(false);
+        setShowFormatMenu(false);
+        setShowTemplateMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [showFormatMenu, showRunMenu, showTemplateMenu]);
   const activeBatchTaskRef = useRef<{ taskId: string; connId: string; generation: number } | null>(
     null,
   );
@@ -2087,6 +2115,69 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     return catalog?.currentDatabase ?? (databaseName ? databaseName.split(/[\\/]/).pop() || 'main' : 'main');
   }, [catalog?.currentDatabase, catalog?.currentSchema, databaseName, dbSelectorChoices, engine]);
 
+  const isSystemDatabaseName = useCallback((name: string) => {
+    return ['information_schema', 'performance_schema', 'mysql', 'sys', 'pg_catalog'].includes(
+      name.toLowerCase(),
+    );
+  }, []);
+
+  const connectionSelectOptions = useMemo<Array<SelectOption<string>>>(() => {
+    if (connections.length === 0) {
+      return [
+        {
+          value: tab.connId,
+          label: connName ?? tab.connId,
+          badge: engine.toUpperCase(),
+          icon: <NvMiniDb size={13} connected={connectionState === 'ready'} />,
+        },
+      ];
+    }
+    const isConnLive = (c: ConnectionView) => c.state !== 'closed' && c.state !== 'degraded';
+    const liveConns = connections.filter(isConnLive);
+    const offlineConns = connections.filter((c) => !isConnLive(c));
+    const showGroups = liveConns.length > 0 && offlineConns.length > 0;
+    const ordered = [...liveConns, ...offlineConns];
+    return ordered.map((c) => {
+      const connected = isConnLive(c);
+      return {
+        value: c.id,
+        label: c.name,
+        badge: c.engine.toUpperCase(),
+        badgeTone: !connected ? 'muted' : c.environment === 'PROD' ? 'warn' : 'default',
+        group: showGroups ? (connected ? '已连接' : '未连接') : undefined,
+        muted: !connected,
+        icon: <NvMiniDb size={13} connected={connected} prod={c.environment === 'PROD'} />,
+      };
+    });
+  }, [connName, connectionState, connections, engine, tab.connId]);
+
+  const dbSelectOptions = useMemo<Array<SelectOption<string>>>(() => {
+    const userDbs = dbSelectorChoices.filter((db) => !isSystemDatabaseName(db));
+    const sysDbs = dbSelectorChoices.filter((db) => isSystemDatabaseName(db));
+    const showGroups = userDbs.length > 0 && sysDbs.length > 0;
+    const userGroupLabel = engine === 'postgres' ? '用户 Schema' : '用户数据库';
+    const sysGroupLabel = engine === 'postgres' ? '系统 Schema' : '系统数据库';
+    const ordered = [...userDbs, ...sysDbs];
+    return ordered.map((db) => {
+      const isSys = isSystemDatabaseName(db);
+      return {
+        value: db,
+        label: db,
+        badge: isSys ? 'SYS' : undefined,
+        badgeTone: isSys ? 'muted' : 'default',
+        group: showGroups ? (isSys ? sysGroupLabel : userGroupLabel) : undefined,
+        muted: isSys,
+        icon: (
+          <span className={isSys ? 'rv-db-sys-icon' : 'rv-db-green-icon'}>
+            <IconDatabase size={12} />
+          </span>
+        ),
+      };
+    });
+  }, [dbSelectorChoices, engine, isSystemDatabaseName]);
+
+  const isCurrentDbSystem = isSystemDatabaseName(currentDbSelectorValue);
+
   // Resolve whether current SQL result set supports Navicat-style quick inline editing
   const editTarget = useMemo(
     () => resolveEditableResultTarget(activeResultSql, displayedColumns, schemaSnapshot),
@@ -2584,7 +2675,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       <div className="rv-sql-toolbar rv-nv-bar-primary">
         <div className="rv-nv-bar-group">
           {/* Navicat Signature Emerald-Green Run Split Button */}
-          <div className="rv-nv-run-split">
+          <div ref={runMenuRef} className={`rv-nv-run-split ${showRunMenu ? 'is-open' : ''}`}>
             <button
               type="button"
               className="rv-nv-run-main"
@@ -2618,6 +2709,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               type="button"
               className={`rv-nv-run-caret ${showRunMenu ? 'is-open' : ''}`}
               disabled={isRunning || connectionState !== 'ready'}
+              aria-haspopup="menu"
+              aria-expanded={showRunMenu}
               onClick={() => {
                 setShowFormatMenu(false);
                 setShowTemplateMenu(false);
@@ -2629,9 +2722,10 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               <IconChevronDown size={11} />
             </button>
             {showRunMenu && (
-              <div className="rv-sql-format-menu" onMouseLeave={() => setShowRunMenu(false)}>
+              <div className="rv-sql-format-menu" role="menu">
                 <button
                   type="button"
+                  role="menuitem"
                   className="rv-sql-format-menu-item"
                   onClick={() => {
                     setShowRunMenu(false);
@@ -2643,6 +2737,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   className="rv-sql-format-menu-item"
                   onClick={() => {
                     setShowRunMenu(false);
@@ -2653,6 +2748,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   className="rv-sql-format-menu-item"
                   disabled={!selectedSql}
                   onClick={() => {
@@ -2702,35 +2798,20 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
           <span className="rv-sql-vsep" />
 
-          {/* Spacious Navicat Connection & Database Context Pickers (no cramped truncation) */}
+          {/* Unified Seamless Navicat Connection / Database Context Switcher */}
           <div className="rv-nv-ctx-group" title="切换当前查询使用的连接与数据库">
             <CustomSelect
               size="sm"
-              className="rv-nv-ctx-select mono"
-              menuMinWidth={232}
+              className="rv-nv-ctx-select is-conn mono"
+              menuMinWidth={248}
               searchable
+              searchPlaceholder="筛选连接…"
               ariaLabel="选择数据库连接"
               title={`当前连接：${connName ?? tab.connId} (${engine.toUpperCase()})`}
               leadingIcon={<NvMiniDb size={13} connected={connectionState === 'ready'} />}
               value={tab.connId}
               disabled={isRunning || txStatus.active || connections.length === 0}
-              options={
-                connections.length > 0
-                  ? connections.map((c) => ({
-                      value: c.id,
-                      label: c.name,
-                      badge: c.engine.toUpperCase(),
-                      icon: <NvMiniDb size={13} connected={c.state !== 'closed' && c.state !== 'degraded'} prod={c.environment === 'PROD'} />,
-                    }))
-                  : [
-                      {
-                        value: tab.connId,
-                        label: connName ?? tab.connId,
-                        badge: engine.toUpperCase(),
-                        icon: <NvMiniDb size={13} connected />,
-                      },
-                    ]
-              }
+              options={connectionSelectOptions}
               onChange={(nextId) => {
                 if (nextId && nextId !== tab.connId) {
                   onSelectConnection?.(nextId);
@@ -2743,8 +2824,9 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             <CustomSelect
               size="sm"
               className="rv-nv-ctx-select is-db mono"
-              menuMinWidth={204}
+              menuMinWidth={216}
               searchable
+              searchPlaceholder="筛选数据库…"
               ariaLabel="选择数据库或 Schema"
               title={
                 engine === 'postgres'
@@ -2752,6 +2834,11 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                   : engine === 'mysql'
                     ? '切换当前连接的数据库'
                     : 'SQLite 当前数据库'
+              }
+              leadingIcon={
+                <span className={isCurrentDbSystem ? 'rv-db-sys-icon' : 'rv-db-green-icon'}>
+                  <IconDatabase size={12} />
+                </span>
               }
               value={currentDbSelectorValue}
               disabled={
@@ -2761,26 +2848,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                 engine === 'sqlite' ||
                 dbSelectorChoices.length <= 1
               }
-              options={dbSelectorChoices.map((db) => {
-                const isSystemDb = [
-                  'information_schema',
-                  'performance_schema',
-                  'mysql',
-                  'sys',
-                  'pg_catalog',
-                ].includes(db.toLowerCase());
-                return {
-                  value: db,
-                  label: db,
-                  badge: isSystemDb ? 'SYS' : undefined,
-                  muted: isSystemDb,
-                  icon: (
-                    <span className={isSystemDb ? 'rv-db-sys-icon' : 'rv-db-green-icon'}>
-                      <IconDatabase size={12} />
-                    </span>
-                  ),
-                };
-              })}
+              options={dbSelectOptions}
               onChange={(nextVal) => {
                 if (!nextVal || nextVal === currentDbSelectorValue || !onSwitchDatabaseOrSchema) return;
                 setSwitchingCatalog(true);
@@ -2808,7 +2876,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         </div>
       </div>
 
-      {/* Navicat 17 Row 2: Slim Secondary Authoring & Utility Strip (30px, cool subtle surface) */}
+      {/* Navicat 17 Row 2: Slim Secondary Authoring & Utility Strip (28px, cool subtle surface) */}
       <div className="rv-sql-toolbar rv-nv-bar-secondary">
         <div className="rv-nv-bar-group">
           {onSaveQuery && (
@@ -2828,7 +2896,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
           <span className="rv-nv-vsep-sm" />
 
-          <div className="rv-nv-split-util">
+          <div ref={formatMenuRef} className={`rv-nv-split-util ${showFormatMenu ? 'is-open' : ''}`}>
             <button
               type="button"
               className="rv-nv-util-btn rv-nv-split-util-main"
@@ -2845,6 +2913,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             <button
               type="button"
               className={`rv-nv-split-util-caret ${showFormatMenu ? 'is-active' : ''}`}
+              aria-haspopup="menu"
+              aria-expanded={showFormatMenu}
               onClick={() => {
                 setShowRunMenu(false);
                 setShowTemplateMenu(false);
@@ -2856,7 +2926,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               <IconChevronDown size={11} />
             </button>
             {showFormatMenu && (
-              <div className="rv-sql-format-menu" onMouseLeave={() => setShowFormatMenu(false)}>
+              <div className="rv-sql-format-menu" role="menu">
                 {(
                   [
                     ['standard', '标准美化（多列自动换行）'],
@@ -2867,6 +2937,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                   <button
                     key={mode}
                     type="button"
+                    role="menuitem"
                     className="rv-sql-format-menu-item"
                     onClick={() => {
                       updateTabSql(tab.id, formatSqlScript(tab.sqlText, { mode, engine }));
@@ -2893,10 +2964,12 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
           <span className="rv-nv-vsep-sm" />
 
-          <div className="rv-sql-split-wrap">
+          <div ref={templateMenuRef} className="rv-sql-split-wrap">
             <button
               type="button"
               className={`rv-nv-util-btn ${showTemplateMenu ? 'is-active' : ''}`}
+              aria-haspopup="menu"
+              aria-expanded={showTemplateMenu}
               onClick={() => {
                 setShowRunMenu(false);
                 setShowFormatMenu(false);
@@ -2906,14 +2979,15 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             >
               <IconLayoutGrid size={12} />
               <span>SQL 模板</span>
-              <IconChevronDown size={11} />
+              <IconChevronDown size={11} className={`rv-nv-util-chevron ${showTemplateMenu ? 'is-open' : ''}`} />
             </button>
             {showTemplateMenu && (
-              <div className="rv-sql-format-menu" onMouseLeave={() => setShowTemplateMenu(false)}>
+              <div className="rv-sql-format-menu" role="menu">
                 {templateOptions.map((opt) => (
                   <button
                     key={opt.label}
                     type="button"
+                    role="menuitem"
                     className="rv-sql-format-menu-item"
                     onClick={() => {
                       updateTabSql(tab.id, opt.value);
@@ -2960,7 +3034,10 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               {warningCount > 0 && <span className="rv-diag-pill is-warn">{warningCount} 警告</span>}
             </span>
           ) : (
-            <span className="rv-nv-shortcut-hint mono">Ctrl+Enter 运行</span>
+            <span className="rv-nv-shortcut-hint">
+              <kbd className="rv-nv-kbd mono">Ctrl+Enter</kbd>
+              <span>运行</span>
+            </span>
           )}
         </div>
       </div>
@@ -3788,6 +3865,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           </div>
         ) : subTab === 'explain' ? (
           <ExplainPlanView
+            connId={tab.connId}
+            generation={generation}
             plan={explainPlan}
             sqlText={activeExplainEntry?.sql || tab.sqlText}
             elapsedMs={activeExplainEntry?.elapsedMs ?? null}
@@ -3804,6 +3883,14 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             onSelectStatement={setActiveExplainIdx}
             onRerunExplain={() => void handleRunExplain()}
             onAskAiOptimize={onOpenAiAssistant ? (prompt) => onOpenAiAssistant(prompt) : undefined}
+            onAppendSql={(suggestedSql) => {
+              const base = tab.sqlText.trimEnd();
+              const next = base
+                ? `${base}\n\n-- AI 执行计划优化建议\n${suggestedSql.trim()}\n`
+                : `${suggestedSql.trim()}\n`;
+              updateTabSql(tab.id, next);
+            }}
+            onOpenAiSettings={onOpenAiSettings}
           />
         ) : (
           <div className="rv-history-panel">

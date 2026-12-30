@@ -1,4 +1,7 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { AiAssistantPanel } from './AiAssistantPanel';
 import {
   buildContextualSuggestions,
   buildMultiTurnQuestion,
@@ -7,6 +10,38 @@ import {
 } from './chatUtils';
 
 describe('Docked Multi-Turn AI Assistant utilities', () => {
+  it('allows staging an index suggestion but keeps a blocked reply preview-only', () => {
+    const renderReply = (guardVerdict: 'writeRequiresUnlock' | 'dangerousBlocked', sql: string) =>
+      renderToStaticMarkup(createElement(AiAssistantPanel, {
+        connId: 'test', connName: 'test', generation: 1, availableTables: ['orders'],
+        canInsertIntoActiveEditor: true,
+        onChangeTurns: () => {}, onInsertIntoActiveEditor: () => {}, onInsertSqlNewTab: () => {},
+        turns: [{
+          id: 'plan', createdAt: 0, userPrompt: '优化', tableCount: 1, totalTableCount: 1,
+          attachedSql: true, attachedError: false, status: 'done',
+          response: {
+            guardVerdict, generatedSql: sql, explanation: '', guardWarnings: ['请核对目标表'],
+            providerUsed: 'localOffline',
+            promptAudit: {
+              provider: 'localOffline', schemaOnly: true, includedTables: ['orders'],
+              totalColumns: 2, redactedUserInput: false, endpointHost: 'local', promptPreview: '',
+            },
+          },
+        }],
+      }));
+    const index = renderReply('writeRequiresUnlock', 'CREATE INDEX i ON orders (user_id)');
+    expect(index).toContain('写操作 · 需核对');
+    expect(index).toContain('请核对目标表');
+    expect(index).toContain('插入到当前 SQL 编辑器');
+    expect(index).toContain('在新建 SQL 标签页中打开');
+
+    const blocked = renderReply('dangerousBlocked', 'DROP TABLE orders');
+    expect(blocked).toContain('已拦截');
+    expect(blocked).toContain('复制 SQL');
+    expect(blocked).not.toContain('插入到当前 SQL 编辑器');
+    expect(blocked).not.toContain('在新建 SQL 标签页中打开');
+  });
+
   it('returns plain prompt on first turn without editor context', () => {
     const q = buildMultiTurnQuestion({
       currentInput: '统计每个用户的订单总额',

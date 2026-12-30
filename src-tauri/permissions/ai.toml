@@ -39,3 +39,8 @@ commands.allow = ["ai_list_models"]
 identifier = "allow-ai-inline-complete"
 description = "Allow requesting Schema-Only inline SQL ghost-text completions with Rust SQL Guard checking"
 commands.allow = ["ai_inline_complete"]
+
+[[permission]]
+identifier = "allow-ai-explain-plan"
+description = "Allow interpreting SQL EXPLAIN plans via Schema-Only prompt allowlist with Rust SQL Guard checking"
+commands.allow = ["ai_explain_plan"]

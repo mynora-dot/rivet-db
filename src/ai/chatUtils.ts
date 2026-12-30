@@ -1,4 +1,16 @@
-import type { AiGenerateSqlResponseDto } from '../ipc/query_v1';
+import type { AiGenerateSqlResponseDto, AiSqlGuardVerdictDto } from '../ipc/query_v1';
+
+// Insertion only stages text. The console checks permissions on the final SQL.
+export function aiSqlGuardState(verdict?: AiSqlGuardVerdictDto) {
+  switch (verdict) {
+    case 'readOnlySafe':
+      return { label: '只读安全', tone: 'safe', canInsert: true };
+    case 'writeRequiresUnlock':
+      return { label: '写操作 · 需核对', tone: 'warn', canInsert: true };
+    default:
+      return { label: '已拦截 · 仅预览', tone: 'blocked', canInsert: false };
+  }
+}
 
 export interface AiChatTurn {
   id: string;
