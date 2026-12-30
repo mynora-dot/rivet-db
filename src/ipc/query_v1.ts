@@ -1,3 +1,4 @@
+import { confirmableWrite } from './writeConfirmation';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { CancelAck, TerminalStatus } from '../ipc';
 
@@ -810,7 +811,7 @@ export async function executeSqlWrite(
   request: SqlExecuteWriteRequest,
   mode: 'single' | 'script' = 'single',
 ): Promise<SqlExecuteWriteResponse> {
-  return invoke<SqlExecuteWriteResponse>('sql_execute_write', { request, mode });
+  return confirmableWrite<SqlExecuteWriteResponse>('sql_execute_write', request, mode);
 }
 
 export async function pingConnection(request: ConnectionLeaseRequest): Promise<PingInfoDto> {
@@ -1079,7 +1080,7 @@ export async function commitSqlTx(request: {
   generation: number;
   ownerId: string;
 }): Promise<SqlTxStatusDto> {
-  return invoke<SqlTxStatusDto>('sql_tx_commit', { request });
+  return confirmableWrite<SqlTxStatusDto>('sql_tx_commit', request);
 }
 
 export async function rollbackSqlTx(request: {

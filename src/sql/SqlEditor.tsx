@@ -64,6 +64,7 @@ import {
 } from './inlineGhostText';
 
 export interface SqlEditorHandle {
+  getRunRange: (scope: 'auto' | 'all' | 'current' | 'selection') => import('./lexical').SqlRunRange | null;
   openFindReplace: () => void;
   focus: () => void;
   getSelectedSql: () => string;
@@ -294,7 +295,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
 
       const docText = view.state.doc.toString();
       const cursorPos = sel.head;
-      const range = findCurrentStatementRange(docText, cursorPos);
+      const range = findCurrentStatementRange(docText, cursorPos, engineRef.current);
       const stmtFrom = range && cursorPos >= range.from && cursorPos <= range.to ? range.from : Math.max(0, docText.slice(0, cursorPos).lastIndexOf(';') + 1);
       const stmtTo = range && cursorPos >= range.from && cursorPos <= range.to ? range.to : docText.length;
 
@@ -337,6 +338,21 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
       focus: () => {
         viewRef.current?.focus();
       },
+      getRunRange: (scope) => {
+        const view = viewRef.current;
+        if (!view) return null;
+        const doc = view.state.doc.toString();
+        const sel = view.state.selection.main;
+        if (scope === 'current') {
+          const stmt = findCurrentStatementRange(doc, sel.head, engineRef.current);
+          return stmt && { doc, from: stmt.from, to: stmt.to };
+        }
+        if (scope === 'selection' || (scope === 'auto' && !sel.empty)) {
+          if (sel.empty || view.state.selection.ranges.length !== 1) return null;
+          return { doc, from: sel.from, to: sel.to };
+        }
+        return { doc, from: 0, to: doc.length };
+      },
       getSelectedSql: () => {
         const view = viewRef.current;
         if (!view) return '';
@@ -347,7 +363,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
       getCurrentStatement: () => {
         const view = viewRef.current;
         if (!view) return null;
-        return findCurrentStatementRange(view.state.doc.toString(), view.state.selection.main.head);
+        return findCurrentStatementRange(view.state.doc.toString(), view.state.selection.main.head, engineRef.current);
       },
       selectCurrentStatement: () => {
         const view = viewRef.current;
@@ -355,6 +371,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, SqlEditorProps>(
         const range = findCurrentStatementRange(
           view.state.doc.toString(),
           view.state.selection.main.head,
+          engineRef.current,
         );
         if (!range) return false;
         view.dispatch({

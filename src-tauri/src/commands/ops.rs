@@ -387,7 +387,7 @@ fn split_statements(sql: &str, engine: Option<EngineKind>, limit: usize) -> Vec<
         };
 
         if in_line_comment {
-            if b == b'\n' {
+            if b == b'\n' || (engine == Some(EngineKind::Postgres) && b == b'\r') {
                 in_line_comment = false;
             }
             i += 1;
@@ -449,7 +449,19 @@ fn split_statements(sql: &str, engine: Option<EngineKind>, limit: usize) -> Vec<
         }
 
         // Not inside any quote/comment
-        if b == b'-' && next == Some(b'-') {
+        if engine == Some(EngineKind::Mysql) && b == b'#' {
+            in_line_comment = true;
+            i += 1;
+            continue;
+        }
+        if b == b'-'
+            && next == Some(b'-')
+            && (engine != Some(EngineKind::Mysql)
+                || crate::security::sql_guard::dash_comment(
+                    SqlDialect::Mysql,
+                    bytes.get(i + 2).copied().map(char::from),
+                ))
+        {
             in_line_comment = true;
             i += 2;
             continue;

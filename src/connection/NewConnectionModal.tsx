@@ -125,7 +125,9 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
       ? String(initialConnection.port)
       : initialEngineSpec.defaultPort,
   );
-  const [database, setDatabase] = useState(initialConnection?.database ?? '');
+  const [database, setDatabase] = useState(
+    initialConnection ? initialConnection.database : initialEngineSpec.defaultDatabase,
+  );
   const [defaultSchema, setDefaultSchema] = useState(initialConnection?.defaultSchema ?? '');
   const [username, setUsername] = useState(initialConnection?.username ?? '');
   const [password, setPassword] = useState('');
@@ -266,6 +268,9 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
         setPort('');
         setActiveTab('general');
       }
+      if (!database.trim() || database.trim() === prevSpec.defaultDatabase) {
+        setDatabase(nextSpec.defaultDatabase);
+      }
     }
     if (advanceToConfig) {
       setStep1UriOpen(false);
@@ -297,7 +302,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
         setTlsMode('disable');
         setActiveTab('general');
       }
-      setDatabase(parsed.database);
+      setDatabase(parsed.database.trim() || parsedSpec.defaultDatabase);
 
       if (parsed.credentialInput?.provided) {
         setUriNotice('已解析 URI（出于安全策略，URI 中的密码未自动回填，请在密码框中单独输入）。');
@@ -361,13 +366,14 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
     setTestResult(null);
     setShowDiagDetail(false);
     const isNetwork = engineSpec.supportsNetwork;
+    const effectiveDatabase = database.trim() || engineSpec.defaultDatabase;
     try {
       const res = await testConnection({
         connId: isEdit || isDuplicate ? (initialConnection?.id ?? null) : null,
         engine,
         host: isNetwork ? host.trim() || null : null,
         port: isNetwork ? Number.parseInt(port, 10) || null : null,
-        database: database.trim(),
+        database: effectiveDatabase,
         defaultSchema: engineSpec.supportsSchema ? defaultSchema.trim() || null : null,
         username: isNetwork ? username.trim() || null : null,
         password: password || null,
@@ -395,15 +401,24 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    if (!database.trim()) {
+    const isNetwork = engineSpec.supportsNetwork;
+    const effectiveDatabase = database.trim() || engineSpec.defaultDatabase;
+    if (isNetwork && !host.trim()) {
       setActiveTab('general');
-      setError(engineSpec.supportsNetwork ? '请填写数据库名' : '请选择或输入 SQLite 文件路径');
+      setError('请填写主机地址');
+      return;
+    }
+    if (engineSpec.databaseRequired && !effectiveDatabase) {
+      setActiveTab('general');
+      setError('请选择或输入 SQLite 文件路径');
       return;
     }
 
     setSubmitting(true);
     const effectiveRo = environment === 'PROD' ? true : readOnly;
-    const isNetwork = engineSpec.supportsNetwork;
+    const defaultConnName = effectiveDatabase
+      ? `${engine}:${effectiveDatabase}`
+      : `${engine}:${host.trim() || '127.0.0.1'}`;
     const tlsPayload = isNetwork ? buildTlsPayload() : null;
     const sshPayload = isNetwork ? buildSshPayload() : null;
     const proxyPayload = isNetwork ? buildProxyPayload() : null;
@@ -413,14 +428,14 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
           ? await updateConnection({
               connId: initialConnection.id,
               generation: initialGeneration,
-              name: name.trim() || `${engine}:${database}`,
+              name: name.trim() || defaultConnName,
               engine,
               environment,
               groupName: groupName.trim() || null,
               favorite,
               host: isNetwork ? host.trim() || null : null,
               port: isNetwork ? Number.parseInt(port, 10) || null : null,
-              database: database.trim(),
+              database: effectiveDatabase,
               defaultSchema: engineSpec.supportsSchema ? defaultSchema.trim() || null : null,
               username: isNetwork ? username.trim() || null : null,
               password: password || null,
@@ -436,14 +451,14 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
               proxyPassword: proxyPassword || null,
             })
           : await createConnection({
-              name: name.trim() || `${engine}:${database}`,
+              name: name.trim() || defaultConnName,
               engine,
               environment,
               groupName: groupName.trim() || null,
               favorite,
               host: isNetwork ? host.trim() || null : null,
               port: isNetwork ? Number.parseInt(port, 10) || null : null,
-              database: database.trim(),
+              database: effectiveDatabase,
               defaultSchema: engineSpec.supportsSchema ? defaultSchema.trim() || null : null,
               username: isNetwork ? username.trim() || null : null,
               password: password || null,
@@ -962,7 +977,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                   {/* Database Name or SQLite File Path */}
                   <div className="rv-hrow">
                     <label className="rv-hlabel" htmlFor="rv-conn-database">
-                      {engineSpec.supportsNetwork ? '数据库名' : '文件路径'}
+                      {engineSpec.databaseLabel}
                     </label>
                     <div
                       className={`rv-hcontrol ${
@@ -978,13 +993,13 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                         value={database}
                         readOnly={isDefaultSqliteEdit}
                         onChange={(e) => setDatabase(e.target.value)}
-                        required
+                        required={engineSpec.databaseRequired}
                       />
                       {engineSpec.supportsNetwork ? (
                         <button
                           type="button"
                           className="rv-conn-btn rv-conn-btn-field rv-htrail-btn"
-                          disabled={testing || !host.trim() || !database.trim()}
+                          disabled={testing || !host.trim()}
                           onClick={() => void handleTestConnection()}
                           title="连接服务端并拉取数据库与 Schema 列表"
                         >
@@ -1612,7 +1627,11 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                 <button
                   type="button"
                   className="rv-conn-btn"
-                  disabled={testing || submitting || !database.trim()}
+                  disabled={
+                    testing ||
+                    submitting ||
+                    (engineSpec.supportsNetwork ? !host.trim() : !database.trim())
+                  }
                   onClick={() => void handleTestConnection()}
                 >
                   <IconRefresh size={12} className={testing ? 'rv-spin' : undefined} />

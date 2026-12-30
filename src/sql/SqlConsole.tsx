@@ -9,7 +9,6 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconCode,
-  IconCopy,
   IconCpu,
   IconDatabase,
   IconDownload,
@@ -87,6 +86,7 @@ import type { ConnectionState, ConnectionView } from '../store/connection';
 import { useWorkspaceStore, type TabView } from '../store/workspace';
 import { quoteSqlForCopy, redactSqlForHistory, type SqlQuoteCopyStyle } from './editor';
 import { buildReadOnlyExplainSql, parseNativeExplainResult } from './explain';
+import { completeWriteRange } from './lexical';
 import { formatSqlScript, type SqlFormatMode } from './formatter';
 import {
   bindSqlParameters,
@@ -369,6 +369,10 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     statementKind: string;
     message: string;
     inTransaction: boolean;
+    connId: string;
+    generation: number;
+    draft: string;
+    params: Record<string, SqlParamBinding>;
   } | null>(null);
   const [confirmInput, setConfirmInput] = useState('');
 
@@ -399,6 +403,19 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const [txBusy, setTxBusy] = useState(false);
   const [savepointInput, setSavepointInput] = useState('');
   const [showSavepointInput, setShowSavepointInput] = useState(false);
+
+  // A table-name confirmation cannot follow a draft across connections or edits.
+  const staleConfirmation = Boolean(dangerousConfirm && (
+    dangerousConfirm.connId !== tab.connId || dangerousConfirm.generation !== generation ||
+    dangerousConfirm.draft !== tab.sqlText || dangerousConfirm.params !== paramValues ||
+    dangerousConfirm.inTransaction !== txStatus.active || connectionState !== 'ready'
+  ));
+  useEffect(() => {
+    if (!staleConfirmation) return;
+    setDangerousConfirm(null);
+    setConfirmInput('');
+    toast.warn('SQL、参数或连接已变化，原确认已失效。');
+  }, [staleConfirmation]);
 
   // Direct query result export dialog state
   const [exportModalOpen, setExportModalOpen] = useState(false);
@@ -473,6 +490,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const setWriteNotice = useWorkspaceStore((s) => s.setWriteNotice);
   const setTabError = useWorkspaceStore((s) => s.setTabError);
   const recordHistory = useWorkspaceStore((s) => s.recordHistory);
+  const openTab = useWorkspaceStore((s) => s.openTab);
+  const markSqlReviewed = useWorkspaceStore((s) => s.markSqlReviewed);
   const storeHistory = useWorkspaceStore((s) => s.history);
   const activeTask = useWorkspaceStore((s) =>
     tab.activeTaskId ? s.tasks.byId[tab.activeTaskId] ?? null : null,
@@ -486,7 +505,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     activeTask?.status === 'Cancelling';
 
   // Detect named parameters in current SQL
-  const detectedParams = useMemo(() => extractSqlParameters(tab.sqlText), [tab.sqlText]);
+  const detectedParams = useMemo(() => extractSqlParameters(tab.sqlText, engine), [tab.sqlText, engine]);
 
   useEffect(() => {
     if (detectedParams.length === 0) return;
@@ -790,6 +809,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       confirmedTargetName?: string,
       mode: 'single' | 'script' | 'transaction' = txStatus.active ? 'transaction' : 'single',
     ) => {
+      if (tab.sqlReview) return;
       if (tab.writeNotice) { toast.warn(tab.writeNotice.message); return; }
       const inTx = mode === 'transaction';
       setWritingExec(true);
@@ -931,6 +951,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               statementKind,
               message: apiErr.message ?? '高危 SQL 需要输入目标表名二次确认',
               inTransaction: inTx,
+              connId: tab.connId, generation, draft: tab.sqlText, params: paramValues,
             });
             setConfirmInput('');
             return;
@@ -970,16 +991,28 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       tab.id,
       txStatus.active,
       tab.writeNotice,
+      tab.sqlText,
+      paramValues,
+      tab.sqlReview,
       setWriteNotice,
     ],
   );
 
   // Analyze the complete selection before routing any statement to a driver.
   const executeQuery = useCallback(
-    async (sqlOverride?: string, targetSubTab: 'results' | 'explain' = 'results') => {
-      const editorSelection =
-        sqlOverride === undefined ? editorRef.current?.getSelectedSql() ?? selectedSql : '';
-      const rawSql = sqlOverride ?? (editorSelection || tab.sqlText);
+    async (sqlOverride?: string, targetSubTab: 'results' | 'explain' = 'results',
+      scope: 'auto' | 'current' | 'selection' | 'all' = 'auto') => {
+      if (dangerousConfirm) return;
+      if (tab.sqlReview) {
+        toast.warn('请先核对并补全 SQL，当前草稿不能直接运行。');
+        return;
+      }
+      const range = sqlOverride === undefined ? editorRef.current?.getRunRange(scope) : null;
+      if (!range && sqlOverride === undefined && (scope !== 'all' || editorRef.current)) {
+        toast.warn('没有可运行的语句，请检查编辑器和选区。');
+        return;
+      }
+      const rawSql = range ? range.doc.slice(range.from, range.to) : sqlOverride ?? tab.sqlText;
       if (isRunning || !rawSql.trim()) return;
       if (isTauriRuntime && connectionState !== 'ready') {
         toast.warn(
@@ -994,10 +1027,10 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
       // Apply named parameter bindings if present in the target SQL
       let sql = rawSql;
-      const neededParams = extractSqlParameters(rawSql);
+      const neededParams = extractSqlParameters(rawSql, engine);
       if (neededParams.length > 0) {
         try {
-          sql = bindSqlParameters(rawSql, paramValues);
+          sql = bindSqlParameters(rawSql, paramValues, engine);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const now = new Date();
@@ -1066,6 +1099,22 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             toast.error(msg);
             persistHistoryEntry({ sql, status: 'blocked', rowsReturned: 0 });
             return;
+          }
+
+          if (analyzed.statements.some((stmt) => stmt.isWrite || stmt.isDdl)) {
+            // Overrides are read-only result refreshes, never a second entry point for DML.
+            if (sqlOverride !== undefined || (range && !completeWriteRange(range, engine, analyzed.statements.length))) {
+              const msg = '选区未覆盖完整写入语句。请选中整条 SQL（含全部条件）或运行当前语句。';
+              setTabError(tab.id, msg);
+              toast.warn(msg);
+              return;
+            }
+            const current = useWorkspaceStore.getState().tabs.tabs.find((t) => t.id === tab.id);
+            if (!current || current.connId !== tab.connId || current.sqlReview ||
+                current.sqlText !== tab.sqlText || (range && range.doc !== tab.sqlText.replace(/\r\n?/g, '\n'))) {
+              toast.warn('SQL 或连接已变化，请核对后重新运行。');
+              return;
+            }
           }
 
           if (txStatus.active) {
@@ -1292,7 +1341,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
           // Single statement classified by Rust SqlGuard
           const single = analyzed.statements[0];
           if (single && (single.isWrite || single.isDdl)) {
-            await runWriteSql(single.sql);
+            await runWriteSql(sql);
             return;
           }
         } catch (err) {
@@ -1326,7 +1375,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         }
       }
 
-      if (targetSubTab !== 'explain' && isLikelyWriteOrDdlSql(sql)) {
+      if (!isTauriRuntime && targetSubTab !== 'explain' && isLikelyWriteOrDdlSql(sql)) {
         await runWriteSql(sql);
         return;
       }
@@ -1603,6 +1652,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     [
       beginTaskStart,
       connectionState,
+      dangerousConfirm,
+      engine,
       endTaskStart,
       generation,
       handleStreamEvent,
@@ -1612,7 +1663,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       persistHistoryEntry,
       registerTask,
       runWriteSql,
-      selectedSql,
+      tab.sqlReview,
       setTabError,
       streamSingleStatement,
       tab.connId,
@@ -1848,6 +1899,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   }, [executeQuery, executeSignal, isRunning]);
 
   const handleRunExplain = async () => {
+    if (tab.sqlReview) { toast.warn('请先核对并补全 SQL。'); return; }
     const raw = (editorRef.current?.getSelectedSql() || selectedSql || tab.sqlText).trim();
     if (!raw || isRunning) return;
     if (isTauriRuntime && connectionState !== 'ready') {
@@ -1860,9 +1912,9 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     }
 
     let bound = raw;
-    if (extractSqlParameters(raw).length > 0) {
+    if (extractSqlParameters(raw, engine).length > 0) {
       try {
-        bound = bindSqlParameters(raw, paramValues);
+        bound = bindSqlParameters(raw, paramValues, engine);
       } catch (err) {
         toast.warn(err instanceof Error ? err.message : String(err));
         return;
@@ -2284,7 +2336,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
       const applyFormatMode = (mode: SqlFormatMode, label: string) => {
         const scope = editorRef.current?.formatSelectionOrAll((s) =>
-          formatSqlScript(s, { mode }),
+          formatSqlScript(s, { mode, engine }),
         );
         toast.info(scope === 'selection' ? `已对选中内容应用：${label}` : `已应用：${label}`);
       };
@@ -2299,7 +2351,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
             if (hasSelection) {
               void executeQuery();
             } else if (currentStmt?.text) {
-              void executeQuery(currentStmt.text);
+              void executeQuery(undefined, 'results', 'current');
             } else {
               void executeQuery();
             }
@@ -2513,6 +2565,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     },
     [
       connectionState,
+      engine,
       executeQuery,
       handleRunExplain,
       isRunning,
@@ -2582,7 +2635,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                   className="rv-sql-format-menu-item"
                   onClick={() => {
                     setShowRunMenu(false);
-                    void executeQuery(tab.sqlText);
+                    void executeQuery(undefined, 'results', 'all');
                   }}
                 >
                   <span>运行全部脚本</span>
@@ -2593,12 +2646,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                   className="rv-sql-format-menu-item"
                   onClick={() => {
                     setShowRunMenu(false);
-                    const stmt = editorRef.current?.getCurrentStatement()?.text;
-                    if (stmt) {
-                      void executeQuery(stmt);
-                    } else {
-                      void executeQuery();
-                    }
+                    void executeQuery(undefined, 'results', 'current');
                   }}
                 >
                   <span>运行当前语句</span>
@@ -2609,7 +2657,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                   disabled={!selectedSql}
                   onClick={() => {
                     setShowRunMenu(false);
-                    if (selectedSql) void executeQuery(selectedSql);
+                    void executeQuery(undefined, 'results', 'selection');
                   }}
                 >
                   <span>运行已选择的 SQL</span>
@@ -2785,7 +2833,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               type="button"
               className="rv-nv-util-btn rv-nv-split-util-main"
               onClick={() => {
-                updateTabSql(tab.id, formatSqlScript(tab.sqlText, { mode: 'standard' }));
+                updateTabSql(tab.id, formatSqlScript(tab.sqlText, { mode: 'standard', engine }));
                 setShowFormatMenu(false);
                 toast.info('已美化 SQL（保留数值、参数与字面量）');
               }}
@@ -2821,7 +2869,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                     type="button"
                     className="rv-sql-format-menu-item"
                     onClick={() => {
-                      updateTabSql(tab.id, formatSqlScript(tab.sqlText, { mode }));
+                      updateTabSql(tab.id, formatSqlScript(tab.sqlText, { mode, engine }));
                       setShowFormatMenu(false);
                       toast.info(`已应用：${label}`);
                     }}
@@ -3013,6 +3061,20 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
               <span>回滚</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {tab.sqlReview && (
+        <div className="rv-warn-banner" role="alert">
+          <IconAlertTriangle size={14} />
+          <span style={{ flex: 1 }}>
+            {tab.sqlReview === 'history'
+              ? '这是脱敏历史。请替换全部 ? 占位符，核对写入值及条件后再运行。'
+              : '此草稿可能被截断，已禁止运行。请对照原文补全 SQL，尤其是 WHERE 及末尾条件。'}
+          </span>
+          <button type="button" className="btn" disabled={!tab.sqlText.trim() ||
+            (tab.sqlReview === 'history' && tab.sqlText.includes('?'))}
+            onClick={() => markSqlReviewed(tab.id, tab.sqlText)}>已核对完整 SQL</button>
         </div>
       )}
 
@@ -3391,7 +3453,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
       )}
 
       {/* Dangerous SQL Confirmation Modal */}
-      {dangerousConfirm && (
+      {dangerousConfirm && !staleConfirmation && (
         <div className="rv-modal-backdrop" onClick={() => setDangerousConfirm(null)}>
           <div
             className="rv-modal"
@@ -3845,38 +3907,12 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
                           <button
                             type="button"
                             className="rv-icon-btn-xs"
-                            title="载入到编辑器"
-                            aria-label="载入到编辑器"
-                            onClick={() => {
-                              updateTabSql(tab.id, item.sqlRedacted);
-                              toast.info('已将历史 SQL 载入编辑器');
-                            }}
+                            title="作为脱敏模板在新标签打开，补全后才能运行"
+                            aria-label="打开脱敏 SQL 模板"
+                            onClick={() => openTab({ kind: 'sql', title: '历史 SQL', connId: tab.connId,
+                              sqlText: item.sqlRedacted, sqlReview: 'history' })}
                           >
                             <IconFileCode size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="rv-icon-btn-xs"
-                            title="复制 SQL"
-                            aria-label="复制 SQL"
-                            onClick={() => {
-                              void navigator.clipboard
-                                ?.writeText(item.sqlRedacted)
-                                .then(() => toast.success('已复制 SQL'))
-                                .catch(() => toast.warn('无法写入剪贴板'));
-                            }}
-                          >
-                            <IconCopy size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="rv-icon-btn-xs"
-                            title="重新执行此 SQL"
-                            aria-label="重新执行此 SQL"
-                            disabled={isRunning}
-                            onClick={() => void executeQuery(item.sqlRedacted)}
-                          >
-                            <IconPlay size={11} />
                           </button>
                         </div>
 

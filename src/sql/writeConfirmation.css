@@ -1,0 +1,23 @@
+.rv-row-confirm {
+  width: min(540px, 90vw);
+  margin: auto;
+  padding: 20px;
+  color: var(--text-primary);
+  background: var(--bg-panel, var(--bg-canvas));
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 16px 48px #0003;
+}
+.rv-row-confirm::backdrop { background: #11182766; }
+.rv-row-confirm h3 { margin: 0 0 12px; }
+.rv-row-confirm p { line-height: 1.6; margin: 8px 0; }
+.rv-row-confirm pre {
+  max-height: 30vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  padding: 10px;
+  background: var(--bg-canvas);
+  user-select: text;
+}
+.rv-row-confirm .rv-modal-footer { padding: 12px 0 0; }

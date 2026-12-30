@@ -9,6 +9,7 @@ fn main() {
         "query_v1_cancel",
         "sql_analyze",
         "sql_execute_write",
+        "sql_write_decide",
         "sql_tx_status",
         "sql_tx_begin",
         "sql_tx_commit",

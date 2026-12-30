@@ -14,6 +14,7 @@
     "allow-query-v1-cancel",
     "allow-sql-analyze",
     "allow-sql-execute-write",
+    "allow-sql-write-decide",
     "allow-sql-tx-status",
     "allow-sql-tx-begin",
     "allow-sql-tx-commit",

@@ -1,7 +1,11 @@
+import type { SqlEngineKind } from './completion';
+import { sqlRegionAt } from './lexical.ts';
+
 export type SqlFormatMode = 'standard' | 'expanded' | 'compact';
 
 export interface SqlFormatOptions {
   mode?: SqlFormatMode;
+  engine?: SqlEngineKind;
   indent?: string;
   keywordCase?: 'upper' | 'lower' | 'preserve';
 }
@@ -191,7 +195,7 @@ interface FormatToken {
   text: string;
 }
 
-function lexForFormat(sql: string): FormatToken[] {
+function lexForFormat(sql: string, engine: SqlEngineKind): FormatToken[] {
   const tokens: FormatToken[] = [];
   let i = 0;
   const len = sql.length;
@@ -207,72 +211,10 @@ function lexForFormat(sql: string): FormatToken[] {
       continue;
     }
 
-    // 2. Line comment (-- ...)
-    if (ch === '-' && sql[i + 1] === '-') {
-      const start = i;
-      while (i < len && sql[i] !== '\n') i += 1;
-      tokens.push({ kind: 'comment', text: sql.slice(start, i) });
-      continue;
-    }
-
-    // 3. Block comment (/* ... */)
-    if (ch === '/' && sql[i + 1] === '*') {
-      const start = i;
-      i += 2;
-      while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1;
-      i = Math.min(len, i + 2);
-      tokens.push({ kind: 'comment', text: sql.slice(start, i) });
-      continue;
-    }
-
-    // 4. Single-quoted string ('...')
-    if (ch === "'") {
-      const start = i;
-      i += 1;
-      while (i < len) {
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        if (sql[i] === '\\' && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        i += 1;
-      }
-      tokens.push({ kind: 'string', text: sql.slice(start, i) });
-      continue;
-    }
-
-    // 5. Quoted identifiers ("...", `...`, [...])
-    if (ch === '"' || ch === '`') {
-      const q = ch;
-      const start = i;
-      i += 1;
-      while (i < len) {
-        if (sql[i] === q) {
-          if (sql[i + 1] === q) {
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      tokens.push({ kind: 'ident', text: sql.slice(start, i) });
-      continue;
-    }
-    if (ch === '[') {
-      const start = i;
-      i += 1;
-      while (i < len && sql[i] !== ']') i += 1;
-      i = Math.min(len, i + 1);
-      tokens.push({ kind: 'ident', text: sql.slice(start, i) });
+    const region = sqlRegionAt(sql, i, engine);
+    if (region) {
+      tokens.push({ kind: region.kind, text: sql.slice(i, region.end) });
+      i = region.end;
       continue;
     }
 
@@ -294,19 +236,6 @@ function lexForFormat(sql: string): FormatToken[] {
         while (i < len && /[0-9]/.test(sql[i]!)) i += 1;
         tokens.push({ kind: 'param', text: sql.slice(start, i) });
         continue;
-      }
-      const nextDollar = sql.indexOf('$', i + 1);
-      if (nextDollar !== -1) {
-        const inner = sql.slice(i + 1, nextDollar);
-        if (inner.length === 0 || /^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) {
-          const tag = sql.slice(i, nextDollar + 1);
-          const endTag = sql.indexOf(tag, nextDollar + 1);
-          if (endTag !== -1) {
-            tokens.push({ kind: 'string', text: sql.slice(i, endTag + tag.length) });
-            i = endTag + tag.length;
-            continue;
-          }
-        }
       }
     }
 
@@ -425,9 +354,9 @@ function isUnarySignContext(prev: FormatToken | null): boolean {
  * Minifies SQL into a single clean statement per line while preserving strings,
  * quoted identifiers, numbers, operators, and comments safely.
  */
-export function minifySqlScript(raw: string): string {
+export function minifySqlScript(raw: string, engine: SqlEngineKind = 'postgres'): string {
   if (!raw.trim()) return raw;
-  const tokens = lexForFormat(raw);
+  const tokens = lexForFormat(raw, engine);
   const nonWs = tokens.filter((t) => t.kind !== 'ws');
   if (nonWs.length === 0) return raw.trim();
 
@@ -481,7 +410,7 @@ export function minifySqlScript(raw: string): string {
     }
     out.push(tok.text);
   }
-  return out.join('').replace(/[ \t]+\n/g, '\n').trim();
+  return checkedFormat(raw, out.join(''), nonWs, engine);
 }
 
 /**
@@ -494,13 +423,14 @@ export function minifySqlScript(raw: string): string {
 export function formatSqlScript(raw: string, options: SqlFormatOptions = {}): string {
   if (!raw.trim()) return raw;
   const mode = options.mode ?? 'standard';
+  const engine = options.engine ?? 'postgres';
   if (mode === 'compact') {
-    return minifySqlScript(raw);
+    return minifySqlScript(raw, engine);
   }
   const indent = options.indent ?? '  ';
   const keywordCase = options.keywordCase ?? 'upper';
 
-  const tokens = lexForFormat(raw);
+  const tokens = lexForFormat(raw, engine);
   const nonWs = tokens.filter((t) => t.kind !== 'ws');
   if (nonWs.length === 0) return raw.trim();
 
@@ -693,9 +623,18 @@ export function formatSqlScript(raw: string, options: SqlFormatOptions = {}): st
     i += 1;
   }
 
-  return out
-    .join('')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return checkedFormat(raw, out.join(''), nonWs, engine);
+}
+
+// Never merge executable tokens into comments or change whitespace inside literals.
+function checkedFormat(raw: string, formatted: string, before: FormatToken[], engine: SqlEngineKind) {
+  const text = formatted.trim();
+  const after = lexForFormat(text, engine).filter((t) => t.kind !== 'ws');
+  if (before.length !== after.length || before.some((t, i) => {
+    const next = after[i]!;
+    return next.kind !== t.kind || (t.kind === 'word'
+      ? next.text.toUpperCase() !== t.text.toUpperCase() : next.text !== t.text);
+  })) return raw;
+  // A selection ending in a line comment can own the newline before the next predicate.
+  return raw.slice(0, raw.length - raw.trimStart().length) + text + raw.slice(raw.trimEnd().length);
 }

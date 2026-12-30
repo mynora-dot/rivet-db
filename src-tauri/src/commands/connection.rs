@@ -472,6 +472,36 @@ pub async fn connection_pick_file(request: PickFileRequest) -> Result<PickFileRe
 }
 
 /// Core testable connection diagnostics flow (does NOT mutate `rivet_meta.db` or `ConnectionRegistry`).
+/// Normalizes the `database` parameter according to engine protocol semantics:
+/// - SQLite requires a non-empty file path (or `:memory:`).
+/// - PostgreSQL defaults an empty initial database to `"postgres"` (matching Navicat).
+/// - MySQL permits an empty database string to connect at the server/instance level.
+pub(crate) fn normalize_connection_database(
+    engine: EngineKind,
+    raw: &str,
+) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    match engine {
+        EngineKind::Sqlite => {
+            if trimmed.is_empty() {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "SQLite file path must not be empty",
+                ));
+            }
+            Ok(trimmed.to_string())
+        }
+        EngineKind::Postgres => {
+            if trimmed.is_empty() {
+                Ok("postgres".to_string())
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+        EngineKind::Mysql => Ok(trimmed.to_string()),
+    }
+}
+
 pub async fn test_connection_with_stores(
     meta: &MetaStore,
     credentials: &dyn CredentialStore,
@@ -479,7 +509,6 @@ pub async fn test_connection_with_stores(
 ) -> Result<ConnectionTestResult, ApiError> {
     let total_t0 = Instant::now();
     let mut steps: Vec<DiagnosticStep> = Vec::new();
-    let database = request.database.trim().to_string();
     let default_schema = normalize_opt_str(request.default_schema);
     let tls = resolve_tls(request.tls, request.use_tls);
     let ssh = request.ssh.unwrap_or_default();
@@ -487,13 +516,8 @@ pub async fn test_connection_with_stores(
 
     // Step 1: Configuration validation
     let val_t0 = Instant::now();
-    let validate_res = (|| -> Result<(), ApiError> {
-        if database.is_empty() {
-            return Err(ApiError::new(
-                ErrorCode::InvalidRequest,
-                "database name or SQLite file path must not be empty",
-            ));
-        }
+    let validate_res = (|| -> Result<String, ApiError> {
+        let database = normalize_connection_database(request.engine, &request.database)?;
         if matches!(request.engine, EngineKind::Postgres | EngineKind::Mysql)
             && request.host.as_deref().is_none_or(|h| h.trim().is_empty())
         {
@@ -508,26 +532,29 @@ pub async fn test_connection_with_stores(
         tls.validate()?;
         ssh.validate()?;
         proxy.validate()?;
-        Ok(())
+        Ok(database)
     })();
-    if let Err(err) = validate_res {
-        let diag = classify_connection_error("validate", &err.message, request.engine);
-        steps.push(DiagnosticStep {
-            stage: "validate".into(),
-            ok: false,
-            latency_ms: val_t0.elapsed().as_millis() as u64,
-            message: diag.summary.clone(),
-        });
-        return Ok(ConnectionTestResult {
-            ok: false,
-            latency_ms: total_t0.elapsed().as_millis() as u64,
-            server_version: None,
-            databases: Vec::new(),
-            schemas: Vec::new(),
-            steps,
-            diagnostic: Some(diag),
-        });
-    }
+    let database = match validate_res {
+        Ok(db) => db,
+        Err(err) => {
+            let diag = classify_connection_error("validate", &err.message, request.engine);
+            steps.push(DiagnosticStep {
+                stage: "validate".into(),
+                ok: false,
+                latency_ms: val_t0.elapsed().as_millis() as u64,
+                message: diag.summary.clone(),
+            });
+            return Ok(ConnectionTestResult {
+                ok: false,
+                latency_ms: total_t0.elapsed().as_millis() as u64,
+                server_version: None,
+                databases: Vec::new(),
+                schemas: Vec::new(),
+                steps,
+                diagnostic: Some(diag),
+            });
+        }
+    };
     steps.push(DiagnosticStep {
         stage: "validate".into(),
         ok: true,
@@ -717,11 +744,19 @@ pub async fn create_connection_with_stores(
     request: CreateConnectionRequest,
 ) -> Result<ConnectionSummary, ApiError> {
     let name = request.name.trim().to_string();
-    let database = request.database.trim().to_string();
-    if name.is_empty() || database.is_empty() {
+    if name.is_empty() {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
-            "connection name and database must not be empty",
+            "connection name must not be empty",
+        ));
+    }
+    let database = normalize_connection_database(request.engine, &request.database)?;
+    if matches!(request.engine, EngineKind::Postgres | EngineKind::Mysql)
+        && request.host.as_deref().is_none_or(|h| h.trim().is_empty())
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "host is required for PostgreSQL/MySQL connections",
         ));
     }
 
@@ -1022,11 +1057,19 @@ pub async fn update_connection_with_stores(
     request: UpdateConnectionRequest,
 ) -> Result<ConnectionSummary, ApiError> {
     let name = request.name.trim().to_string();
-    let database = request.database.trim().to_string();
-    if name.is_empty() || database.is_empty() {
+    if name.is_empty() {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
-            "connection name and database must not be empty",
+            "connection name must not be empty",
+        ));
+    }
+    let database = normalize_connection_database(request.engine, &request.database)?;
+    if matches!(request.engine, EngineKind::Postgres | EngineKind::Mysql)
+        && request.host.as_deref().is_none_or(|h| h.trim().is_empty())
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "host is required for PostgreSQL/MySQL connections",
         ));
     }
 
@@ -1932,4 +1975,51 @@ pub fn conn_relock_prod(
     validate_relational_or_redis_lease(registry.as_ref(), Some(redis_reg.as_ref()), &lease)?;
     capabilities.revoke(&request.conn_id, lease.generation);
     Ok(())
+}
+
+#[cfg(test)]
+mod database_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn mysql_allows_empty_database_for_server_level_connections() {
+        assert_eq!(
+            normalize_connection_database(EngineKind::Mysql, "").unwrap(),
+            ""
+        );
+        assert_eq!(
+            normalize_connection_database(EngineKind::Mysql, "   ").unwrap(),
+            ""
+        );
+        assert_eq!(
+            normalize_connection_database(EngineKind::Mysql, " rivet_test ").unwrap(),
+            "rivet_test"
+        );
+    }
+
+    #[test]
+    fn postgres_defaults_empty_database_to_postgres() {
+        assert_eq!(
+            normalize_connection_database(EngineKind::Postgres, "").unwrap(),
+            "postgres"
+        );
+        assert_eq!(
+            normalize_connection_database(EngineKind::Postgres, "   ").unwrap(),
+            "postgres"
+        );
+        assert_eq!(
+            normalize_connection_database(EngineKind::Postgres, " orders ").unwrap(),
+            "orders"
+        );
+    }
+
+    #[test]
+    fn sqlite_still_requires_non_empty_file_path() {
+        let err = normalize_connection_database(EngineKind::Sqlite, "  ").unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            normalize_connection_database(EngineKind::Sqlite, " /tmp/app.db ").unwrap(),
+            "/tmp/app.db"
+        );
+    }
 }

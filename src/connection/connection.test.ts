@@ -184,16 +184,25 @@ describe('Database Engine Registry & URI Builder', () => {
 
     const pg = getEngineSpec('postgres');
     expect(pg.defaultPort).toBe('5432');
+    expect(pg.defaultDatabase).toBe('postgres');
+    expect(pg.databaseRequired).toBe(false);
+    expect(pg.databaseLabel).toBe('初始数据库');
     expect(pg.supportsNetwork).toBe(true);
     expect(pg.supportsSchema).toBe(true);
 
     const mysql = getEngineSpec('mysql');
     expect(mysql.defaultPort).toBe('3306');
+    expect(mysql.defaultDatabase).toBe('');
+    expect(mysql.databaseRequired).toBe(false);
+    expect(mysql.databaseLabel).toBe('默认数据库');
     expect(mysql.supportsNetwork).toBe(true);
     expect(mysql.supportsSchema).toBe(false);
 
     const sqlite = getEngineSpec('sqlite');
     expect(sqlite.defaultPort).toBe('');
+    expect(sqlite.defaultDatabase).toBe('');
+    expect(sqlite.databaseRequired).toBe(true);
+    expect(sqlite.databaseLabel).toBe('文件路径');
     expect(sqlite.supportsNetwork).toBe(false);
     expect(sqlite.supportsSchema).toBe(false);
   });
@@ -227,6 +236,17 @@ describe('Database Engine Registry & URI Builder', () => {
         tlsMode: 'disable',
       }),
     ).toBe('mysql://root@127.0.0.1:3306/shop');
+
+    expect(
+      buildConnectionUri({
+        engine: 'mysql',
+        host: '198.51.100.2',
+        port: '33306',
+        database: '',
+        username: 'root',
+        tlsMode: 'disable',
+      }),
+    ).toBe('mysql://root@198.51.100.2:33306');
 
     expect(
       buildConnectionUri({

@@ -97,6 +97,10 @@ fn default_prod_unlock_ttl() -> u64 {
     MAX_CAPABILITY_TTL.as_secs()
 }
 
+pub const fn default_sql_write_confirm_rows() -> u64 {
+    100
+}
+
 fn default_audit_retention_days() -> u32 {
     30
 }
@@ -149,6 +153,8 @@ pub struct AppSettings {
     pub audit_retention_days: u32,
     #[serde(default = "default_true")]
     pub confirm_dangerous_sql: bool,
+    #[serde(default = "default_sql_write_confirm_rows")]
+    pub sql_write_confirm_rows: u64,
 
     // Updates (ShipHub)
     #[serde(default = "default_true")]
@@ -181,6 +187,7 @@ impl Default for AppSettings {
             prod_unlock_default_ttl_seconds: default_prod_unlock_ttl(),
             audit_retention_days: default_audit_retention_days(),
             confirm_dangerous_sql: true,
+            sql_write_confirm_rows: default_sql_write_confirm_rows(),
             update_auto_check: true,
             update_channel: UpdateChannel::Stable,
             update_server_url: default_shiphub_server_url(),
@@ -308,6 +315,7 @@ impl AppSettings {
         let max_ttl = MAX_CAPABILITY_TTL.as_secs();
         self.prod_unlock_default_ttl_seconds =
             self.prod_unlock_default_ttl_seconds.clamp(60, max_ttl);
+        self.sql_write_confirm_rows = self.sql_write_confirm_rows.clamp(1, 10000);
         self.audit_retention_days = self.audit_retention_days.clamp(7, 365);
 
         self.update_server_url = validate_shiphub_server_url(&self.update_server_url)?;

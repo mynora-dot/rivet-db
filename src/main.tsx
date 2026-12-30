@@ -88,9 +88,11 @@ import {
 } from './explorer/ObjectsBrowserPane';
 import {
   buildDropObjectSql,
+  collapseOtherSchemasForConnection,
   filterSchemaBucket,
   groupSnapshotBySchema,
   patchSingleObjectInSnapshot,
+  shouldDefaultCollapseSchema,
   type ObjectCategoryKey,
 } from './explorer/objectTree';
 import { ErDiagram } from './er/ErDiagram';
@@ -181,6 +183,7 @@ import { SchemaDesigner } from './schema/SchemaDesigner';
 import { extractDdlFailureRecovery, type DdlFailureRecoveryInfo } from './schema/types';
 import { SchemaDiffView } from './schema/SchemaDiffView';
 import { SqlConsole } from './sql/SqlConsole';
+import { WriteConfirmation } from './sql/WriteConfirmation';
 import { groupSavedQueries } from './sql/savedQueries';
 import { resolveShortcutAction } from './sql/shortcuts';
 import {
@@ -2411,6 +2414,7 @@ function App() {
     edge: 'before' | 'after';
   } | null>(null);
   const tabsHydratedRef = useRef<boolean>(!isTauriRuntime);
+  const snapshotFailed = useRef(false);
   const transferTaskId = useRef('');
   const transferSessionIdRef = useRef(0);
   const transferStageSeqRef = useRef(0);
@@ -2664,7 +2668,11 @@ function App() {
       });
       try {
         const snap = await fetchSchemaSnapshot({ connId, generation: gen });
-        setSchemasByConnId((prev) => ({ ...prev, [connId]: snap }));
+        setSchemasByConnId((prev) => {
+          const cur = prev[connId];
+          if (cur && cur.generation > snap.generation) return prev;
+          return { ...prev, [connId]: snap };
+        });
         if (!silent) toast.success(`已刷新结构（${snap.tables.length} 张表）`);
       } catch (err) {
         const errText = formatIpcError(err);
@@ -2882,14 +2890,19 @@ function App() {
     try {
       const snap = buildPersistedWorkspaceSnapshot(tabs, activeTab?.id ?? null);
       window.localStorage.setItem(WORKSPACE_TABS_STORAGE_KEY, JSON.stringify(snap));
+      snapshotFailed.current = false;
     } catch {
-      // Ignore quota / restricted storage environments
+      // Never restore stale SQL after a failed save.
+      try { window.localStorage.removeItem(WORKSPACE_TABS_STORAGE_KEY); } catch { /* unavailable */ }
+      if (!snapshotFailed.current) toast.warn('无法完整保存标签页，请在退出前将 SQL 另存为查询。');
+      snapshotFailed.current = true;
     }
   }, [activeTab?.id, tabs]);
 
   // Global shortcut dispatcher strictly routed through ShortcutScope resolver
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog.rv-row-confirm[open]')) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName ?? '';
       const isSqlEditorFocused = target?.dataset?.rivetSqlEditor === 'true';
@@ -3191,6 +3204,50 @@ function App() {
     ],
   );
 
+  const handleSelectMysqlDatabase = useCallback(
+    async (conn: ConnectionView, connGen: number, targetDb: string): Promise<boolean> => {
+      const nextDb = targetDb.trim();
+      if (!nextDb || conn.engine !== 'mysql') return false;
+      try {
+        const updated = await updateConnection({
+          connId: conn.id,
+          generation: connGen,
+          name: conn.name,
+          engine: conn.engine,
+          environment: conn.environment,
+          groupName: conn.groupName ?? null,
+          favorite: Boolean(conn.favorite),
+          sortOrder: conn.sortOrder,
+          host: conn.host ?? null,
+          port: conn.port ?? null,
+          database: nextDb,
+          defaultSchema: conn.defaultSchema ?? null,
+          username: conn.username ?? null,
+          readOnly: conn.readOnly,
+          useTls: Boolean(conn.useTls || conn.tls?.enabled),
+          tls: conn.tls ?? null,
+          ssh: conn.ssh ?? null,
+          proxy: conn.proxy ?? null,
+        });
+        if (updated.generation > connGen) {
+          await bumpConnectionGeneration(conn.id, 'selected MySQL database from explorer');
+        }
+        const view = connectionSummaryToView(updated);
+        registerConnection(view, updated.generation);
+        setCollapsedSchemas((prev) =>
+          collapseOtherSchemasForConnection(prev, view.id, view.database),
+        );
+        toast.success(`已切换「${view.name}」当前数据库为 ${view.database}`);
+        void refreshSchemaForConn(view.id, updated.generation, true);
+        return true;
+      } catch (err) {
+        toast.error(`切换数据库失败: ${formatIpcError(err)}`);
+        return false;
+      }
+    },
+    [bumpConnectionGeneration, refreshSchemaForConn, registerConnection],
+  );
+
   const handleOpenSwitchCatalog = useCallback(async (conn: ConnectionView, connGen: number) => {
     try {
       const catalog = await discoverConnectionCatalog({ connId: conn.id, generation: connGen });
@@ -3234,6 +3291,11 @@ function App() {
       await bumpConnectionGeneration(conn.id, 'switched database/schema');
       const view = connectionSummaryToView(updated);
       registerConnection(view, updated.generation);
+      if (view.engine === 'mysql' && view.database.trim()) {
+        setCollapsedSchemas((prev) =>
+          collapseOtherSchemasForConnection(prev, view.id, view.database),
+        );
+      }
       setSwitchCatalogTarget(null);
       toast.success(
         `已切换「${view.name}」至 ${view.database}${view.defaultSchema ? ` · ${view.defaultSchema}` : ''}`,
@@ -3313,7 +3375,9 @@ function App() {
         res: import('./ipc/query_v1').SchemaObjectListResponseDto,
       ) => {
         setSchemasByConnId((prev) => {
-          const base = prev[conn.id] ?? {
+          const existing = prev[conn.id];
+          if (existing && existing.generation > connGen) return prev;
+          const base = existing ?? {
             connId: conn.id,
             generation: connGen,
             schemaHash: '',
@@ -3904,7 +3968,7 @@ function App() {
               <span className={`rv-env-dot ${envClass}`} />
               <span
                 className="rv-nv-conn-pill-name rv-truncate"
-                title={`${activeConn.name} · ${activeConn.database}`}
+                title={`${activeConn.name}${activeConn.database ? ` · ${activeConn.database}` : ' · 实例级连接'}`}
               >
                 {activeConn.name}
               </span>
@@ -4145,10 +4209,13 @@ function App() {
                     !q ||
                     conn.name.toLowerCase().includes(q) ||
                     (conn.groupName?.toLowerCase().includes(q) ?? false);
+                  const schemaMatches = (snap?.schemas ?? []).some((s) =>
+                    s.toLowerCase().includes(q),
+                  );
                   const connTables = (snap?.tables ?? []).filter(
                     (t) => connMatches || t.name.toLowerCase().includes(q),
                   );
-                  if (!connMatches && connTables.length === 0) return null;
+                  if (!connMatches && !schemaMatches && connTables.length === 0) return null;
                   const connState: ConnectionState =
                     conn.state ?? (isTauriRuntime ? 'closed' : 'ready');
                   const isConnecting =
@@ -4351,7 +4418,7 @@ function App() {
                           title={
                             isClosed
                               ? `${conn.name} · 未连接（双击或右键打开连接）`
-                              : `${conn.name} · ${conn.database}${conn.defaultSchema ? ` (${conn.defaultSchema})` : ''}`
+                              : `${conn.name}${conn.database ? ` · ${conn.database}` : ' · 实例级连接'}${conn.defaultSchema ? ` (${conn.defaultSchema})` : ''}`
                           }
                         >
                           {conn.name}
@@ -4543,7 +4610,47 @@ function App() {
 
                           return filteredBuckets.map((bucket) => {
                             const schemaKey = `${conn.id}:${bucket.schema}`;
-                            const isSchemaCollapsed = Boolean(collapsedSchemas[schemaKey]) && !q;
+                            const isActiveMysqlDb =
+                              conn.engine === 'mysql' &&
+                              conn.database.trim() === bucket.schema;
+                            const defaultCollapsed = shouldDefaultCollapseSchema(
+                              conn.engine,
+                              conn.database,
+                              bucket.schema,
+                              filteredBuckets.length,
+                            );
+                            const isSchemaCollapsed =
+                              (collapsedSchemas[schemaKey] ?? defaultCollapsed) && !q;
+                            const openTableWithDbEnsure = (tblName: string, kind: 'grid' | 'schema') => {
+                              const doOpen = () =>
+                                kind === 'grid'
+                                  ? openTab({
+                                      kind: 'grid',
+                                      title: tblName,
+                                      connId: conn.id,
+                                      tableName: tblName,
+                                    })
+                                  : openTab({
+                                      kind: 'schema',
+                                      schemaMode: 'alter',
+                                      title: `结构 · ${tblName}`,
+                                      connId: conn.id,
+                                      tableName: tblName,
+                                    });
+                              if (
+                                isTauriRuntime &&
+                                conn.engine === 'mysql' &&
+                                conn.database.trim() !== bucket.schema
+                              ) {
+                                void handleSelectMysqlDatabase(conn, connGen, bucket.schema).then(
+                                  (ok) => {
+                                    if (ok) doOpen();
+                                  },
+                                );
+                                return;
+                              }
+                              doOpen();
+                            };
                             const isCatOpen = (cat: ObjectCategoryKey) => {
                               const k = `${schemaKey}:${cat}`;
                               if (q) return true;
@@ -4623,13 +4730,38 @@ function App() {
                               <div key={schemaKey}>
                                 <button
                                   type="button"
-                                  className="rv-tree-db-row rv-tree-schema-btn"
-                                  onClick={() =>
+                                  className={`rv-tree-db-row rv-tree-schema-btn ${isActiveMysqlDb ? 'is-active' : ''}`}
+                                  onClick={() => {
+                                    selectConnection(conn.id);
+                                    const nextCollapsed = !isSchemaCollapsed;
                                     setCollapsedSchemas((prev) => ({
                                       ...prev,
-                                      [schemaKey]: !prev[schemaKey],
-                                    }))
-                                  }
+                                      [schemaKey]: nextCollapsed,
+                                    }));
+                                    if (
+                                      !nextCollapsed &&
+                                      isTauriRuntime &&
+                                      conn.engine === 'mysql' &&
+                                      bucket.tables.length === 0
+                                    ) {
+                                      void handleRefreshCategory(
+                                        conn,
+                                        connGen,
+                                        bucket.schema,
+                                        'tables',
+                                        false,
+                                      );
+                                    }
+                                  }}
+                                  onDoubleClick={() => {
+                                    if (
+                                      isTauriRuntime &&
+                                      conn.engine === 'mysql' &&
+                                      conn.database.trim() !== bucket.schema
+                                    ) {
+                                      void handleSelectMysqlDatabase(conn, connGen, bucket.schema);
+                                    }
+                                  }}
                                   onContextMenu={(e) => {
                                     e.preventDefault();
                                     e.stopPropagation();
@@ -4637,6 +4769,21 @@ function App() {
                                       x: e.clientX,
                                       y: e.clientY,
                                       items: [
+                                        ...(conn.engine === 'mysql' &&
+                                        conn.database.trim() !== bucket.schema
+                                          ? [
+                                              {
+                                                id: 'db-activate-mysql',
+                                                label: `设为当前数据库 (${bucket.schema})`,
+                                                onSelect: () =>
+                                                  void handleSelectMysqlDatabase(
+                                                    conn,
+                                                    connGen,
+                                                    bucket.schema,
+                                                  ),
+                                              },
+                                            ]
+                                          : []),
                                         ...(conn.engine !== 'sqlite'
                                           ? [
                                               {
@@ -4899,14 +5046,7 @@ function App() {
                                               <div
                                                 key={`${conn.id}-${bucket.schema}-tbl-${tbl.name}`}
                                                 className={`rv-tree-table-row ${isActiveTbl ? 'is-active' : ''}`}
-                                                onClick={() =>
-                                                  openTab({
-                                                    kind: 'grid',
-                                                    title: tbl.name,
-                                                    connId: conn.id,
-                                                    tableName: tbl.name,
-                                                  })
-                                                }
+                                                onClick={() => openTableWithDbEnsure(tbl.name, 'grid')}
                                                 onContextMenu={(e) => {
                                                   e.preventDefault();
                                                   e.stopPropagation();
@@ -4917,14 +5057,12 @@ function App() {
                                                       {
                                                         id: 'tbl-open',
                                                         label: '打开表',
-                                                        onSelect: () =>
-                                                          openTab({ kind: 'grid', title: tbl.name, connId: conn.id, tableName: tbl.name }),
+                                                        onSelect: () => openTableWithDbEnsure(tbl.name, 'grid'),
                                                       },
                                                       {
                                                         id: 'tbl-design',
                                                         label: '设计表',
-                                                        onSelect: () =>
-                                                          openTab({ kind: 'schema', schemaMode: 'alter', title: `结构 · ${tbl.name}`, connId: conn.id, tableName: tbl.name }),
+                                                        onSelect: () => openTableWithDbEnsure(tbl.name, 'schema'),
                                                       },
                                                       {
                                                         id: 'tbl-new',
@@ -5636,6 +5774,7 @@ function App() {
                           title: '历史 SQL',
                           connId: item.connId,
                           sqlText: item.sqlRedacted,
+                          sqlReview: 'history',
                         })
                       }
                     >
@@ -5901,6 +6040,7 @@ function App() {
                                           connId: tab.connId,
                                           tableName: tab.tableName,
                                           sqlText: tab.sqlText,
+                                          sqlReview: tab.sqlReview,
                                         });
                                       },
                                     },
@@ -6321,6 +6461,11 @@ function App() {
                     }
                     const view = connectionSummaryToView(updated);
                     registerConnection(view, updated.generation);
+                    if (view.engine === 'mysql' && view.database.trim()) {
+                      setCollapsedSchemas((prev) =>
+                        collapseOtherSchemasForConnection(prev, view.id, view.database),
+                      );
+                    }
                     toast.success(
                       activeConn.engine === 'postgres'
                         ? `已切换 Schema 为 ${nextValue}`
@@ -6332,6 +6477,10 @@ function App() {
                   }
                 }}
                 onSaveQuery={async (title, sqlText, saveAsNew) => {
+                  if (activeTab.sqlReview) {
+                    toast.warn('请先核对 SQL 完整性，再保存查询。');
+                    return;
+                  }
                   try {
                     const targetId = saveAsNew ? undefined : activeTab.savedQueryId;
                     const saved = await saveNamedQuery({
@@ -7604,6 +7753,7 @@ function App() {
         />
       )}
 
+      <WriteConfirmation />
       <ToastContainer />
     </div>
   );

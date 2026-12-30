@@ -230,11 +230,13 @@ export interface PersistedTabSpec {
   schemaMode?: 'create' | 'alter';
   objectMeta?: TabObjectMeta;
   sqlText?: string;
+  sqlLength?: number;
+  sqlReview?: TabView['sqlReview'];
   savedQueryId?: string;
 }
 
 export interface PersistedWorkspaceSnapshot {
-  version: 1;
+  version: 2;
   activeIndex: number;
   tabs: PersistedTabSpec[];
 }
@@ -272,15 +274,16 @@ export function buildPersistedWorkspaceSnapshot(
       tableName: tab.tableName,
       schemaMode: tab.schemaMode,
       objectMeta: tab.objectMeta,
-      // Keep reasonable SQL buffer size only for SQL tabs
-      sqlText: tab.kind === 'sql' ? tab.sqlText.slice(0, 32_768) : undefined,
+      sqlText: tab.kind === 'sql' ? tab.sqlText : undefined,
+      sqlLength: tab.kind === 'sql' ? tab.sqlText.length : undefined,
+      sqlReview: tab.sqlReview,
       savedQueryId: tab.savedQueryId,
     });
     if (specs.length >= 20) break;
   }
 
   return {
-    version: 1,
+    version: 2,
     activeIndex: specs.length > 0 ? Math.min(activeIndex, specs.length - 1) : 0,
     tabs: specs,
   };
@@ -292,8 +295,8 @@ export function parsePersistedWorkspaceSnapshot(
 ): PersistedWorkspaceSnapshot | null {
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as Partial<PersistedWorkspaceSnapshot>;
-    if (parsed.version !== 1 || !Array.isArray(parsed.tabs)) return null;
+    const parsed = JSON.parse(raw) as Partial<Omit<PersistedWorkspaceSnapshot, 'version'>> & { version?: number };
+    if ((parsed.version !== 1 && parsed.version !== 2) || !Array.isArray(parsed.tabs)) return null;
     const validTabs = parsed.tabs
       .filter(
         (t): t is PersistedTabSpec =>
@@ -303,7 +306,16 @@ export function parsePersistedWorkspaceSnapshot(
           PERSISTABLE_KINDS.has(t.kind as TabKind) &&
           (knownConnIds.size === 0 || knownConnIds.has(t.connId)),
       )
-      .slice(0, 20);
+      .slice(0, 20)
+      .map((tab): PersistedTabSpec => {
+        if (tab.kind !== 'sql') return tab;
+        const sqlText = typeof tab.sqlText === 'string' ? tab.sqlText : '';
+        // v1 stored only a prefix. Exactly-at-limit drafts are ambiguous too.
+        const incomplete = typeof tab.sqlText !== 'string' || (parsed.version === 1
+          ? sqlText.length >= 32_768 : tab.sqlLength !== sqlText.length);
+        return { ...tab, sqlText, sqlLength: sqlText.length,
+          sqlReview: incomplete ? 'incomplete' : tab.sqlReview };
+      });
     if (validTabs.length === 0) return null;
     const activeIndex =
       typeof parsed.activeIndex === 'number' &&
@@ -312,7 +324,7 @@ export function parsePersistedWorkspaceSnapshot(
         ? parsed.activeIndex
         : 0;
     return {
-      version: 1,
+      version: 2,
       activeIndex,
       tabs: validTabs,
     };

@@ -1286,10 +1286,15 @@ impl RivetDriver for PostgresDriver {
                     TlsMode::VerifyFull => PgSslMode::VerifyFull,
                 };
 
+                let pg_database = if cfg.database.trim().is_empty() {
+                    "postgres"
+                } else {
+                    cfg.database.trim()
+                };
                 let mut opts = PgConnectOptions::new()
                     .host(dial_host)
                     .port(dial_port)
-                    .database(&cfg.database)
+                    .database(pg_database)
                     .ssl_mode(ssl_mode);
 
                 if let Some(ref u) = cfg.username {

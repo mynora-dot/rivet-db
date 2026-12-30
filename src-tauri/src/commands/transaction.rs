@@ -1,3 +1,4 @@
+use super::write_limit::{WriteLimit, WritePrompt};
 use super::write_outcome;
 use crate::api::protocol_v1::{ApiError, ErrorCode, ValueEnvelopeV2};
 use crate::drivers::lease::ConnectionRegistry;
@@ -347,7 +348,7 @@ struct ActiveTxSession {
     // Serialize each SQL operation with its audit bookkeeping and transaction controls.
     operation: Arc<tokio::sync::Mutex<()>>,
     transaction_id: String,
-    pending: Vec<(Arc<dyn AuditSink>, String)>,
+    pending: Vec<(Arc<dyn AuditSink>, String, u64)>,
     boundaries: Vec<usize>,
 }
 
@@ -658,6 +659,16 @@ impl SqlTransactionManager {
         registry: &ConnectionRegistry,
         request: SqlTxBaseRequest,
     ) -> Result<SqlTxStatusResponse, ApiError> {
+        self.commit_with_limit(registry, request, WriteLimit::default())
+            .await
+    }
+
+    async fn commit_with_limit(
+        &self,
+        registry: &ConnectionRegistry,
+        request: SqlTxBaseRequest,
+        limit: WriteLimit<'_>,
+    ) -> Result<SqlTxStatusResponse, ApiError> {
         let lease = ConnectionLease {
             conn_id: request.conn_id.clone(),
             generation: ConnectionGeneration(request.generation),
@@ -670,6 +681,15 @@ impl SqlTransactionManager {
             owner_id: request.owner_id.clone(),
         };
         let (sess_arc, _operation) = self.acquire(&key).await?;
+        // Savepoint rollback removes the same pending entries used for auditing.
+        let rows = sess_arc
+            .lock()
+            .unwrap()
+            .pending
+            .iter()
+            .fold(0u64, |sum, (_, _, n)| sum.saturating_add(*n));
+        limit.confirm(rows, true).await?;
+        registry.driver_for_lease(&lease)?;
         // PostgreSQL reports a successful ROLLBACK command tag for COMMIT in an
         // aborted transaction. Probe first, retaining the session for rollback.
         let (probe, audit_ids) = {
@@ -682,7 +702,7 @@ impl SqlTransactionManager {
                 probe,
                 s.pending
                     .iter()
-                    .map(|(_, id)| id.clone())
+                    .map(|(_, id, _)| id.clone())
                     .collect::<Vec<_>>(),
             )
         };
@@ -1092,7 +1112,7 @@ impl SqlTransactionManager {
             .map_err(ApiError::from)?;
         audit_sink.flush().map_err(ApiError::from)?;
 
-        let exec_res = exec_tx_write(&sess_arc, sql).await;
+        let exec_res = exec_tx_write(&sess_arc, sql, stmt).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let rows_affected = match exec_res {
             Ok(n) => n,
@@ -1103,11 +1123,11 @@ impl SqlTransactionManager {
             }
         };
 
-        sess_arc
-            .lock()
-            .unwrap()
-            .pending
-            .push((audit_sink.clone(), audit_id.clone()));
+        sess_arc.lock().unwrap().pending.push((
+            audit_sink.clone(),
+            audit_id.clone(),
+            rows_affected,
+        ));
         let after_bytes = serde_json::to_vec(&serde_json::json!({
             "rowsAffected": rows_affected,
             "elapsedMs": elapsed_ms,
@@ -1179,7 +1199,7 @@ fn finish_audit(
 ) -> Result<(), ApiError> {
     let records = session.lock().unwrap().pending.split_off(boundary);
     let mut failed = false;
-    for (sink, id) in records {
+    for (sink, id, _) in records {
         if sink.update_status(&id, status, None).is_err() || sink.flush().is_err() {
             failed = true;
         }
@@ -1323,7 +1343,11 @@ async fn exec_tx_control(
     }
 }
 
-async fn exec_tx_write(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> Result<u64, ApiError> {
+async fn exec_tx_write(
+    sess_arc: &Arc<Mutex<ActiveTxSession>>,
+    sql: &str,
+    stmt: &crate::security::sql_guard::StatementAnalysis,
+) -> Result<u64, ApiError> {
     let sql_owned = sql.to_string();
     enum WriteTarget {
         Sqlite(mpsc::Receiver<Result<u64, ApiError>>),
@@ -1373,6 +1397,12 @@ async fn exec_tx_write(sess_arc: &Arc<Mutex<ActiveTxSession>>, sql: &str) -> Res
         }
         WriteTarget::Mysql(c) => {
             let mut conn = c.lock().await;
+            super::write_limit::check_mysql_table(
+                &mut conn,
+                stmt.kind,
+                stmt.target_objects.first(),
+            )
+            .await?;
             (&mut **conn)
                 .execute(sql_owned.as_str())
                 .await
@@ -1549,11 +1579,19 @@ pub async fn sql_tx_begin(
 
 #[tauri::command]
 pub async fn sql_tx_commit(
+    window: WebviewWindow,
+    on_confirm: tauri::ipc::Channel<WritePrompt>,
     registry: State<'_, Arc<ConnectionRegistry>>,
     tx_mgr: State<'_, Arc<SqlTransactionManager>>,
     request: SqlTxBaseRequest,
 ) -> Result<SqlTxStatusResponse, ApiError> {
-    tx_mgr.commit(registry.as_ref(), request).await
+    tx_mgr
+        .commit_with_limit(
+            registry.as_ref(),
+            request,
+            WriteLimit::desktop(&window, on_confirm),
+        )
+        .await
 }
 
 #[tauri::command]

@@ -133,6 +133,13 @@ jobs:
             echo '::error::A live database test did not run'
             exit 1
           fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify SQL write scope and row limits on three engines
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --test live_reliability
+          -- integrity:: --ignored --nocapture --test-threads=1
       - name: Verify commit outcomes, cancellation, timeouts and recovery
         shell: bash
         run: |

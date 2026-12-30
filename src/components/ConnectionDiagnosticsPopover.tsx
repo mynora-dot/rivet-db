@@ -143,7 +143,12 @@ export const ConnectionDiagnosticsPopover: React.FC<ConnectionDiagnosticsPopover
         ? `已加载元数据: ${tableCount} 张表${viewCount > 0 ? ` / ${viewCount} 视图` : ''}${indexCount > 0 ? ` / ${indexCount} 索引` : ''}`
         : '已加载元数据: 未加载',
       connection.lastError
-        ? `最近异常: [${connection.lastError.code}] ${connection.lastError.message}`
+        ? `最近异常: [${connection.lastError.code}] ${connection.lastError.summary}${
+            connection.lastError.detail &&
+            connection.lastError.detail !== connection.lastError.summary
+              ? ` (${connection.lastError.detail})`
+              : ''
+          }`
         : null,
       lastSecurityNotice ? `最近事件: ${lastSecurityNotice}` : null,
     ].filter(Boolean);
@@ -306,7 +311,13 @@ export const ConnectionDiagnosticsPopover: React.FC<ConnectionDiagnosticsPopover
               <code className="rv-diag-callout-code mono">{connection.lastError.code}</code>
             )}
           </div>
-          <p className="rv-diag-callout-body">{connection.lastError.message}</p>
+          <p className="rv-diag-callout-body">{connection.lastError.summary}</p>
+          {connection.lastError.detail &&
+            connection.lastError.detail !== connection.lastError.summary && (
+              <p className="rv-diag-callout-detail mono">
+                {connection.lastError.detail}
+              </p>
+            )}
         </div>
       )}
 

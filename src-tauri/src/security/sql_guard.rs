@@ -210,14 +210,46 @@ enum Token {
     Symbol(char),
 }
 
+pub(crate) fn dash_comment(dialect: SqlDialect, after: Option<char>) -> bool {
+    dialect != SqlDialect::Mysql
+        || after.is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+}
+
+fn line_end(dialect: SqlDialect, c: char) -> bool {
+    c == '\n' || (dialect == SqlDialect::Postgres && c == '\r')
+}
+
 fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardError> {
-    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens = Vec::new();
+    scan_sql(
+        dialect,
+        &sql.chars().collect::<Vec<_>>(),
+        &mut 0,
+        |token, _, _| tokens.push(token),
+    )?;
+    Ok(tokens)
+}
+
+// A single lexer owns both the guard and the exact offsets used for execution.
+fn scan_sql(
+    dialect: SqlDialect,
+    chars: &[char],
+    cursor: &mut usize,
+    mut visit: impl FnMut(Token, usize, usize),
+) -> Result<(), SqlGuardError> {
+    if chars.contains(&'\0') {
+        return Err(SqlGuardError::ParseFailed(
+            "SQL contains a NUL character".into(),
+        ));
+    }
     let len = chars.len();
     let mut i = 0;
-    let mut tokens = Vec::new();
 
     while i < len {
         let c = chars[i];
+        *cursor = i;
+        let offset = i;
+        let mut emit = |token, end| visit(token, offset, end);
 
         // 1. Handle ALL Unicode whitespace (NBSP, ideographic space, BOM, etc.)
         if c.is_whitespace() || c == '\u{FEFF}' {
@@ -226,9 +258,12 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
         }
 
         // 2. Line comment: -- ... \n
-        if c == '-' && i + 1 < len && chars[i + 1] == '-' {
+        if c == '-'
+            && chars.get(i + 1) == Some(&'-')
+            && dash_comment(dialect, chars.get(i + 2).copied())
+        {
             i += 2;
-            while i < len && chars[i] != '\n' {
+            while i < len && !line_end(dialect, chars[i]) {
                 i += 1;
             }
             continue;
@@ -238,13 +273,13 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
         if c == '#' {
             if dialect == SqlDialect::Mysql {
                 i += 1;
-                while i < len && chars[i] != '\n' {
+                while i < len && !line_end(dialect, chars[i]) {
                     i += 1;
                 }
                 continue;
             }
             // In Postgres, `#` can be an operator (e.g. JSONB `#>` / `#>>`), tokenize as symbol
-            tokens.push(Token::Symbol('#'));
+            emit(Token::Symbol('#'), i + 1);
             i += 1;
             continue;
         }
@@ -283,12 +318,12 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
 
         // 5. PostgreSQL dollar-quoted string: $tag$...$tag$
         if c == '$' && dialect == SqlDialect::Postgres {
-            if let Some((tag_end, tag)) = parse_dollar_tag(&chars, i) {
+            if let Some((tag_end, tag)) = parse_dollar_tag(chars, i) {
                 i = tag_end;
                 let mut closed = false;
                 while i < len {
                     if chars[i] == '$' {
-                        if let Some((close_end, close_tag)) = parse_dollar_tag(&chars, i) {
+                        if let Some((close_end, close_tag)) = parse_dollar_tag(chars, i) {
                             if close_tag == tag {
                                 i = close_end;
                                 closed = true;
@@ -303,7 +338,7 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
                         "unterminated PostgreSQL dollar-quoted string".into(),
                     ));
                 }
-                tokens.push(Token::DollarString);
+                emit(Token::DollarString, i);
                 continue;
             }
         }
@@ -311,8 +346,8 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
         // 6. Single-quoted string literal (with PG E'...' / MySQL backslash escape support)
         if c == '\'' {
             let backslash_escape = dialect == SqlDialect::Mysql;
-            i = consume_single_quoted(&chars, i, backslash_escape)?;
-            tokens.push(Token::StringLit);
+            i = consume_single_quoted(chars, i, backslash_escape)?;
+            emit(Token::StringLit, i);
             continue;
         }
         if dialect == SqlDialect::Postgres
@@ -320,16 +355,17 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
             && i + 1 < len
             && chars[i + 1] == '\''
         {
-            i = consume_single_quoted(&chars, i + 1, true)?;
-            tokens.push(Token::StringLit);
+            i = consume_single_quoted(chars, i + 1, true)?;
+            emit(Token::StringLit, i);
             continue;
         }
 
         // 7. Double-quoted identifier
         if c == '"' {
-            let (next_i, ident) = consume_quoted_ident(&chars, i, '"')?;
+            let (next_i, ident) =
+                consume_quoted_ident(chars, i, '"', dialect == SqlDialect::Mysql)?;
             i = next_i;
-            tokens.push(Token::QuotedIdent(ident));
+            emit(Token::QuotedIdent(ident), i);
             continue;
         }
 
@@ -340,9 +376,9 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
                     "unexpected backtick in PostgreSQL dialect".into(),
                 ));
             }
-            let (next_i, ident) = consume_quoted_ident(&chars, i, '`')?;
+            let (next_i, ident) = consume_quoted_ident(chars, i, '`', false)?;
             i = next_i;
-            tokens.push(Token::QuotedIdent(ident));
+            emit(Token::QuotedIdent(ident), i);
             continue;
         }
 
@@ -365,7 +401,7 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
                     "unterminated bracket identifier".into(),
                 ));
             }
-            tokens.push(Token::QuotedIdent(ident));
+            emit(Token::QuotedIdent(ident), i);
             continue;
         }
 
@@ -377,7 +413,7 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
             {
                 i += 1;
             }
-            tokens.push(Token::NumberLit);
+            emit(Token::NumberLit, i);
             continue;
         }
 
@@ -389,24 +425,24 @@ fn tokenize_sql(dialect: SqlDialect, sql: &str) -> Result<Vec<Token>, SqlGuardEr
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            tokens.push(Token::Word(word.to_ascii_uppercase()));
+            emit(Token::Word(word.to_ascii_uppercase()), i);
             continue;
         }
 
         // 12. Punctuation / operators
         match c {
-            '(' => tokens.push(Token::LParen),
-            ')' => tokens.push(Token::RParen),
-            ',' => tokens.push(Token::Comma),
-            '.' => tokens.push(Token::Dot),
-            ';' => tokens.push(Token::Semicolon),
-            '=' => tokens.push(Token::Eq),
-            other => tokens.push(Token::Symbol(other)),
+            '(' => emit(Token::LParen, i + 1),
+            ')' => emit(Token::RParen, i + 1),
+            ',' => emit(Token::Comma, i + 1),
+            '.' => emit(Token::Dot, i + 1),
+            ';' => emit(Token::Semicolon, i + 1),
+            '=' => emit(Token::Eq, i + 1),
+            other => emit(Token::Symbol(other), i + 1),
         }
         i += 1;
     }
 
-    Ok(tokens)
+    Ok(())
 }
 
 fn parse_dollar_tag(chars: &[char], start: usize) -> Option<(usize, String)> {
@@ -420,7 +456,7 @@ fn parse_dollar_tag(chars: &[char], start: usize) -> Option<(usize, String)> {
             let tag: String = chars[start + 1..i].iter().collect();
             return Some((i + 1, tag));
         }
-        if !(c.is_ascii_alphanumeric() || c == '_') {
+        if !(c == '_' || c.is_alphabetic() || (i > start + 1 && c.is_ascii_digit())) {
             return None;
         }
         i += 1;
@@ -463,11 +499,17 @@ fn consume_quoted_ident(
     chars: &[char],
     start: usize,
     quote: char,
+    backslash: bool,
 ) -> Result<(usize, String), SqlGuardError> {
     let mut i = start + 1;
     let mut ident = String::new();
     while i < chars.len() {
         let c = chars[i];
+        if backslash && c == '\\' && i + 1 < chars.len() {
+            ident.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
         if c == quote {
             if i + 1 < chars.len() && chars[i + 1] == quote {
                 ident.push(quote);
@@ -1460,339 +1502,98 @@ pub struct SqlSpanError {
     pub col: usize,
 }
 
-fn byte_offset_to_utf16_and_line_col(sql: &str, target_byte: usize) -> (usize, usize, usize) {
-    let clamped = target_byte.min(sql.len());
-    let mut utf16 = 0usize;
-    let mut line = 1usize;
-    let mut col = 1usize;
-    for (idx, ch) in sql.char_indices() {
-        if idx >= clamped {
-            break;
-        }
-        utf16 += ch.len_utf16();
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    (utf16, line, col)
-}
-
-/// Splits a SQL script into individual statements with exact UTF-16 & line/column spans,
-/// honoring dialect comments, string literals, PG dollar-quoted strings, quoted identifiers,
-/// and parenthesis nesting. Fails closed on unterminated literals/comments or mismatched parens.
+/// Use the guard's lexer, not another parser or a reconstruction from tokens.
+/// Offsets are character indices internally, UTF-16 for CodeMirror.
 pub fn split_sql_statements_with_spans(
     dialect: SqlDialect,
     sql: &str,
 ) -> Result<Vec<SqlStatementSpan>, SqlSpanError> {
-    let mut spans = Vec::new();
-    let chars_iter = sql.char_indices().peekable();
-    let mut pos_chars: Vec<(usize, char)> = Vec::new();
-    for pair in chars_iter {
-        pos_chars.push(pair);
-    }
-    let len = pos_chars.len();
-    let mut i = 0usize;
-    let mut stmt_start_byte: Option<usize> = None;
-    let mut stmt_end_byte: usize = 0;
-    let mut paren_depth: i32 = 0;
-    let mut last_open_paren_byte: usize = 0;
-
-    let make_err = |byte_start: usize, byte_end: usize, msg: String| -> SqlSpanError {
-        let (from_utf16, line, col) = byte_offset_to_utf16_and_line_col(sql, byte_start);
-        let (to_utf16, _, _) = byte_offset_to_utf16_and_line_col(sql, byte_end.max(byte_start));
-        SqlSpanError {
-            message: msg,
+    let chars: Vec<_> = sql.chars().collect();
+    let mut ranges = Vec::new();
+    let mut start = None;
+    let mut end = 0;
+    let mut cursor = 0;
+    let mut depth = 0usize;
+    let mut open = 0;
+    let mut unmatched = None;
+    let mut offset = 0;
+    let mut position = (0, 1, 1);
+    let mut advance = |to: usize| {
+        for &c in &chars[offset..to] {
+            position.0 += c.len_utf16();
+            if c == '\n' {
+                position.1 += 1;
+                position.2 = 1;
+            } else {
+                position.2 += 1;
+            }
+        }
+        offset = to;
+        position
+    };
+    let result = scan_sql(dialect, &chars, &mut cursor, |token, from, to| {
+        match token {
+            Token::Semicolon if depth == 0 => {
+                if let Some(first) = start.take() {
+                    ranges.push((first, end));
+                }
+                return;
+            }
+            Token::LParen => {
+                if depth == 0 {
+                    open = from;
+                }
+                depth += 1;
+            }
+            Token::RParen if depth == 0 => {
+                unmatched.get_or_insert(from);
+            }
+            Token::RParen => depth -= 1,
+            _ => (),
+        }
+        start.get_or_insert(from);
+        end = to;
+    });
+    let failure = if let Err(e) = result {
+        Some((cursor, e.to_string()))
+    } else if let Some(at) = unmatched {
+        Some((at, "unmatched closing parenthesis".into()))
+    } else if depth > 0 {
+        Some((open, "unclosed opening parenthesis".into()))
+    } else {
+        None
+    };
+    if let Some((at, message)) = failure {
+        let (from_utf16, line, col) = advance(at);
+        return Err(SqlSpanError {
+            message,
             from_utf16,
-            to_utf16: to_utf16.max(from_utf16),
+            to_utf16: from_utf16 + chars[at].len_utf16(),
             line,
             col,
-        }
-    };
-
-    let push_span = |spans: &mut Vec<SqlStatementSpan>, start_b: usize, end_b: usize| {
-        if end_b <= start_b || end_b > sql.len() {
-            return;
-        }
-        let raw_slice = &sql[start_b..end_b];
-        let trimmed = raw_slice.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let lead_ws = raw_slice.len() - raw_slice.trim_start().len();
-        let actual_start = start_b + lead_ws;
-        let actual_end = actual_start + trimmed.len();
-        let (from_utf16, start_line, start_col) =
-            byte_offset_to_utf16_and_line_col(sql, actual_start);
-        let (to_utf16, end_line, end_col) = byte_offset_to_utf16_and_line_col(sql, actual_end);
-        spans.push(SqlStatementSpan {
-            index: spans.len(),
-            sql: trimmed.to_string(),
-            from_utf16,
-            to_utf16,
-            start_line,
-            start_col,
-            end_line,
-            end_col,
         });
-    };
-
-    while i < len {
-        let (b_idx, c) = pos_chars[i];
-        let next_b = b_idx + c.len_utf8();
-
-        if c.is_whitespace() || c == '\u{FEFF}' {
-            i += 1;
-            continue;
-        }
-
-        // Line comment --
-        if c == '-' && i + 1 < len && pos_chars[i + 1].1 == '-' {
-            i += 2;
-            while i < len && pos_chars[i].1 != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // MySQL # line comment
-        if c == '#' && dialect == SqlDialect::Mysql {
-            i += 1;
-            while i < len && pos_chars[i].1 != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Block comment /* ... */
-        if c == '/' && i + 1 < len && pos_chars[i + 1].1 == '*' {
-            if dialect == SqlDialect::Mysql && i + 2 < len && pos_chars[i + 2].1 == '!' {
-                return Err(make_err(
-                    b_idx,
-                    (b_idx + 3).min(sql.len()),
-                    "MySQL executable conditional comments (/*! ... */) are rejected".into(),
-                ));
-            }
-            let start_com = b_idx;
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if dialect == SqlDialect::Postgres
-                    && pos_chars[i].1 == '/'
-                    && i + 1 < len
-                    && pos_chars[i + 1].1 == '*'
-                {
-                    depth += 1;
-                    i += 2;
-                } else if pos_chars[i].1 == '*' && i + 1 < len && pos_chars[i + 1].1 == '/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth != 0 {
-                return Err(make_err(
-                    start_com,
-                    sql.len(),
-                    "unterminated block comment".into(),
-                ));
-            }
-            continue;
-        }
-
-        if stmt_start_byte.is_none() && c != ';' {
-            stmt_start_byte = Some(b_idx);
-        }
-
-        // PG dollar-quoted string
-        if c == '$' && dialect == SqlDialect::Postgres {
-            let plain_chars: Vec<char> = pos_chars[i..].iter().map(|(_, ch)| *ch).collect();
-            if let Some((rel_tag_end, tag)) = parse_dollar_tag(&plain_chars, 0) {
-                let start_dq = b_idx;
-                i += rel_tag_end;
-                let mut closed = false;
-                while i < len {
-                    if pos_chars[i].1 == '$' {
-                        let rem: Vec<char> = pos_chars[i..].iter().map(|(_, ch)| *ch).collect();
-                        if let Some((rel_close, close_tag)) = parse_dollar_tag(&rem, 0) {
-                            if close_tag == tag {
-                                i += rel_close;
-                                closed = true;
-                                break;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return Err(make_err(
-                        start_dq,
-                        sql.len(),
-                        "unterminated PostgreSQL dollar-quoted string".into(),
-                    ));
-                }
-                stmt_end_byte = if i < len { pos_chars[i].0 } else { sql.len() };
-                continue;
-            }
-        }
-
-        // Single-quoted string literal
-        if c == '\''
-            || (dialect == SqlDialect::Postgres
-                && (c == 'e' || c == 'E')
-                && i + 1 < len
-                && pos_chars[i + 1].1 == '\'')
-        {
-            let start_q = b_idx;
-            let backslash_escape = dialect == SqlDialect::Mysql || c == 'e' || c == 'E';
-            if c == 'e' || c == 'E' {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            let mut closed = false;
-            while i < len {
-                let ch = pos_chars[i].1;
-                if backslash_escape && ch == '\\' {
-                    if i + 1 >= len {
-                        return Err(make_err(
-                            start_q,
-                            sql.len(),
-                            "unterminated escape sequence in string literal".into(),
-                        ));
-                    }
-                    i += 2;
-                    continue;
-                }
-                if ch == '\'' {
-                    if i + 1 < len && pos_chars[i + 1].1 == '\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                return Err(make_err(
-                    start_q,
-                    sql.len(),
-                    "unterminated single-quoted string literal".into(),
-                ));
-            }
-            stmt_end_byte = if i < len { pos_chars[i].0 } else { sql.len() };
-            continue;
-        }
-
-        // Quoted identifiers: "..." or `...`
-        if c == '"' || c == '`' {
-            if c == '`' && dialect == SqlDialect::Postgres {
-                return Err(make_err(
-                    b_idx,
-                    next_b,
-                    "unexpected backtick in PostgreSQL dialect".into(),
-                ));
-            }
-            let quote = c;
-            let start_id = b_idx;
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if pos_chars[i].1 == quote {
-                    if i + 1 < len && pos_chars[i + 1].1 == quote {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                return Err(make_err(
-                    start_id,
-                    sql.len(),
-                    format!("unterminated {quote}-quoted identifier"),
-                ));
-            }
-            stmt_end_byte = if i < len { pos_chars[i].0 } else { sql.len() };
-            continue;
-        }
-
-        // SQLite bracket identifier [...]
-        if c == '[' && dialect == SqlDialect::Sqlite {
-            let start_br = b_idx;
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if pos_chars[i].1 == ']' {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                return Err(make_err(
-                    start_br,
-                    sql.len(),
-                    "unterminated bracket identifier".into(),
-                ));
-            }
-            stmt_end_byte = if i < len { pos_chars[i].0 } else { sql.len() };
-            continue;
-        }
-
-        match c {
-            '(' => {
-                if paren_depth == 0 {
-                    last_open_paren_byte = b_idx;
-                }
-                paren_depth += 1;
-                stmt_end_byte = next_b;
-            }
-            ')' => {
-                paren_depth -= 1;
-                if paren_depth < 0 {
-                    return Err(make_err(
-                        b_idx,
-                        next_b,
-                        "unmatched closing parenthesis".into(),
-                    ));
-                }
-                stmt_end_byte = next_b;
-            }
-            ';' if paren_depth == 0 => {
-                if let Some(sb) = stmt_start_byte.take() {
-                    push_span(&mut spans, sb, stmt_end_byte);
-                }
-            }
-            _ => {
-                stmt_end_byte = next_b;
-            }
-        }
-        i += 1;
     }
-
-    if paren_depth > 0 {
-        return Err(make_err(
-            last_open_paren_byte,
-            (last_open_paren_byte + 1).min(sql.len()),
-            "unclosed opening parenthesis".into(),
-        ));
+    if let Some(first) = start {
+        ranges.push((first, end));
     }
-
-    if let Some(sb) = stmt_start_byte.take() {
-        push_span(&mut spans, sb, stmt_end_byte);
-    }
-
-    Ok(spans)
+    Ok(ranges
+        .into_iter()
+        .enumerate()
+        .map(|(index, (from, to))| {
+            let (from_utf16, start_line, start_col) = advance(from);
+            let (to_utf16, end_line, end_col) = advance(to);
+            SqlStatementSpan {
+                index,
+                sql: chars[from..to].iter().collect(),
+                from_utf16,
+                to_utf16,
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+            }
+        })
+        .collect())
 }
 
 /// Authoritative Rust SQL console analyzer powering CodeMirror diagnostics, multi-statement
@@ -1995,15 +1796,18 @@ pub fn redact_sql_literals(dialect: SqlDialect, sql: &str) -> (String, String) {
     while i < len {
         let c = chars[i];
         // Line comment --
-        if c == '-' && i + 1 < len && chars[i + 1] == '-' {
-            while i < len && chars[i] != '\n' {
+        if c == '-'
+            && chars.get(i + 1) == Some(&'-')
+            && dash_comment(dialect, chars.get(i + 2).copied())
+        {
+            while i < len && !line_end(dialect, chars[i]) {
                 i += 1;
             }
             continue;
         }
         // MySQL # comment
         if c == '#' && dialect == SqlDialect::Mysql {
-            while i < len && chars[i] != '\n' {
+            while i < len && !line_end(dialect, chars[i]) {
                 i += 1;
             }
             continue;

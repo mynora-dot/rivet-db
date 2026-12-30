@@ -571,9 +571,10 @@ export function buildJoinConditionSuggestions(
 
 function getCurrentStatementSlice(
   docText: string,
+  engine: SqlEngineKind,
   cursorPos: number,
 ): { stmtText: string; stmtBeforeCursor: string } {
-  const range = findCurrentStatementRange(docText, cursorPos);
+  const range = findCurrentStatementRange(docText, cursorPos, engine);
   if (range && cursorPos >= range.from && cursorPos <= range.to) {
     return {
       stmtText: docText.slice(range.from, range.to),
@@ -604,7 +605,7 @@ export function buildSchemaCompletions(
   cursorPos: number,
 ): { from: number; options: Completion[] } | null {
   const before = docText.slice(0, cursorPos);
-  const { stmtText, stmtBeforeCursor } = getCurrentStatementSlice(docText, cursorPos);
+  const { stmtText, stmtBeforeCursor } = getCurrentStatementSlice(docText, engine, cursorPos);
   const tableRefs = extractTableRefs(stmtText);
   const aliases = extractTableAliases(stmtText);
   const cteNames = extractCteNames(stmtText);

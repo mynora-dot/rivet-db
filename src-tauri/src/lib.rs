@@ -229,6 +229,7 @@ fn initialize(app: &tauri::App) -> Result<(), &'static str> {
     app.manage(ddl_plans);
     app.manage(transfers);
     app.manage(tx_manager);
+    app.manage(commands::write_limit::WriteApprovals::default());
     app.manage(ai_store);
     app.manage(redis_registry);
     Ok(())
@@ -260,6 +261,9 @@ pub fn run() {
                 if let Some(transfers) = window.try_state::<Arc<TransferTaskRegistry>>() {
                     let _ = transfers.cancel_all();
                 }
+                if let Some(prompts) = window.try_state::<commands::write_limit::WriteApprovals>() {
+                    prompts.cancel_window(window.label());
+                }
                 if let Some(tx_mgr) = window.try_state::<Arc<SqlTransactionManager>>() {
                     let _ = tx_mgr.rollback_window(window.label());
                 }
@@ -280,6 +284,7 @@ pub fn run() {
             commands::query::query_v1_cancel,
             commands::query::sql_analyze,
             commands::query::sql_execute_write,
+            commands::write_limit::sql_write_decide,
             commands::transaction::sql_tx_status,
             commands::transaction::sql_tx_begin,
             commands::transaction::sql_tx_commit,

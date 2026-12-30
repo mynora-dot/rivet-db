@@ -110,6 +110,8 @@ export interface TabObjectMeta {
   tableName?: string | null;
 }
 
+export type SqlReview = 'incomplete' | 'history';
+
 export interface TabView {
   id: string;
   kind: TabKind;
@@ -119,6 +121,7 @@ export interface TabView {
   schemaMode?: 'create' | 'alter';
   objectMeta?: TabObjectMeta;
   sqlText: string;
+  sqlReview?: SqlReview;
   savedQueryId?: string;
   gridState?: GridTabState;
   writeNotice?: WriteNotice;
@@ -177,6 +180,7 @@ export interface WorkspaceStore {
     schemaMode?: 'create' | 'alter';
     objectMeta?: TabObjectMeta;
     sqlText?: string;
+    sqlReview?: SqlReview;
     savedQueryId?: string;
   }): string;
   restoreTabs(
@@ -188,6 +192,7 @@ export interface WorkspaceStore {
       schemaMode?: 'create' | 'alter';
       objectMeta?: TabObjectMeta;
       sqlText?: string;
+      sqlReview?: SqlReview;
       savedQueryId?: string;
     }>,
     activeIndex?: number,
@@ -196,6 +201,7 @@ export interface WorkspaceStore {
   setActiveTab(tabId: string): void;
   setTabConnection(tabId: string, connId: string): void;
   updateTabSql(tabId: string, sqlText: string): void;
+  markSqlReviewed(tabId: string, reviewedText: string): void;
   setTabSavedQuery(tabId: string, savedQueryId: string | undefined, title?: string): void;
   setWriteNotice(tabId: string, notice?: WriteNotice): void;
   updateTabGridState(tabId: string, updater: (prev: GridTabState) => GridTabState): void;
@@ -393,6 +399,7 @@ export function createWorkspaceStore(
         objectMeta: input.objectMeta,
         sqlText: input.sqlText ?? 'SELECT 1;',
         savedQueryId: input.savedQueryId,
+        sqlReview: input.sqlReview,
         gridState:
           input.kind === 'grid'
             ? createInitialGridTabState(useSettingsStore.getState().settings.gridDefaultPageSize)
@@ -425,6 +432,7 @@ export function createWorkspaceStore(
           spec.objectMeta?.kind ?? '',
           spec.objectMeta?.name ?? '',
           spec.savedQueryId ?? '',
+          spec.sqlReview ?? '',
           (spec.sqlText ?? '').trim(),
         ].join('\u0001');
         if (seenKeys.has(dedupeKey)) {
@@ -442,6 +450,7 @@ export function createWorkspaceStore(
           objectMeta: spec.objectMeta,
           sqlText: spec.sqlText ?? 'SELECT 1;',
           savedQueryId: spec.savedQueryId,
+          sqlReview: spec.sqlReview,
           gridState: spec.kind === 'grid' ? createInitialGridTabState() : undefined,
           activeTaskId: null,
           result: emptyResult(),
@@ -541,6 +550,14 @@ export function createWorkspaceStore(
           tabs: state.tabs.tabs.map((t) => (t.id === tabId ? { ...t, sqlText } : t)),
         },
       }));
+    },
+
+    markSqlReviewed(tabId, reviewedText) {
+      set((state) => ({ tabs: { ...state.tabs, tabs: state.tabs.tabs.map((tab) => {
+        if (tab.id !== tabId || tab.sqlText !== reviewedText || !reviewedText.trim()) return tab;
+        if (tab.sqlReview === 'history' && reviewedText.includes('?')) return tab;
+        return { ...tab, sqlReview: undefined };
+      }) } }));
     },
 
     setTabSavedQuery(tabId, savedQueryId, title) {

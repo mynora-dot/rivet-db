@@ -459,26 +459,26 @@ impl MysqlDriver {
         };
         match kind {
             SchemaObjectKind::Table => {
-                resp.tables = collect_mysql_tables(&pool).await?;
+                resp.tables = collect_mysql_tables(&pool, filter_schema).await?;
             }
             SchemaObjectKind::View => {
-                resp.views = collect_mysql_views(&pool).await?;
+                resp.views = collect_mysql_views(&pool, filter_schema).await?;
             }
             SchemaObjectKind::Index => {
-                resp.indexes = collect_mysql_indexes(&pool).await?;
+                resp.indexes = collect_mysql_indexes(&pool, filter_schema).await?;
             }
             SchemaObjectKind::Trigger => {
-                resp.triggers = collect_mysql_triggers(&pool).await?;
+                resp.triggers = collect_mysql_triggers(&pool, filter_schema).await?;
             }
             SchemaObjectKind::Function => {
-                resp.routines = collect_mysql_routines(&pool)
+                resp.routines = collect_mysql_routines(&pool, filter_schema)
                     .await?
                     .into_iter()
                     .filter(|r| r.kind == RoutineKind::Function)
                     .collect();
             }
             SchemaObjectKind::Procedure => {
-                resp.routines = collect_mysql_routines(&pool)
+                resp.routines = collect_mysql_routines(&pool, filter_schema)
                     .await?
                     .into_iter()
                     .filter(|r| r.kind == RoutineKind::Procedure)
@@ -491,20 +491,28 @@ impl MysqlDriver {
     pub async fn object_detail(
         &self,
         lease: &ConnectionLease,
-        _schema: Option<&str>,
+        schema: Option<&str>,
         kind: SchemaObjectKind,
         name: &str,
         table_name: Option<&str>,
     ) -> Result<SchemaObjectDetail, DriverError> {
         let (pool, _) = self.resolve_pools(lease)?;
+        let filter_schema = schema.map(str::trim).filter(|s| !s.is_empty());
         let q = |s: &str| format!("`{}`", s.replace('`', "``"));
+        let qualify = |sc: Option<&str>, obj: &str| match sc.filter(|s| !s.is_empty()) {
+            Some(s) => format!("{}.{}", q(s), q(obj)),
+            None => q(obj),
+        };
         match kind {
             SchemaObjectKind::Table => {
-                let tables = collect_mysql_tables(&pool).await?;
+                let tables = collect_mysql_tables(&pool, filter_schema).await?;
                 let tbl = tables.into_iter().find(|t| t.name == name).ok_or_else(|| {
                     DriverError::InvalidRequest(format!("table '{name}' not found"))
                 })?;
-                let show_sql = format!("SHOW CREATE TABLE {}", q(&tbl.name));
+                let show_sql = format!(
+                    "SHOW CREATE TABLE {}",
+                    qualify(tbl.schema.as_deref(), &tbl.name)
+                );
                 let ddl = sqlx::query(&show_sql)
                     .fetch_optional(&pool)
                     .await
@@ -528,11 +536,12 @@ impl MysqlDriver {
                 })
             }
             SchemaObjectKind::View => {
-                let views = collect_mysql_views(&pool).await?;
+                let views = collect_mysql_views(&pool, filter_schema).await?;
                 let v = views.into_iter().find(|v| v.name == name).ok_or_else(|| {
                     DriverError::InvalidRequest(format!("view '{name}' not found"))
                 })?;
-                let show_sql = format!("SHOW CREATE VIEW {}", q(&v.name));
+                let show_sql =
+                    format!("SHOW CREATE VIEW {}", qualify(v.schema.as_deref(), &v.name));
                 let ddl = sqlx::query(&show_sql)
                     .fetch_optional(&pool)
                     .await
@@ -557,7 +566,7 @@ impl MysqlDriver {
                 })
             }
             SchemaObjectKind::Index => {
-                let indexes = collect_mysql_indexes(&pool).await?;
+                let indexes = collect_mysql_indexes(&pool, filter_schema).await?;
                 let idx = indexes
                     .into_iter()
                     .find(|i| {
@@ -602,14 +611,17 @@ impl MysqlDriver {
                 })
             }
             SchemaObjectKind::Trigger => {
-                let triggers = collect_mysql_triggers(&pool).await?;
+                let triggers = collect_mysql_triggers(&pool, filter_schema).await?;
                 let tr = triggers
                     .into_iter()
                     .find(|t| t.name == name)
                     .ok_or_else(|| {
                         DriverError::InvalidRequest(format!("trigger '{name}' not found"))
                     })?;
-                let show_sql = format!("SHOW CREATE TRIGGER {}", q(&tr.name));
+                let show_sql = format!(
+                    "SHOW CREATE TRIGGER {}",
+                    qualify(tr.schema.as_deref(), &tr.name)
+                );
                 let ddl = sqlx::query(&show_sql)
                     .fetch_optional(&pool)
                     .await
@@ -639,7 +651,7 @@ impl MysqlDriver {
                 } else {
                     RoutineKind::Function
                 };
-                let routines = collect_mysql_routines(&pool).await?;
+                let routines = collect_mysql_routines(&pool, filter_schema).await?;
                 let r = routines
                     .into_iter()
                     .find(|r| r.name == name && r.kind == want_kind)
@@ -651,7 +663,8 @@ impl MysqlDriver {
                 } else {
                     "FUNCTION"
                 };
-                let show_sql = format!("SHOW CREATE {kw} {}", q(&r.name));
+                let show_sql =
+                    format!("SHOW CREATE {kw} {}", qualify(r.schema.as_deref(), &r.name));
                 let ddl = sqlx::query(&show_sql)
                     .fetch_optional(&pool)
                     .await
@@ -712,13 +725,47 @@ fn mysql_optional_text(row: &MySqlRow, idx: usize) -> Option<String> {
     }
 }
 
-async fn collect_mysql_tables(pool: &MySqlPool) -> Result<Vec<TableMeta>, DriverError> {
+async fn collect_mysql_databases(pool: &MySqlPool, current_db: Option<&str>) -> Vec<String> {
+    let mut raw = Vec::new();
+    if let Ok(db_rows) = sqlx::query("SHOW DATABASES").fetch_all(pool).await {
+        for row in db_rows {
+            if let Ok(name) = mysql_text(&row, 0) {
+                raw.push(name);
+            }
+        }
+    }
+    merge_mysql_database_names(raw, current_db)
+}
+
+fn merge_mysql_database_names(raw: Vec<String>, current_db: Option<&str>) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut databases: Vec<String> = Vec::new();
+    for name in raw {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            databases.push(trimmed.to_string());
+        }
+    }
+    if let Some(cur) = current_db.map(str::trim).filter(|s| !s.is_empty()) {
+        if seen.insert(cur.to_string()) {
+            databases.push(cur.to_string());
+        }
+    }
+    databases.sort();
+    databases
+}
+
+async fn collect_mysql_tables(
+    pool: &MySqlPool,
+    schema: Option<&str>,
+) -> Result<Vec<TableMeta>, DriverError> {
     let pk_rows = sqlx::query(
         "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
          FROM information_schema.KEY_COLUMN_USAGE
          WHERE CONSTRAINT_NAME = 'PRIMARY'
-           AND TABLE_SCHEMA = DATABASE()",
+           AND TABLE_SCHEMA = COALESCE(?, DATABASE())",
     )
+    .bind(schema)
     .fetch_all(pool)
     .await
     .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
@@ -736,10 +783,11 @@ async fn collect_mysql_tables(pool: &MySqlPool) -> Result<Vec<TableMeta>, Driver
                 kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME,
                 kcu.ORDINAL_POSITION
          FROM information_schema.KEY_COLUMN_USAGE kcu
-         WHERE kcu.TABLE_SCHEMA = DATABASE()
+         WHERE kcu.TABLE_SCHEMA = COALESCE(?, DATABASE())
            AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
          ORDER BY kcu.TABLE_NAME, kcu.ORDINAL_POSITION",
     )
+    .bind(schema)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
@@ -786,10 +834,11 @@ async fn collect_mysql_tables(pool: &MySqlPool) -> Result<Vec<TableMeta>, Driver
          FROM information_schema.COLUMNS c
          JOIN information_schema.TABLES t
            ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
-         WHERE c.TABLE_SCHEMA = DATABASE()
+         WHERE c.TABLE_SCHEMA = COALESCE(?, DATABASE())
            AND t.TABLE_TYPE = 'BASE TABLE'
          ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION",
     )
+    .bind(schema)
     .fetch_all(pool)
     .await
     .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
@@ -831,13 +880,17 @@ async fn collect_mysql_tables(pool: &MySqlPool) -> Result<Vec<TableMeta>, Driver
         .collect())
 }
 
-async fn collect_mysql_views(pool: &MySqlPool) -> Result<Vec<ViewMeta>, DriverError> {
+async fn collect_mysql_views(
+    pool: &MySqlPool,
+    schema: Option<&str>,
+) -> Result<Vec<ViewMeta>, DriverError> {
     let rows = sqlx::query(
         "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION
          FROM information_schema.VIEWS
-         WHERE TABLE_SCHEMA = DATABASE()
+         WHERE TABLE_SCHEMA = COALESCE(?, DATABASE())
          ORDER BY TABLE_NAME",
     )
+    .bind(schema)
     .fetch_all(pool)
     .await
     .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
@@ -848,9 +901,10 @@ async fn collect_mysql_views(pool: &MySqlPool) -> Result<Vec<ViewMeta>, DriverEr
          FROM information_schema.COLUMNS c
          INNER JOIN information_schema.VIEWS v
            ON v.TABLE_SCHEMA = c.TABLE_SCHEMA AND v.TABLE_NAME = c.TABLE_NAME
-         WHERE c.TABLE_SCHEMA = DATABASE()
+         WHERE c.TABLE_SCHEMA = COALESCE(?, DATABASE())
          ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
     )
+    .bind(schema)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
@@ -900,13 +954,17 @@ async fn collect_mysql_views(pool: &MySqlPool) -> Result<Vec<ViewMeta>, DriverEr
     Ok(out)
 }
 
-async fn collect_mysql_indexes(pool: &MySqlPool) -> Result<Vec<IndexMeta>, DriverError> {
+async fn collect_mysql_indexes(
+    pool: &MySqlPool,
+    schema: Option<&str>,
+) -> Result<Vec<IndexMeta>, DriverError> {
     let rows = sqlx::query(
         "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, INDEX_TYPE
          FROM information_schema.STATISTICS
-         WHERE TABLE_SCHEMA = DATABASE()
+         WHERE TABLE_SCHEMA = COALESCE(?, DATABASE())
          ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
     )
+    .bind(schema)
     .fetch_all(pool)
     .await
     .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
@@ -939,13 +997,17 @@ async fn collect_mysql_indexes(pool: &MySqlPool) -> Result<Vec<IndexMeta>, Drive
     Ok(grouped.into_values().collect())
 }
 
-async fn collect_mysql_triggers(pool: &MySqlPool) -> Result<Vec<TriggerMeta>, DriverError> {
+async fn collect_mysql_triggers(
+    pool: &MySqlPool,
+    schema: Option<&str>,
+) -> Result<Vec<TriggerMeta>, DriverError> {
     let rows = sqlx::query(
         "SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT
          FROM information_schema.TRIGGERS
-         WHERE TRIGGER_SCHEMA = DATABASE()
+         WHERE TRIGGER_SCHEMA = COALESCE(?, DATABASE())
          ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME",
     )
+    .bind(schema)
     .fetch_all(pool)
     .await
     .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
@@ -970,13 +1032,17 @@ async fn collect_mysql_triggers(pool: &MySqlPool) -> Result<Vec<TriggerMeta>, Dr
     Ok(out)
 }
 
-async fn collect_mysql_routines(pool: &MySqlPool) -> Result<Vec<RoutineMeta>, DriverError> {
+async fn collect_mysql_routines(
+    pool: &MySqlPool,
+    schema: Option<&str>,
+) -> Result<Vec<RoutineMeta>, DriverError> {
     let rows = sqlx::query(
         "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, ROUTINE_DEFINITION
          FROM information_schema.ROUTINES
-         WHERE ROUTINE_SCHEMA = DATABASE()
+         WHERE ROUTINE_SCHEMA = COALESCE(?, DATABASE())
          ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
     )
+    .bind(schema)
     .fetch_all(pool)
     .await
     .map_err(|e| DriverError::Internal(redact_connection_error(&e.to_string())))?;
@@ -984,10 +1050,11 @@ async fn collect_mysql_routines(pool: &MySqlPool) -> Result<Vec<RoutineMeta>, Dr
     let param_rows = sqlx::query(
         "SELECT SPECIFIC_SCHEMA, SPECIFIC_NAME, ROUTINE_TYPE, PARAMETER_MODE, PARAMETER_NAME, DTD_IDENTIFIER
          FROM information_schema.PARAMETERS
-         WHERE SPECIFIC_SCHEMA = DATABASE()
+         WHERE SPECIFIC_SCHEMA = COALESCE(?, DATABASE())
            AND ORDINAL_POSITION > 0
          ORDER BY SPECIFIC_NAME, ORDINAL_POSITION",
     )
+    .bind(schema)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
@@ -1173,8 +1240,11 @@ impl RivetDriver for MysqlDriver {
                 let mut opts = MySqlConnectOptions::new()
                     .host(dial_host)
                     .port(dial_port)
-                    .database(&cfg.database)
                     .ssl_mode(ssl_mode);
+
+                if !cfg.database.trim().is_empty() {
+                    opts = opts.database(cfg.database.trim());
+                }
 
                 if let Some(ref u) = cfg.username {
                     if !u.trim().is_empty() {
@@ -1275,12 +1345,48 @@ impl RivetDriver for MysqlDriver {
                 .await
                 .ok()
                 .flatten()
-                .flatten();
-            let tables = collect_mysql_tables(&pool).await?;
-            let views = collect_mysql_views(&pool).await.unwrap_or_default();
-            let indexes = collect_mysql_indexes(&pool).await.unwrap_or_default();
-            let triggers = collect_mysql_triggers(&pool).await.unwrap_or_default();
-            let routines = collect_mysql_routines(&pool).await.unwrap_or_default();
+                .flatten()
+                .map(|s: String| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            // Always discover visible databases via `SHOW DATABASES` (falling back
+            // to `current_db` if the account cannot run `SHOW DATABASES`) so that
+            // selecting or switching to a database never hides sibling databases in
+            // the explorer tree.
+            let databases = collect_mysql_databases(&pool, current_db.as_deref()).await;
+
+            // Server-level MySQL connection (no default database selected yet):
+            // return all visible databases and lazy-load objects when expanded.
+            if current_db.is_none() {
+                let schema_hash =
+                    compute_full_schema_hash(EngineKind::Mysql, &[], &[], &[], &[], &[]);
+                return Ok(SchemaSnapshot {
+                    conn_id: lease.conn_id,
+                    generation: lease.generation.0,
+                    schema_hash,
+                    schemas: databases,
+                    tables: Vec::new(),
+                    views: Vec::new(),
+                    indexes: Vec::new(),
+                    triggers: Vec::new(),
+                    routines: Vec::new(),
+                });
+            }
+
+            let target_schema = current_db.as_deref();
+            let tables = collect_mysql_tables(&pool, target_schema).await?;
+            let views = collect_mysql_views(&pool, target_schema)
+                .await
+                .unwrap_or_default();
+            let indexes = collect_mysql_indexes(&pool, target_schema)
+                .await
+                .unwrap_or_default();
+            let triggers = collect_mysql_triggers(&pool, target_schema)
+                .await
+                .unwrap_or_default();
+            let routines = collect_mysql_routines(&pool, target_schema)
+                .await
+                .unwrap_or_default();
             let schema_hash = compute_full_schema_hash(
                 EngineKind::Mysql,
                 &tables,
@@ -1293,7 +1399,7 @@ impl RivetDriver for MysqlDriver {
                 conn_id: lease.conn_id,
                 generation: lease.generation.0,
                 schema_hash,
-                schemas: current_db.into_iter().collect(),
+                schemas: databases,
                 tables,
                 views,
                 indexes,
@@ -1509,5 +1615,51 @@ pub fn encode_mysql_blob(bytes: &[u8]) -> ValueEnvelopeV2 {
         byte_len: bytes.len() as u64,
         preview_hex: hex,
         truncated: bytes.len() > PREVIEW_LIMIT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_mysql_database_names;
+
+    #[test]
+    fn merge_mysql_database_names_preserves_all_sibling_databases_when_active_db_is_set() {
+        let merged = merge_mysql_database_names(
+            vec![
+                "sys".into(),
+                "rivet_test".into(),
+                "mysql".into(),
+                "information_schema".into(),
+                "performance_schema".into(),
+                "rivet_test".into(),
+                "  ".into(),
+            ],
+            Some("rivet_test"),
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "information_schema",
+                "mysql",
+                "performance_schema",
+                "rivet_test",
+                "sys",
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_mysql_database_names_falls_back_to_current_db_when_show_databases_is_empty() {
+        let merged = merge_mysql_database_names(Vec::new(), Some("rivet_test"));
+        assert_eq!(merged, vec!["rivet_test"]);
+    }
+
+    #[test]
+    fn merge_mysql_database_names_handles_server_level_connection_without_current_db() {
+        let merged = merge_mysql_database_names(
+            vec!["sys".into(), "rivet_test".into(), "mysql".into()],
+            None,
+        );
+        assert_eq!(merged, vec!["mysql", "rivet_test", "sys"]);
     }
 }

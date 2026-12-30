@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { SchemaSnapshotDto } from '../ipc/query_v1';
 import {
   buildDropObjectSql,
+  collapseOtherSchemasForConnection,
   filterSchemaBucket,
   groupSnapshotBySchema,
   patchSingleObjectInSnapshot,
+  shouldDefaultCollapseSchema,
 } from './objectTree';
 
 const SAMPLE_SNAPSHOT: SchemaSnapshotDto = {
@@ -140,5 +142,66 @@ describe('Object Explorer v2 helpers (P0-B)', () => {
         name: 'v_vip_orders',
       }),
     ).toBe('DROP VIEW "v_vip_orders";');
+  });
+
+  it('keeps sibling MySQL databases visible and defaults only the active database to expanded', () => {
+    const mysqlSnap: SchemaSnapshotDto = {
+      connId: 'mysql-1',
+      generation: 2,
+      schemaHash: 'mysql-h1',
+      schemas: ['information_schema', 'mysql', 'performance_schema', 'rivet_test', 'sys'],
+      tables: [
+        {
+          schema: 'rivet_test',
+          name: 'orders',
+          columns: [{ name: 'id', dataType: 'bigint', nullable: false, isPrimaryKey: true }],
+        },
+      ],
+      views: [],
+      indexes: [],
+      triggers: [],
+      routines: [],
+    };
+
+    const buckets = groupSnapshotBySchema(mysqlSnap, 'mysql');
+    expect(buckets.map((b) => b.schema)).toEqual([
+      'information_schema',
+      'mysql',
+      'performance_schema',
+      'rivet_test',
+      'sys',
+    ]);
+    expect(buckets.find((b) => b.schema === 'rivet_test')?.tables.map((t) => t.name)).toEqual([
+      'orders',
+    ]);
+
+    // Server-level MySQL (no active database yet): all databases start collapsed.
+    for (const b of buckets) {
+      expect(shouldDefaultCollapseSchema('mysql', '', b.schema, buckets.length)).toBe(true);
+    }
+
+    // Active database selected: only the active database defaults to expanded; siblings stay collapsed.
+    expect(shouldDefaultCollapseSchema('mysql', 'rivet_test', 'rivet_test', buckets.length)).toBe(
+      false,
+    );
+    expect(shouldDefaultCollapseSchema('mysql', 'rivet_test', 'mysql', buckets.length)).toBe(true);
+    expect(shouldDefaultCollapseSchema('mysql', 'rivet_test', 'sys', buckets.length)).toBe(true);
+
+    // Single-database MySQL and non-MySQL engines remain expanded by default.
+    expect(shouldDefaultCollapseSchema('mysql', 'rivet_test', 'rivet_test', 1)).toBe(false);
+    expect(shouldDefaultCollapseSchema('postgres', 'app', 'public', 3)).toBe(false);
+    expect(shouldDefaultCollapseSchema('sqlite', 'main', 'main', 1)).toBe(false);
+  });
+
+  it('collapses stale per-schema overrides on the switched connection while keeping the target expanded', () => {
+    const prev = {
+      'mysql-1:rivet_test': true,
+      'mysql-1:mysql': false,
+      'pg-1:public': false,
+    };
+    expect(collapseOtherSchemasForConnection(prev, 'mysql-1', 'rivet_test')).toEqual({
+      'pg-1:public': false,
+      'mysql-1:rivet_test': false,
+    });
   });
 });

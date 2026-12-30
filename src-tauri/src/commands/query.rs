@@ -1,3 +1,4 @@
+use super::write_limit::{WriteLimit, WritePrompt};
 use super::write_outcome::{self, RemoteTx};
 use crate::api::protocol_v1::{
     ApiError, ErrorCode, QueryRequest, QueryStreamEventV1, QueryV1AckRequest, QueryV1AckResponse,
@@ -278,6 +279,27 @@ pub async fn execute_sql_write_with_mode(
     request: SqlExecuteWriteRequest,
     mode: SqlWriteMode,
 ) -> Result<SqlExecuteWriteResponse, ApiError> {
+    execute_with_limit(
+        window_label,
+        registry,
+        capabilities,
+        audit_sink,
+        request,
+        mode,
+        WriteLimit::default(),
+    )
+    .await
+}
+
+pub(super) async fn execute_with_limit(
+    window_label: &str,
+    registry: &ConnectionRegistry,
+    capabilities: &dyn CapabilityStore,
+    audit_sink: &dyn AuditSink,
+    request: SqlExecuteWriteRequest,
+    mode: SqlWriteMode,
+    limit: WriteLimit<'_>,
+) -> Result<SqlExecuteWriteResponse, ApiError> {
     let sql = request.sql.as_str();
     if sql.trim().is_empty() {
         return Err(ApiError::new(
@@ -299,27 +321,33 @@ pub async fn execute_sql_write_with_mode(
     let stmt = prepare_write(dialect, sql, mode, request.confirmed_target_name.as_deref())?;
     let count = stmt.script.len().max(1);
 
-    if cfg.read_only {
-        let token = request.write_capability.as_deref().ok_or_else(|| {
-            ApiError::new(
-                ErrorCode::Forbidden,
-                "write/DDL SQL on read-only/PROD connection requires an active WriteCapability",
-            )
-        })?;
-        capabilities
-            .verify_token(
-                token,
-                &lease,
-                &request.owner_id,
-                window_label,
-                CapabilityScope {
-                    sql_write: stmt.is_write,
-                    ddl: stmt.is_ddl,
-                    ..Default::default()
-                },
-            )
-            .map_err(ApiError::from)?;
-    }
+    let verify_access = || -> Result<(), ApiError> {
+        registry.driver_for_lease(&lease)?;
+        if cfg.read_only {
+            let token = request.write_capability.as_deref().ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::Forbidden,
+                    "write/DDL SQL on read-only/PROD connection requires an active WriteCapability",
+                )
+            })?;
+            capabilities
+                .verify_token(
+                    token,
+                    &lease,
+                    &request.owner_id,
+                    window_label,
+                    CapabilityScope {
+                        sql_write: stmt.is_write,
+                        ddl: stmt.is_ddl,
+                        ..Default::default()
+                    },
+                )
+                .map_err(ApiError::from)?;
+        }
+
+        Ok(())
+    };
+    verify_access()?;
 
     let audit_id = Uuid::new_v4().to_string();
     let payload_bytes = serde_json::to_vec(&serde_json::json!({
@@ -345,8 +373,8 @@ pub async fn execute_sql_write_with_mode(
             generation: lease.generation.0,
             owner_id_hash: hash_audit_field(&request.owner_id),
             action,
-            request_hash: stmt.hash,
-            target: stmt.target,
+            request_hash: stmt.hash.clone(),
+            target: stmt.target.clone(),
             before: Some(sealed_before),
             after: None,
             metadata: serde_json::json!({
@@ -362,7 +390,7 @@ pub async fn execute_sql_write_with_mode(
 
     let started = Instant::now();
     let exec_result =
-        run_write_transaction(driver.as_ref(), &lease, sql, stmt.is_ddl, &stmt.script).await;
+        run_write_transaction(driver.as_ref(), &lease, sql, &stmt, &limit, verify_access).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (rows_affected, statements) = match exec_result {
         Ok(res) => res,
@@ -566,14 +594,17 @@ async fn run_write_transaction(
     driver: &EngineDriver,
     lease: &ConnectionLease,
     sql: &str,
-    is_ddl: bool,
-    script: &[SqlConsoleStatement],
+    plan: &WritePlan,
+    limit: &WriteLimit<'_>,
+    verify_access: impl Fn() -> Result<(), ApiError>,
 ) -> Result<(u64, Vec<SqlStatementExecutionDto>), ApiError> {
     enum Tx {
         Sqlite(Connection),
         Postgres(RemoteTx<sqlx::Postgres>),
         Mysql(RemoteTx<sqlx::MySql>),
     }
+    let is_ddl = plan.is_ddl;
+    let script = &plan.script;
     let total_started = Instant::now();
     let closed = || ApiError::new(ErrorCode::ConnectionClosed, "SQL connection pool closed");
     let begin_error = |e: sqlx::Error| ApiError::new(ErrorCode::ConnectionFailed, e.to_string());
@@ -617,11 +648,24 @@ async fn run_write_transaction(
                         (affected, stmts)
                     });
             }
-            Tx::Mysql(RemoteTx::begin(&pool).await.map_err(begin_error)?)
+            let mut tx = RemoteTx::begin(&pool).await.map_err(begin_error)?;
+            if script.is_empty() {
+                super::write_limit::check_mysql_table(&mut tx, plan.kind, plan.target.as_ref())
+                    .await?;
+            } else {
+                let mut checked = std::collections::HashSet::new();
+                for part in script {
+                    let target = part.target_objects.first();
+                    if checked.insert(target.map(|t| (&t.schema, &t.name))) {
+                        super::write_limit::check_mysql_table(&mut tx, part.kind, target).await?;
+                    }
+                }
+            }
+            Tx::Mysql(tx)
         }
     };
 
-    let mut rows = 0;
+    let mut rows = 0u64;
     let mut executed_statements: Vec<SqlStatementExecutionDto> =
         Vec::with_capacity(script.len().max(1));
     for index in 0..script.len().max(1) {
@@ -661,7 +705,7 @@ async fn run_write_transaction(
         let stmt_elapsed_ms = stmt_started.elapsed().as_millis() as u64;
         match result {
             Ok(n) => {
-                rows += n;
+                rows = rows.saturating_add(n);
                 executed_statements.push(SqlStatementExecutionDto {
                     index: index + 1,
                     start_line: part.map(|s| s.start_line),
@@ -732,6 +776,27 @@ async fn run_write_transaction(
             }
         }
     }
+    if !is_ddl && limit.exceeded(rows) {
+        let decision = match verify_access() {
+            Ok(()) => limit
+                .confirm(rows, false)
+                .await
+                .and_then(|_| verify_access()),
+            Err(e) => Err(e),
+        };
+        if let Err(err) = decision {
+            let rolled_back = match tx {
+                Tx::Sqlite(conn) => conn.execute_batch("ROLLBACK").is_ok(),
+                Tx::Postgres(tx) => tx.rollback().await.is_ok(),
+                Tx::Mysql(tx) => tx.rollback().await.is_ok(),
+            };
+            return Err(if rolled_back {
+                err
+            } else {
+                write_outcome::unknown("rollback")
+            });
+        }
+    }
     match tx {
         Tx::Sqlite(conn) => conn
             .execute_batch("COMMIT")
@@ -783,6 +848,7 @@ pub fn sql_analyze(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn sql_execute_write(
     window: WebviewWindow,
     registry: State<'_, Arc<ConnectionRegistry>>,
@@ -791,6 +857,7 @@ pub async fn sql_execute_write(
     audit_store: State<'_, Arc<SqliteAuditStore>>,
     request: SqlExecuteWriteRequest,
     mode: Option<SqlWriteMode>,
+    on_confirm: Channel<WritePrompt>,
 ) -> Result<SqlExecuteWriteResponse, ApiError> {
     let mode = mode.unwrap_or_default();
     if mode == SqlWriteMode::Script
@@ -803,13 +870,14 @@ pub async fn sql_execute_write(
             "手动事务中请逐条执行。要整段运行，请先提交或回滚当前事务。",
         ));
     }
-    execute_sql_write_with_mode(
+    execute_with_limit(
         window.label(),
         registry.as_ref(),
         capabilities.as_ref(),
         audit_store.as_ref(),
         request,
         mode,
+        WriteLimit::desktop(&window, on_confirm),
     )
     .await
 }

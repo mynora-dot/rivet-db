@@ -25,6 +25,7 @@ export interface AppSettingsDto {
   prodUnlockDefaultTtlSeconds: number;
   auditRetentionDays: number;
   confirmDangerousSql: boolean;
+  sqlWriteConfirmRows: number;
 
   updateAutoCheck: boolean;
   updateChannel: UpdateChannel;
@@ -52,6 +53,7 @@ export const DEFAULT_APP_SETTINGS: AppSettingsDto = {
   prodUnlockDefaultTtlSeconds: 900,
   auditRetentionDays: 30,
   confirmDangerousSql: true,
+  sqlWriteConfirmRows: 100,
   updateAutoCheck: true,
   updateChannel: 'stable',
   updateServerUrl: DEFAULT_SHIPHUB_SERVER_URL,

@@ -19,6 +19,8 @@ use tempfile::TempDir;
 use url::Url;
 use uuid::Uuid;
 
+#[path = "reliability/integrity.rs"]
+mod integrity;
 #[path = "reliability/load.rs"]
 mod load;
 #[path = "reliability/silence.rs"]
@@ -149,6 +151,7 @@ impl Observer {
 }
 
 enum Scenario {
+    Integrity,
     Million,
     Disconnect,
     Restore,
@@ -188,6 +191,7 @@ async fn with_table(engine: EngineKind, scenario: Scenario) {
     .await;
     let run = async {
         match scenario {
+            Scenario::Integrity => integrity::remote(engine, &table, &mut db).await,
             Scenario::Million => million(engine, &table, &mut db).await,
             Scenario::Disconnect => disconnect_transaction(engine, &table, &mut db).await,
             Scenario::Restore => restore(engine, &table, &mut db).await,

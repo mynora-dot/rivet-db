@@ -23,6 +23,9 @@ export interface DatabaseEngineSpec {
   icon: React.ComponentType<IconProps>;
   defaultPort: string;
   defaultUsername: string;
+  defaultDatabase: string;
+  databaseRequired: boolean;
+  databaseLabel: string;
   supportsNetwork: boolean;
   supportsSchema: boolean;
   uriSchemes: string[];
@@ -51,25 +54,31 @@ export const DATABASE_ENGINES: ReadonlyArray<DatabaseEngineSpec> = [
     icon: IconEnginePostgres,
     defaultPort: '5432',
     defaultUsername: 'postgres',
+    defaultDatabase: 'postgres',
+    databaseRequired: false,
+    databaseLabel: '初始数据库',
     supportsNetwork: true,
     supportsSchema: true,
     uriSchemes: ['postgres', 'postgresql'],
-    databasePlaceholder: 'postgres',
+    databasePlaceholder: 'postgres（留空默认 postgres）',
     namePlaceholder: '例如 Production Primary',
     keywords: ['postgres', 'postgresql', 'pg', 'pgsql', '5432', '关系型'],
   },
   {
     id: 'mysql',
     name: 'MySQL',
-    subtitle: '端口 3306 · 网络连接',
+    subtitle: '端口 3306 · 实例级免填库名',
     category: 'relational',
     icon: IconEngineMysql,
     defaultPort: '3306',
     defaultUsername: 'root',
+    defaultDatabase: '',
+    databaseRequired: false,
+    databaseLabel: '默认数据库',
     supportsNetwork: true,
     supportsSchema: false,
     uriSchemes: ['mysql', 'mysqls'],
-    databasePlaceholder: 'ecommerce',
+    databasePlaceholder: '可选，留空连接整个实例',
     namePlaceholder: '例如 Shop Staging DB',
     keywords: ['mysql', 'mariadb', '3306', '关系型'],
   },
@@ -81,6 +90,9 @@ export const DATABASE_ENGINES: ReadonlyArray<DatabaseEngineSpec> = [
     icon: IconEngineSqlite,
     defaultPort: '',
     defaultUsername: '',
+    defaultDatabase: '',
+    databaseRequired: true,
+    databaseLabel: '文件路径',
     supportsNetwork: false,
     supportsSchema: false,
     uriSchemes: ['sqlite', 'sqlite3'],

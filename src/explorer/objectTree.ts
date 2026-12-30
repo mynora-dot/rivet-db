@@ -308,3 +308,48 @@ export function buildDropObjectSql(
       return `DROP PROCEDURE ${qualified};`;
   }
 }
+
+/**
+ * Determines whether a schema / database node in the explorer tree should
+ * default to collapsed when the user has not explicitly toggled it.
+ *
+ * For MySQL connections that list multiple server databases, only the active
+ * database (when one is selected) defaults to expanded so sibling databases
+ * stay visible without all exploding open at once.
+ */
+export function shouldDefaultCollapseSchema(
+  engine: string | undefined,
+  activeDatabase: string | undefined,
+  schema: string,
+  totalBuckets: number,
+): boolean {
+  if (engine !== 'mysql' || totalBuckets <= 1) return false;
+  const active = (activeDatabase ?? '').trim();
+  return schema !== active;
+}
+
+/**
+ * Updates `collapsedSchemas` after switching the active database on a
+ * connection: clears stale per-schema toggle overrides for that connection
+ * (so non-active databases collapse back to default instead of appearing open
+ * with empty objects after the snapshot refreshes) and explicitly keeps the
+ * newly activated database expanded.
+ */
+export function collapseOtherSchemasForConnection(
+  prev: Record<string, boolean>,
+  connId: string,
+  expandedSchema: string,
+): Record<string, boolean> {
+  const prefix = `${connId}:`;
+  const next: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(prev)) {
+    if (!k.startsWith(prefix)) {
+      next[k] = v;
+    }
+  }
+  const target = expandedSchema.trim();
+  if (target) {
+    next[`${connId}:${target}`] = false;
+  }
+  return next;
+}

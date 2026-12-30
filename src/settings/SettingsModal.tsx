@@ -1089,6 +1089,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <div className="rv-settings-row">
                     <div>
+                      <div className="rv-settings-label">SQL 提交前确认行数</div>
+                      <div className="rv-settings-hint">单句、脚本或手动事务累计影响行数超过此值时，需核对行数才能提交。</div>
+                    </div>
+                    <div className="rv-segmented">
+                      {[1, 10, 100, 1000, 10000].map((rows) => (
+                        <button type="button" key={rows}
+                          className={`rv-seg-btn mono ${settings.sqlWriteConfirmRows === rows ? 'is-active' : ''}`}
+                          onClick={() => void patchSetting({ sqlWriteConfirmRows: rows })}>
+                          {rows} 行
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="rv-settings-row">
+                    <div>
                       <div className="rv-settings-label">高危 SQL 写入提示增强</div>
                       <div className="rv-settings-hint">
                         执行 DELETE/UPDATE/DDL 前在控制台突出显示 SQL Guard 风险摘要

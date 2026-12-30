@@ -66,6 +66,11 @@ description = "Allow guarded single writes, single DDL, or transactional DML scr
 commands.allow = ["sql_execute_write"]
 
 [[permission]]
+identifier = "allow-sql-write-decide"
+description = "Respond to the pending row-count confirmation in this window"
+commands.allow = ["sql_write_decide"]
+
+[[permission]]
 identifier = "allow-connection-ping"
 description = "Allow pinging a registered database connection lease"
 commands.allow = ["connection_ping"]

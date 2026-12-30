@@ -11,6 +11,7 @@ pub mod settings;
 pub mod transaction;
 pub mod transfer;
 pub mod workspace;
+pub mod write_limit;
 mod write_outcome;
 
 use crate::protocol::{
