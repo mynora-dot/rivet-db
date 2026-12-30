@@ -38,7 +38,6 @@ import {
   IconSearch,
   IconSettings,
   IconShare2,
-  IconSparkles,
   IconSquare,
   IconStar,
   IconSun,
@@ -61,9 +60,15 @@ import {
   NvIconSync,
   NvIconTable,
   NvIconView,
+  NvMiniCheck,
+  NvMiniColumn,
+  NvMiniConn,
   NvMiniDb,
+  NvMiniForeignKey,
   NvMiniFunction,
   NvMiniIndex,
+  NvMiniPlug,
+  NvMiniPrimaryKey,
   NvMiniQuery,
   NvMiniTable,
   NvMiniTrigger,
@@ -97,6 +102,27 @@ import {
   shouldDefaultCollapseSchema,
   type ObjectCategoryKey,
 } from './explorer/objectTree';
+import {
+  buildAlterDatabaseSql,
+  buildClearTableSql,
+  buildConnectionShareText,
+  buildCopyTableSql,
+  buildCreateCheckTemplateSql,
+  buildCreateDatabaseSql,
+  buildCreateTriggerTemplateSql,
+  buildDataDictionaryMarkdown,
+  buildDropColumnSql,
+  buildDropDatabaseSql,
+  buildDropForeignKeySql,
+  buildGrantTemplateSql,
+  buildRenameColumnSql,
+  buildRenameIndexSql,
+  buildSampleInsertSql,
+  buildTableMaintenanceSql,
+  buildTruncateTableSql,
+  CONNECTION_COLOR_PRESETS,
+  type TableMaintenanceOp,
+} from './explorer/sidebarActions';
 import { ErDiagram } from './er/ErDiagram';
 import { OpsWorkbench } from './ops/OpsWorkbench';
 import {
@@ -2167,6 +2193,7 @@ function SchemaTabPane({
         generation={generation}
         isProd={isProd}
         mode={isCreateMode ? 'create' : 'alter'}
+        initialSection={tab.schemaSection ?? 'columns'}
         tableName={isCreateMode ? draftTableName : tableName}
         onChangeTableName={isCreateMode ? handleChangeTableName : undefined}
         columns={columns}
@@ -2210,11 +2237,22 @@ function SchemaTabPane({
 
 const LEFT_SIDEBAR_STORAGE_KEY = 'rivet.leftSidebarWidth';
 const RIGHT_SIDEBAR_STORAGE_KEY = 'rivet.rightSidebarWidth';
-const LEFT_SIDEBAR_DEFAULT = 244;
-const LEFT_SIDEBAR_MIN = 180;
-const RIGHT_SIDEBAR_DEFAULT = 268;
-const RIGHT_SIDEBAR_MIN = 220;
+const LEFT_SIDEBAR_DEFAULT = 212;
+const LEFT_SIDEBAR_MIN = 172;
+const RIGHT_SIDEBAR_DEFAULT = 220;
+const RIGHT_SIDEBAR_MIN = 192;
 const SIDEBAR_MAX = 520;
+
+function getResponsiveSidebarDefault(side: 'left' | 'right'): number {
+  if (typeof window === 'undefined') {
+    return side === 'left' ? LEFT_SIDEBAR_DEFAULT : RIGHT_SIDEBAR_DEFAULT;
+  }
+  const vw = window.innerWidth;
+  if (side === 'left') {
+    return Math.round(Math.max(200, Math.min(236, vw * 0.165)));
+  }
+  return Math.round(Math.max(208, Math.min(244, vw * 0.17)));
+}
 
 function clampSidebarWidth(width: number, min: number, fallback: number): number {
   if (!Number.isFinite(width)) return fallback;
@@ -2236,14 +2274,22 @@ function loadStoredSidebarWidth(key: string, min: number, fallback: number): num
   }
 }
 
+function hasStoredSidebarWidth(key: string): boolean {
+  try {
+    return Boolean(window.localStorage.getItem(key));
+  } catch {
+    return false;
+  }
+}
+
 function App() {
   const [dataset, setDataset] = useState<DatasetInfo | null>(null);
   const [railPanel, setRailPanel] = useState<'explorer' | 'saved' | 'history'>('explorer');
   const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(() =>
-    loadStoredSidebarWidth(LEFT_SIDEBAR_STORAGE_KEY, LEFT_SIDEBAR_MIN, LEFT_SIDEBAR_DEFAULT),
+    loadStoredSidebarWidth(LEFT_SIDEBAR_STORAGE_KEY, LEFT_SIDEBAR_MIN, getResponsiveSidebarDefault('left')),
   );
   const [rightSidebarWidth, setRightSidebarWidth] = useState<number>(() =>
-    loadStoredSidebarWidth(RIGHT_SIDEBAR_STORAGE_KEY, RIGHT_SIDEBAR_MIN, RIGHT_SIDEBAR_DEFAULT),
+    loadStoredSidebarWidth(RIGHT_SIDEBAR_STORAGE_KEY, RIGHT_SIDEBAR_MIN, getResponsiveSidebarDefault('right')),
   );
   const [resizingPane, setResizingPane] = useState<'left' | 'right' | null>(null);
   const [savedQueries, setSavedQueries] = useState<SavedQueryDto[]>([]);
@@ -2272,6 +2318,7 @@ function App() {
   const [objectsViewActive, setObjectsViewActive] = useState(false);
   const [objectsCategory, setObjectsCategory] = useState<ObjectsCategory>('tables');
   const [objectsSelectedTable, setObjectsSelectedTable] = useState<string | null>(null);
+  const [objectsActiveSchema, setObjectsActiveSchema] = useState<string | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [opsInitialSubView, setOpsInitialSubView] = useState<OpsSubView>('backup');
@@ -2365,7 +2412,11 @@ function App() {
     };
   }, [statusConnPopoverOpen]);
   const [collapsedSchemas, setCollapsedSchemas] = useState<Record<string, boolean>>({});
+  const [openedSchemas, setOpenedSchemas] = useState<Record<string, boolean>>({});
   const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({});
+  const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
+  const [expandedTableSubs, setExpandedTableSubs] = useState<Record<string, boolean>>({});
+  const [selectedTreeNodeKey, setSelectedTreeNodeKey] = useState<string | null>(null);
   const [loadingCatByKey, setLoadingCatByKey] = useState<Record<string, boolean>>({});
   const [reconnectingByConnId, setReconnectingByConnId] = useState<Record<string, boolean>>({});
   const [dropObjectModal, setDropObjectModal] = useState<{
@@ -2394,13 +2445,81 @@ function App() {
   }>({ mode: 'create' });
   const [deleteConnTarget, setDeleteConnTarget] = useState<ConnectionView | null>(null);
   const [tableActionModal, setTableActionModal] = useState<{
-    kind: 'rename' | 'truncate' | 'drop';
+    kind: 'rename' | 'clear' | 'truncate' | 'drop';
     conn: import('./store/connection').ConnectionView;
     generation: number;
     table: SchemaTableDto;
   } | null>(null);
   const [tableActionInput, setTableActionInput] = useState('');
   const [tableActionRunning, setTableActionRunning] = useState(false);
+
+  // Navicat 1:1 sidebar enhancements: connection colors, custom object groups, clipboard, prompt & data dictionary modals
+  const [connColorsById, setConnColorsById] = useState<Record<string, string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('rivet.connColors.v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [objectGroupsByScope, setObjectGroupsByScope] = useState<
+    Record<string, { groups: string[]; assignments: Record<string, string> }>
+  >(() => {
+    try {
+      const raw = window.localStorage.getItem('rivet.objectGroups.v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object'
+        ? (parsed as Record<string, { groups: string[]; assignments: Record<string, string> }>)
+        : {};
+    } catch {
+      return {};
+    }
+  });
+  const [copiedSidebarObj, setCopiedSidebarObj] = useState<{
+    kind: 'table' | 'view' | 'routine' | 'query';
+    connId: string;
+    engine: import('./store/connection').EngineKind;
+    schema: string;
+    name: string;
+    sqlText?: string;
+  } | null>(null);
+  const [sidebarPromptModal, setSidebarPromptModal] = useState<{
+    kind:
+      | 'create-db'
+      | 'edit-db'
+      | 'drop-db'
+      | 'new-conn-group'
+      | 'new-obj-group'
+      | 'rename-col'
+      | 'drop-col'
+      | 'rename-index'
+      | 'drop-fk'
+      | 'rename-fk'
+      | 'rename-query';
+    title: string;
+    conn: ConnectionView;
+    generation: number;
+    schema?: string;
+    tableName?: string;
+    targetName?: string;
+    scopeKey?: string;
+    savedQuery?: SavedQueryDto;
+    danger?: boolean;
+  } | null>(null);
+  const [sidebarPromptValue, setSidebarPromptValue] = useState('');
+  const [sidebarPromptExtra1, setSidebarPromptExtra1] = useState('utf8mb4');
+  const [sidebarPromptExtra2, setSidebarPromptExtra2] = useState('utf8mb4_0900_ai_ci');
+  const [sidebarPromptBusy, setSidebarPromptBusy] = useState(false);
+  const [dataDictModal, setDataDictModal] = useState<{
+    title: string;
+    markdown: string;
+    filename: string;
+  } | null>(null);
+  const sqlFileInputRef = useRef<HTMLInputElement | null>(null);
+  const sqlFileTargetConnIdRef = useRef<string | null>(null);
   const [savedQuerySearch, setSavedQuerySearch] = useState('');
   const [collapsedSavedFolders, setCollapsedSavedFolders] = useState<Record<string, boolean>>({});
   const [editingSavedFolder, setEditingSavedFolder] = useState<{
@@ -2481,7 +2600,7 @@ function App() {
   );
 
   const resetSidebarWidth = useCallback((side: 'left' | 'right') => {
-    const next = side === 'left' ? LEFT_SIDEBAR_DEFAULT : RIGHT_SIDEBAR_DEFAULT;
+    const next = getResponsiveSidebarDefault(side);
     const key = side === 'left' ? LEFT_SIDEBAR_STORAGE_KEY : RIGHT_SIDEBAR_STORAGE_KEY;
     if (side === 'left') {
       setLeftSidebarWidth(next);
@@ -2489,7 +2608,7 @@ function App() {
       setRightSidebarWidth(next);
     }
     try {
-      window.localStorage.setItem(key, String(next));
+      window.localStorage.removeItem(key);
     } catch {
       // Ignore restricted storage environments
     }
@@ -2497,8 +2616,18 @@ function App() {
 
   useEffect(() => {
     const onResize = () => {
-      setLeftSidebarWidth((w) => clampSidebarWidth(w, LEFT_SIDEBAR_MIN, LEFT_SIDEBAR_DEFAULT));
-      setRightSidebarWidth((w) => clampSidebarWidth(w, RIGHT_SIDEBAR_MIN, RIGHT_SIDEBAR_DEFAULT));
+      const leftDef = getResponsiveSidebarDefault('left');
+      const rightDef = getResponsiveSidebarDefault('right');
+      setLeftSidebarWidth((w) =>
+        hasStoredSidebarWidth(LEFT_SIDEBAR_STORAGE_KEY)
+          ? clampSidebarWidth(w, LEFT_SIDEBAR_MIN, leftDef)
+          : leftDef,
+      );
+      setRightSidebarWidth((w) =>
+        hasStoredSidebarWidth(RIGHT_SIDEBAR_STORAGE_KEY)
+          ? clampSidebarWidth(w, RIGHT_SIDEBAR_MIN, rightDef)
+          : rightDef,
+      );
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
@@ -3624,15 +3753,19 @@ function App() {
         conn.engine === 'mysql'
           ? `ALTER TABLE ${qualified} RENAME TO ${q(nextName)};`
           : `ALTER TABLE ${qualified} RENAME TO ${q(nextName)};`;
+    } else if (kind === 'clear') {
+      if (tableActionInput.trim() !== table.name) {
+        toast.warn(`请输入准确表名 ${table.name}`);
+        return;
+      }
+      sql = buildClearTableSql(conn.engine, table.schema, table.name);
+      confirmedTargetName = table.name;
     } else if (kind === 'truncate') {
       if (tableActionInput.trim() !== table.name) {
         toast.warn(`请输入准确表名 ${table.name}`);
         return;
       }
-      sql =
-        conn.engine === 'sqlite'
-          ? `DELETE FROM ${qualified};`
-          : `TRUNCATE TABLE ${qualified};`;
+      sql = buildTruncateTableSql(conn.engine, table.schema, table.name);
       confirmedTargetName = table.name;
     } else {
       if (tableActionInput.trim() !== table.name) {
@@ -3670,6 +3803,336 @@ function App() {
       setTableActionRunning(false);
     }
   };
+
+  const handleSetConnectionColor = useCallback((connId: string, hex: string | null) => {
+    setConnColorsById((prev) => {
+      const next = { ...prev };
+      if (!hex) delete next[connId];
+      else next[connId] = hex;
+      try {
+        window.localStorage.setItem('rivet.connColors.v1', JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSetConnectionGroup = useCallback(
+    async (conn: ConnectionView, nextGroup: string | null) => {
+      const clean = nextGroup?.trim() ? nextGroup.trim() : null;
+      if (!isTauriRuntime) {
+        registerConnection({ ...conn, groupName: clean }, generationById[conn.id] ?? 1);
+        toast.success(clean ? `已将「${conn.name}」移至组「${clean}」` : `已将「${conn.name}」移出分组`);
+        return;
+      }
+      try {
+        const updated = await updateConnectionMeta({
+          connId: conn.id,
+          groupName: clean,
+          favorite: Boolean(conn.favorite),
+          sortOrder: conn.sortOrder ?? 0,
+        });
+        registerConnection(connectionSummaryToView(updated), updated.generation);
+        toast.success(clean ? `已将「${conn.name}」移至组「${clean}」` : `已将「${conn.name}」移出分组`);
+      } catch (err) {
+        toast.error(`更新连接分组失败: ${formatIpcError(err)}`);
+      }
+    },
+    [generationById, registerConnection],
+  );
+
+  const handleAddObjectGroup = useCallback((scopeKey: string, groupName: string) => {
+    const clean = groupName.trim();
+    if (!clean) return;
+    setObjectGroupsByScope((prev) => {
+      const existing = prev[scopeKey] ?? { groups: [], assignments: {} };
+      const groups = existing.groups.includes(clean)
+        ? existing.groups
+        : [...existing.groups, clean];
+      const next = { ...prev, [scopeKey]: { ...existing, groups } };
+      try {
+        window.localStorage.setItem('rivet.objectGroups.v1', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleAssignObjectGroup = useCallback(
+    (scopeKey: string, objName: string, groupName: string | null) => {
+      setObjectGroupsByScope((prev) => {
+        const existing = prev[scopeKey] ?? { groups: [], assignments: {} };
+        const assignments = { ...existing.assignments };
+        const groups = [...existing.groups];
+        if (groupName && groupName.trim()) {
+          const clean = groupName.trim();
+          if (!groups.includes(clean)) groups.push(clean);
+          assignments[objName] = clean;
+        } else {
+          delete assignments[objName];
+        }
+        const next = { ...prev, [scopeKey]: { groups, assignments } };
+        try {
+          window.localStorage.setItem('rivet.objectGroups.v1', JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const triggerLoadSqlFile = useCallback((connId: string) => {
+    sqlFileTargetConnIdRef.current = connId;
+    if (sqlFileInputRef.current) {
+      sqlFileInputRef.current.value = '';
+      sqlFileInputRef.current.click();
+    }
+  }, []);
+
+  const handleSqlFileSelected = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const targetConnId = sqlFileTargetConnIdRef.current || activeConn?.id || 'sqlite-default';
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = typeof reader.result === 'string' ? reader.result : '';
+        openTab({
+          kind: 'sql',
+          title: file.name,
+          connId: targetConnId,
+          sqlText: text || `-- 已加载空 SQL 文件: ${file.name}\n`,
+        });
+        toast.success(`已加载 SQL 文件「${file.name}」，可核对后点击运行`);
+      };
+      reader.onerror = () => toast.error(`读取 SQL 文件失败: ${file.name}`);
+      reader.readAsText(file);
+    },
+    [activeConn?.id, openTab],
+  );
+
+  const openDataDictionary = useCallback(
+    (conn: ConnectionView, schema: string, tables: SchemaTableDto[], titleSuffix?: string) => {
+      const markdown = buildDataDictionaryMarkdown({
+        connName: conn.name,
+        engine: conn.engine,
+        schema,
+        tables,
+      });
+      setDataDictModal({
+        title: titleSuffix ? `数据字典 · ${titleSuffix}` : `数据字典 · ${schema}`,
+        markdown,
+        filename: `${(titleSuffix || schema).replace(/[^\w.-]+/g, '_')}_dictionary.md`,
+      });
+    },
+    [],
+  );
+
+  const openSidebarPrompt = useCallback(
+    (
+      spec: NonNullable<typeof sidebarPromptModal>,
+      initialValue = '',
+      extra1 = 'utf8mb4',
+      extra2 = 'utf8mb4_0900_ai_ci',
+    ) => {
+      setSidebarPromptValue(initialValue);
+      setSidebarPromptExtra1(extra1);
+      setSidebarPromptExtra2(extra2);
+      setSidebarPromptModal(spec);
+    },
+    [],
+  );
+
+  const handleConfirmSidebarPrompt = useCallback(async () => {
+    if (!sidebarPromptModal || sidebarPromptBusy) return;
+    const spec = sidebarPromptModal;
+    const val = sidebarPromptValue.trim();
+
+    if (spec.kind === 'new-conn-group') {
+      if (!val) {
+        toast.warn('请输入组名');
+        return;
+      }
+      setSidebarPromptBusy(true);
+      try {
+        await handleSetConnectionGroup(spec.conn, val);
+        setSidebarPromptModal(null);
+      } finally {
+        setSidebarPromptBusy(false);
+      }
+      return;
+    }
+
+    if (spec.kind === 'new-obj-group') {
+      if (!val || !spec.scopeKey) {
+        toast.warn('请输入组名');
+        return;
+      }
+      handleAddObjectGroup(spec.scopeKey, val);
+      if (spec.targetName) {
+        handleAssignObjectGroup(spec.scopeKey, spec.targetName, val);
+      }
+      toast.success(`已创建分组「${val}」`);
+      setSidebarPromptModal(null);
+      return;
+    }
+
+    if (spec.kind === 'rename-query' && spec.savedQuery) {
+      if (!val) {
+        toast.warn('请输入查询名称');
+        return;
+      }
+      if (!isTauriRuntime) {
+        setSavedQueries((prev) =>
+          prev.map((q) => (q.id === spec.savedQuery!.id ? { ...q, title: val } : q)),
+        );
+        toast.success(`已重命名查询为「${val}」`);
+        setSidebarPromptModal(null);
+        return;
+      }
+      setSidebarPromptBusy(true);
+      try {
+        await saveNamedQuery({
+          id: spec.savedQuery.id,
+          connId: spec.savedQuery.connId ?? null,
+          title: val,
+          sqlText: spec.savedQuery.sqlText,
+          folder: spec.savedQuery.folder ?? null,
+        });
+        await refreshSavedQueries();
+        toast.success(`已重命名查询为「${val}」`);
+        setSidebarPromptModal(null);
+      } catch (err) {
+        toast.error(`重命名失败: ${formatIpcError(err)}`);
+      } finally {
+        setSidebarPromptBusy(false);
+      }
+      return;
+    }
+
+    let sql = '';
+    let tabTitle = spec.title;
+    let confirmedTargetName: string | null = null;
+    if (spec.kind === 'create-db') {
+      if (!val) {
+        toast.warn('请输入新数据库名称');
+        return;
+      }
+      sql = buildCreateDatabaseSql(spec.conn.engine, val, sidebarPromptExtra1, sidebarPromptExtra2);
+      tabTitle = `新建数据库 · ${val}`;
+    } else if (spec.kind === 'edit-db') {
+      sql = buildAlterDatabaseSql(
+        spec.conn.engine,
+        spec.schema || spec.conn.database,
+        sidebarPromptExtra1,
+        sidebarPromptExtra2,
+      );
+      tabTitle = `编辑数据库 · ${spec.schema || spec.conn.database}`;
+    } else if (spec.kind === 'drop-db') {
+      const expected = spec.schema || spec.conn.database;
+      if (val !== expected) {
+        toast.warn(`请输入准确数据库名 ${expected}`);
+        return;
+      }
+      sql = buildDropDatabaseSql(spec.conn.engine, expected);
+      confirmedTargetName = expected;
+      tabTitle = `删除数据库 · ${expected}`;
+    } else if (spec.kind === 'rename-col' && spec.tableName && spec.targetName) {
+      if (!val || val === spec.targetName) {
+        toast.warn('请输入不同的新字段名');
+        return;
+      }
+      sql = buildRenameColumnSql(spec.conn.engine, spec.schema, spec.tableName, spec.targetName, val);
+    } else if (spec.kind === 'drop-col' && spec.tableName && spec.targetName) {
+      if (val !== spec.targetName) {
+        toast.warn(`请输入准确字段名 ${spec.targetName}`);
+        return;
+      }
+      sql = buildDropColumnSql(spec.conn.engine, spec.schema, spec.tableName, spec.targetName);
+      confirmedTargetName = spec.targetName;
+    } else if (spec.kind === 'rename-index' && spec.tableName && spec.targetName) {
+      if (!val || val === spec.targetName) {
+        toast.warn('请输入不同的新索引名');
+        return;
+      }
+      sql = buildRenameIndexSql(spec.conn.engine, spec.schema, spec.tableName, spec.targetName, val);
+    } else if (spec.kind === 'drop-fk' && spec.tableName && spec.targetName) {
+      if (val !== spec.targetName) {
+        toast.warn(`请输入准确外键名 ${spec.targetName}`);
+        return;
+      }
+      sql = buildDropForeignKeySql(spec.conn.engine, spec.schema, spec.tableName, spec.targetName);
+      confirmedTargetName = spec.targetName;
+    } else if (spec.kind === 'rename-fk' && spec.tableName && spec.targetName) {
+      if (!val || val === spec.targetName) {
+        toast.warn('请输入不同的新外键名');
+        return;
+      }
+      sql =
+        spec.conn.engine === 'postgres'
+          ? `ALTER TABLE ${quoteSqlIdent(spec.conn.engine, spec.tableName)} RENAME CONSTRAINT ${quoteSqlIdent(spec.conn.engine, spec.targetName)} TO ${quoteSqlIdent(spec.conn.engine, val)};`
+          : `-- MySQL / SQLite 重命名外键需重建约束，请核对后执行：\n-- 建议在「设计表 -> 外键」中修改名称。`;
+    }
+
+    if (!sql) return;
+
+    if (!isTauriRuntime || sql.trimStart().startsWith('--')) {
+      openTab({
+        kind: 'sql',
+        title: tabTitle,
+        connId: spec.conn.id,
+        sqlText: sql,
+      });
+      setSidebarPromptModal(null);
+      toast.info('已生成 SQL 脚本并打开查询窗口');
+      return;
+    }
+
+    setSidebarPromptBusy(true);
+    try {
+      const cap = capabilityByConnId[spec.conn.id];
+      const res = await executeSqlWrite({
+        connId: spec.conn.id,
+        generation: spec.generation,
+        ownerId: activeTab?.id ?? 'main',
+        sql,
+        writeCapability: cap?.token ?? null,
+        confirmedTargetName,
+      });
+      toast.success(res.message || '操作已执行');
+      setSidebarPromptModal(null);
+      void refreshSchemaForConn(spec.conn.id, spec.generation, true);
+    } catch (err) {
+      const notice = writeNotice(err, true);
+      if (notice) {
+        setSidebarPromptModal(null);
+        toast.warn(notice.message);
+        void refreshSchemaForConn(spec.conn.id, spec.generation, true);
+      } else {
+        toast.error(`执行失败: ${formatIpcError(err)}`);
+      }
+    } finally {
+      setSidebarPromptBusy(false);
+    }
+  }, [
+    activeTab?.id,
+    capabilityByConnId,
+    handleAddObjectGroup,
+    handleAssignObjectGroup,
+    handleSetConnectionGroup,
+    openTab,
+    refreshSavedQueries,
+    refreshSchemaForConn,
+    sidebarPromptBusy,
+    sidebarPromptExtra1,
+    sidebarPromptExtra2,
+    sidebarPromptModal,
+    sidebarPromptValue,
+  ]);
 
   return (
     <div className={`rv-app ${activeConn?.environment === 'PROD' ? 'is-prod' : ''}`}>
@@ -3997,72 +4460,44 @@ function App() {
           </div>
         </div>
 
-        {/* Right Utility Cluster */}
+        {/* Right Utility Cluster (Navicat-Calm Icon-Only Controls; PROD Safety Guard Shown Only on PROD) */}
         <div className="rv-nv-topbar-right">
-          {activeConn && (
-            <div className={`rv-nv-conn-pill ${activeConn.environment === 'PROD' ? 'is-prod' : ''}`}>
-              <span className={`rv-env-dot ${envClass}`} />
-              <span
-                className="rv-nv-conn-pill-name rv-truncate"
-                title={`${activeConn.name}${activeConn.database ? ` · ${activeConn.database}` : ' · 实例级连接'}`}
-              >
-                {activeConn.name}
-              </span>
-              <span className={`rv-env-tag mono ${envClass}`}>{activeConn.environment}</span>
-              {activeConn.environment === 'PROD' ? (
-                isProdUnlocked ? (
-                  <button
-                    type="button"
-                    className="rv-lock-chip is-temp-unlocked is-clickable mono"
-                    onClick={handleRelockProd}
-                    title="临时写入已解锁；点击立即复锁为只读"
-                  >
-                    <IconUnlock size={11} />
-                    <span>复锁</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="rv-lock-chip is-ro is-clickable mono"
-                    onClick={() => openModal('unlockProd')}
-                    title="生产只读保护已启用；点击申请临时解锁"
-                  >
-                    <IconLock size={11} />
-                    <span>只读</span>
-                  </button>
-                )
+          {activeConn?.environment === 'PROD' && (
+            <>
+              {isProdUnlocked ? (
+                <button
+                  type="button"
+                  className="rv-nv-prod-guard is-unlocked mono"
+                  onClick={handleRelockProd}
+                  title="生产环境临时写入已解锁；点击立即复锁为只读"
+                >
+                  <IconUnlock size={12} />
+                  <span>PROD 复锁</span>
+                </button>
               ) : (
-                effectiveReadOnly && (
-                  <span className="rv-lock-chip mono is-ro" title="当前连接为只读模式">
-                    <IconLock size={11} />
-                  </span>
-                )
+                <button
+                  type="button"
+                  className="rv-nv-prod-guard is-locked mono"
+                  onClick={() => openModal('unlockProd')}
+                  title="生产环境只读保护已启用；点击申请临时解锁"
+                >
+                  <IconLock size={12} />
+                  <span>PROD 只读</span>
+                </button>
               )}
-            </div>
+              <span className="rv-nv-sep-sm" aria-hidden="true" />
+            </>
           )}
 
           <button
             type="button"
-            className={`rv-nv-util-pill is-ai ${rightInspectorOpen && rightInspectorTab === 'ai' ? 'is-active' : ''}`}
-            onClick={() => openDockedAiAssistant(undefined, { toggleIfAlreadyOpen: true })}
-            title="切换右侧 AI SQL 多轮助手（Schema-Only）"
-            aria-pressed={rightInspectorOpen && rightInspectorTab === 'ai'}
-          >
-            <IconSparkles size={13} />
-            <span>AI</span>
-          </button>
-
-          <button
-            type="button"
-            className="rv-nv-util-pill"
+            className="rv-nv-icon-btn"
             onClick={toggleCommandPalette}
-            title="打开命令面板 (Ctrl+K)"
+            title="命令面板 (Ctrl+K)"
+            aria-label="打开命令面板"
           >
-            <IconSearch size={12} />
-            <kbd className="mono">Ctrl+K</kbd>
+            <IconSearch size={14} />
           </button>
-
-          <span className="rv-nv-sep-sm" aria-hidden="true" />
 
           <button
             type="button"
@@ -4116,7 +4551,7 @@ function App() {
               <div className="rv-sidebar-top">
                 <div className="rv-sidebar-header">
                   <span className="rv-sidebar-heading">
-                    <IconDatabase size={13} />
+                    <NvMiniPlug size={14} />
                     <span>我的连接</span>
                   </span>
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -4265,7 +4700,16 @@ function App() {
                     <div key={`${keyPrefix}-${conn.id}`} className="rv-tree-group">
                       <div
                         className={`rv-tree-conn-row ${activeConn?.id === conn.id ? 'is-active' : ''} ${isDisconnected ? 'is-degraded' : ''}`}
+                        style={
+                          connColorsById[conn.id]
+                            ? { boxShadow: `inset 3px 0 0 ${connColorsById[conn.id]}` }
+                            : undefined
+                        }
                         onClick={() => {
+                          if (activeConn?.id !== conn.id) {
+                            setObjectsActiveSchema(null);
+                            setObjectsSelectedTable(null);
+                          }
                           selectConnection(conn.id);
                           if (isClosed) return;
                           setCollapsedConns((prev) => ({ ...prev, [conn.id]: !prev[conn.id] }));
@@ -4281,6 +4725,7 @@ function App() {
                         onContextMenu={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
+                          const currentColor = connColorsById[conn.id] ?? null;
                           setExplorerMenu({
                             x: e.clientX,
                             y: e.clientY,
@@ -4297,6 +4742,12 @@ function App() {
                                     label: '关闭连接',
                                     disabled: isConnecting,
                                     onSelect: () => {
+                                      if (!isTauriRuntime) {
+                                        registerConnection({ ...conn, state: 'closed', lastError: null }, connGen + 1);
+                                        setCollapsedConns((prev) => ({ ...prev, [conn.id]: true }));
+                                        toast.info(`已关闭连接 ${conn.name}`);
+                                        return;
+                                      }
                                       void closeConnection({ connId: conn.id, generation: connGen })
                                         .then(() => {
                                           revokeConnectionCapability(conn.id, '连接已关闭');
@@ -4314,16 +4765,56 @@ function App() {
                                             ...prev,
                                             [conn.id]: true,
                                           }));
+                                          setOpenedSchemas((prev) => {
+                                            const next = { ...prev };
+                                            for (const k of Object.keys(next)) {
+                                              if (k.startsWith(`${conn.id}:`)) delete next[k];
+                                            }
+                                            return next;
+                                          });
                                           toast.info(`已关闭连接 ${conn.name}`);
                                         })
                                         .catch((err) => toast.error(`关闭失败: ${formatIpcError(err)}`));
                                     },
                                   },
                               {
-                                id: 'conn-switch-catalog',
-                                label: '切换数据库 / Schema...',
-                                disabled: isDisconnected || isConnecting || conn.engine === 'sqlite',
-                                onSelect: () => void handleOpenSwitchCatalog(conn, connGen),
+                                id: 'conn-switch-profile',
+                                label: '切换连接配置文件',
+                                disabled: isDisconnected || isConnecting,
+                                children: [
+                                  ...(conn.engine !== 'sqlite'
+                                    ? [
+                                        {
+                                          id: 'conn-profile-catalog',
+                                          label: '切换数据库 / Schema...',
+                                          onSelect: () => void handleOpenSwitchCatalog(conn, connGen),
+                                        },
+                                        { id: 'sep-conn-prof-1', label: '', separator: true },
+                                      ]
+                                    : []),
+                                  {
+                                    id: 'conn-profile-edit',
+                                    label: '编辑连接配置...',
+                                    onSelect: () => openEditConnectionModal(conn, connGen),
+                                  },
+                                  {
+                                    id: 'conn-profile-ping',
+                                    label: '测试当前连接 (Ping)',
+                                    onSelect: () => {
+                                      if (!isTauriRuntime) {
+                                        toast.success(`Ping ${conn.name}: 本地预览就绪 (1ms)`);
+                                        return;
+                                      }
+                                      void pingConnection({ connId: conn.id, generation: connGen })
+                                        .then((p) => {
+                                          const msg = `Ping ${conn.name}: ${p.serverVersion} (${p.latencyMs}ms)`;
+                                          setSecurityNotice(msg);
+                                          toast.success(msg);
+                                        })
+                                        .catch((err) => toast.error(`Ping 失败: ${formatIpcError(err)}`));
+                                    },
+                                  },
+                                ],
                               },
                               { id: 'sep-conn-1', label: '', separator: true },
                               {
@@ -4345,7 +4836,7 @@ function App() {
                               },
                               {
                                 id: 'conn-dup-sub',
-                                label: '复制连接',
+                                label: '复制连接...',
                                 children: [
                                   {
                                     id: 'conn-quick-dup',
@@ -4361,10 +4852,21 @@ function App() {
                               },
                               { id: 'sep-conn-2', label: '', separator: true },
                               {
-                                id: 'conn-new-table',
-                                label: '新建表',
+                                id: 'conn-new-db',
+                                label: '新建数据库...',
                                 disabled: isDisconnected || isConnecting,
-                                onSelect: () => openCreateTableTab(conn.id, conn.name),
+                                onSelect: () =>
+                                  openSidebarPrompt(
+                                    {
+                                      kind: 'create-db',
+                                      title: `新建数据库 · ${conn.name}`,
+                                      conn,
+                                      generation: connGen,
+                                    },
+                                    '',
+                                    conn.engine === 'postgres' ? 'UTF8' : 'utf8mb4',
+                                    'utf8mb4_0900_ai_ci',
+                                  ),
                               },
                               {
                                 id: 'conn-new-query',
@@ -4374,53 +4876,139 @@ function App() {
                               },
                               { id: 'sep-conn-3', label: '', separator: true },
                               {
-                                id: 'conn-ping',
-                                label: '测试连接 (Ping)',
+                                id: 'conn-cli',
+                                label: '命令行界面...',
                                 disabled: isDisconnected || isConnecting,
-                                onSelect: () => {
-                                  void pingConnection({ connId: conn.id, generation: connGen })
-                                    .then((p) => {
-                                      const msg = `Ping ${conn.name}: ${p.serverVersion} (${p.latencyMs}ms)`;
-                                      setSecurityNotice(msg);
-                                      toast.success(msg);
-                                    })
-                                    .catch((err) => toast.error(`Ping 失败: ${formatIpcError(err)}`));
-                                },
+                                onSelect: () =>
+                                  openTab({
+                                    kind: 'sql',
+                                    title: `命令行 · ${conn.name}`,
+                                    connId: conn.id,
+                                    sqlText: `-- ${conn.name} (${conn.engine.toUpperCase()}) 命令行交互窗口\n-- 输入任意 SQL 后按 Ctrl+Enter 执行\n`,
+                                  }),
                               },
-                              ...(!isClosed
-                                ? [
-                                    {
-                                      id: 'conn-reconnect',
-                                      label: '重载 / 重新连接',
-                                      disabled: isConnecting,
-                                      onSelect: () => void handleReconnect(conn),
-                                    },
-                                  ]
-                                : []),
+                              {
+                                id: 'conn-run-sql-file',
+                                label: '运行 SQL 文件...',
+                                disabled: isDisconnected || isConnecting,
+                                onSelect: () => triggerLoadSqlFile(conn.id),
+                              },
+                              {
+                                id: 'conn-reload-sub',
+                                label: '重载',
+                                disabled: isDisconnected || isConnecting,
+                                children: [
+                                  {
+                                    id: 'conn-reload-schema',
+                                    label: '重载表与对象结构',
+                                    onSelect: () => void refreshSchemaForConn(conn.id, connGen, true),
+                                  },
+                                  {
+                                    id: 'conn-reload-reconnect',
+                                    label: '重新建立连接',
+                                    onSelect: () => void handleReconnect(conn),
+                                  },
+                                ],
+                              },
                               { id: 'sep-conn-4', label: '', separator: true },
                               {
                                 id: 'conn-fav',
                                 label: conn.favorite ? '取消星标' : '添加星标',
                                 checked: Boolean(conn.favorite),
-                                onSelect: () => void handleToggleFavorite(conn),
+                                onSelect: () => {
+                                  if (!isTauriRuntime) {
+                                    const nextFav = !conn.favorite;
+                                    registerConnection({ ...conn, favorite: nextFav }, connGen);
+                                    toast.success(nextFav ? `已添加星标「${conn.name}」` : `已取消星标「${conn.name}」`);
+                                    return;
+                                  }
+                                  void handleToggleFavorite(conn);
+                                },
                               },
                               {
-                                id: 'conn-order',
-                                label: '调整顺序',
+                                id: 'conn-color-sub',
+                                label: '颜色',
+                                children: CONNECTION_COLOR_PRESETS.map((preset) => ({
+                                  id: `conn-color-${preset.id}`,
+                                  label: preset.label,
+                                  checked: currentColor === preset.hex,
+                                  icon: preset.hex ? (
+                                    <span
+                                      className="rv-menu-color-dot"
+                                      style={{ background: preset.hex }}
+                                    />
+                                  ) : undefined,
+                                  onSelect: () => {
+                                    handleSetConnectionColor(conn.id, preset.hex);
+                                    toast.success(
+                                      preset.hex
+                                        ? `已为「${conn.name}」设置颜色：${preset.label}`
+                                        : `已清除「${conn.name}」的颜色标记`,
+                                    );
+                                  },
+                                })),
+                              },
+                              { id: 'sep-conn-5', label: '', separator: true },
+                              {
+                                id: 'conn-manage-group',
+                                label: '管理组',
                                 children: [
                                   {
+                                    id: 'conn-grp-new',
+                                    label: '新建组...',
+                                    onSelect: () =>
+                                      openSidebarPrompt({
+                                        kind: 'new-conn-group',
+                                        title: `将「${conn.name}」移至新组`,
+                                        conn,
+                                        generation: connGen,
+                                      }),
+                                  },
+                                  ...(existingGroups.length > 0
+                                    ? [
+                                        { id: 'sep-conn-grp-1', label: '', separator: true },
+                                        ...existingGroups.map((gName) => ({
+                                          id: `conn-grp-set-${gName}`,
+                                          label: gName,
+                                          checked: conn.groupName === gName,
+                                          onSelect: () => void handleSetConnectionGroup(conn, gName),
+                                        })),
+                                      ]
+                                    : []),
+                                  ...(conn.groupName
+                                    ? [
+                                        { id: 'sep-conn-grp-2', label: '', separator: true },
+                                        {
+                                          id: 'conn-grp-clear',
+                                          label: '移出当前分组',
+                                          onSelect: () => void handleSetConnectionGroup(conn, null),
+                                        },
+                                      ]
+                                    : []),
+                                  { id: 'sep-conn-grp-order', label: '', separator: true },
+                                  {
                                     id: 'conn-move-up',
-                                    label: '上移',
+                                    label: '上移连接顺序',
                                     onSelect: () => void handleMoveConnection(conn, -1),
                                   },
                                   {
                                     id: 'conn-move-down',
-                                    label: '下移',
+                                    label: '下移连接顺序',
                                     onSelect: () => void handleMoveConnection(conn, 1),
                                   },
                                 ],
                               },
-                              { id: 'sep-conn-5', label: '', separator: true },
+                              {
+                                id: 'conn-share',
+                                label: '共享...',
+                                onSelect: () => {
+                                  const uri = buildConnectionShareText(conn);
+                                  void navigator.clipboard
+                                    ?.writeText(uri)
+                                    .then(() => toast.success(`已复制不含密码的连接地址: ${uri}`));
+                                },
+                              },
+                              { id: 'sep-conn-6', label: '', separator: true },
                               {
                                 id: 'conn-refresh',
                                 label: '刷新',
@@ -4443,8 +5031,9 @@ function App() {
                                 : 'is-conn'
                           }`}
                         >
-                          <NvMiniDb
+                          <NvMiniConn
                             size={15}
+                            engine={conn.engine}
                             connected={!isDisconnected}
                             prod={conn.environment === 'PROD'}
                           />
@@ -4464,9 +5053,6 @@ function App() {
                         )}
                         {isDegraded && (
                           <span className="rv-conn-state-badge is-degraded mono">离线</span>
-                        )}
-                        {isClosed && (
-                          <span className="rv-conn-state-badge is-closed mono">未连接</span>
                         )}
                         {isConnecting && (
                           <span className="rv-conn-state-badge is-connecting mono">连接中</span>
@@ -4622,6 +5208,7 @@ function App() {
                           };
 
                           return filteredBuckets.map((bucket) => {
+                            const rawBucket = buckets.find((b) => b.schema === bucket.schema) ?? bucket;
                             const schemaKey = `${conn.id}:${bucket.schema}`;
                             const isActiveMysqlDb =
                               conn.engine === 'mysql' &&
@@ -4632,9 +5219,49 @@ function App() {
                               bucket.schema,
                               filteredBuckets.length,
                             );
+                            const isSchemaOpened =
+                              !isDisconnected && (openedSchemas[schemaKey] ?? !defaultCollapsed);
                             const isSchemaCollapsed =
-                              (collapsedSchemas[schemaKey] ?? defaultCollapsed) && !q;
-                            const openTableWithDbEnsure = (tblName: string, kind: 'grid' | 'schema') => {
+                              !isSchemaOpened || ((collapsedSchemas[schemaKey] ?? defaultCollapsed) && !q);
+                            // Ensure tables that have matching indexes/triggers during search stay visible
+                            const visibleTables = (() => {
+                              if (!q) return bucket.tables;
+                              const seen = new Set(bucket.tables.map((t) => t.name.toLowerCase()));
+                              const merged = [...bucket.tables];
+                              for (const idx of bucket.indexes) {
+                                const key = idx.tableName.toLowerCase();
+                                if (!seen.has(key)) {
+                                  const parent = rawBucket.tables.find((t) => t.name.toLowerCase() === key);
+                                  if (parent) {
+                                    merged.push(parent);
+                                    seen.add(key);
+                                  }
+                                }
+                              }
+                              for (const tr of bucket.triggers) {
+                                const key = tr.tableName.toLowerCase();
+                                if (!seen.has(key)) {
+                                  const parent = rawBucket.tables.find((t) => t.name.toLowerCase() === key);
+                                  if (parent) {
+                                    merged.push(parent);
+                                    seen.add(key);
+                                  }
+                                }
+                              }
+                              return merged;
+                            })();
+                            const connSavedQueries = savedQueries.filter(
+                              (sq) =>
+                                sq.connId === conn.id &&
+                                (!q ||
+                                  sq.title.toLowerCase().includes(q) ||
+                                  sq.sqlText.toLowerCase().includes(q)),
+                            );
+                            const openTableWithDbEnsure = (
+                              tblName: string,
+                              kind: 'grid' | 'schema',
+                              schemaSection?: 'columns' | 'indexes' | 'checks' | 'fks' | 'options',
+                            ) => {
                               const doOpen = () =>
                                 kind === 'grid'
                                   ? openTab({
@@ -4646,6 +5273,7 @@ function App() {
                                   : openTab({
                                       kind: 'schema',
                                       schemaMode: 'alter',
+                                      schemaSection: schemaSection ?? 'columns',
                                       title: `结构 · ${tblName}`,
                                       connId: conn.id,
                                       tableName: tblName,
@@ -4664,24 +5292,33 @@ function App() {
                               }
                               doOpen();
                             };
-                            const isCatOpen = (cat: ObjectCategoryKey) => {
+                            type DbNavCategoryKey = 'tables' | 'views' | 'routines' | 'queries';
+                            const isCatOpen = (cat: DbNavCategoryKey) => {
                               const k = `${schemaKey}:${cat}`;
                               if (q) return true;
-                              if (cat in (expandedCats[k] !== undefined ? { [cat]: true } : {})) {
+                              if (expandedCats[k] !== undefined) {
                                 return Boolean(expandedCats[k]);
                               }
                               return cat === 'tables';
                             };
-                            const toggleCat = (cat: ObjectCategoryKey) => {
+                            const toggleCat = (cat: DbNavCategoryKey) => {
                               const k = `${schemaKey}:${cat}`;
+                              setSelectedTreeNodeKey(k);
+                              setObjectsActiveSchema(bucket.schema);
+                              setObjectsSelectedTable(null);
+                              setObjectsCategory(cat === 'routines' ? 'functions' : cat);
                               const nextOpen = !isCatOpen(cat);
                               setExpandedCats((prev) => ({ ...prev, [k]: nextOpen }));
+                              if (cat === 'queries') {
+                                if (nextOpen && isTauriRuntime && savedQueries.length === 0) {
+                                  void refreshSavedQueries();
+                                }
+                                return;
+                              }
                               if (nextOpen && !loadingCatByKey[k]) {
                                 const empty =
-                                  (cat === 'tables' && bucket.tables.length === 0) ||
+                                  (cat === 'tables' && visibleTables.length === 0) ||
                                   (cat === 'views' && bucket.views.length === 0) ||
-                                  (cat === 'indexes' && bucket.indexes.length === 0) ||
-                                  (cat === 'triggers' && bucket.triggers.length === 0) ||
                                   (cat === 'routines' && bucket.routines.length === 0);
                                 if (empty && isTauriRuntime && !(cat === 'routines' && conn.engine === 'sqlite')) {
                                   void handleRefreshCategory(conn, connGen, bucket.schema, cat, false);
@@ -4690,7 +5327,7 @@ function App() {
                             };
 
                             const categories: Array<{
-                              key: ObjectCategoryKey;
+                              key: DbNavCategoryKey;
                               label: string;
                               count: number;
                               show: boolean;
@@ -4700,10 +5337,10 @@ function App() {
                               {
                                 key: 'tables',
                                 label: '表',
-                                count: bucket.tables.length,
+                                count: visibleTables.length,
                                 show: true,
                                 iconClass: 'is-table',
-                                icon: <NvMiniTable size={14} />,
+                                icon: <NvMiniTable size={15} />,
                               },
                               {
                                 key: 'views',
@@ -4711,23 +5348,7 @@ function App() {
                                 count: bucket.views.length,
                                 show: true,
                                 iconClass: 'is-view',
-                                icon: <NvMiniView size={14} />,
-                              },
-                              {
-                                key: 'indexes',
-                                label: '索引',
-                                count: bucket.indexes.length,
-                                show: true,
-                                iconClass: 'is-index',
-                                icon: <NvMiniIndex size={14} />,
-                              },
-                              {
-                                key: 'triggers',
-                                label: '触发器',
-                                count: bucket.triggers.length,
-                                show: true,
-                                iconClass: 'is-trigger',
-                                icon: <NvMiniTrigger size={14} />,
+                                icon: <NvMiniView size={15} />,
                               },
                               {
                                 key: 'routines',
@@ -4735,7 +5356,15 @@ function App() {
                                 count: bucket.routines.length,
                                 show: conn.engine !== 'sqlite',
                                 iconClass: 'is-routine',
-                                icon: <NvMiniFunction size={14} />,
+                                icon: <NvMiniFunction size={15} />,
+                              },
+                              {
+                                key: 'queries',
+                                label: '查询',
+                                count: connSavedQueries.length,
+                                show: true,
+                                iconClass: 'is-query',
+                                icon: <NvMiniQuery size={15} />,
                               },
                             ];
 
@@ -4743,30 +5372,43 @@ function App() {
                               <div key={schemaKey}>
                                 <button
                                   type="button"
-                                  className={`rv-tree-db-row rv-tree-schema-btn ${isActiveMysqlDb ? 'is-active' : ''}`}
+                                  className={`rv-tree-db-row rv-tree-schema-btn ${isActiveMysqlDb ? 'is-active' : ''} ${isSchemaOpened ? 'is-open-db' : 'is-closed-db'} ${isSchemaCollapsed ? 'is-collapsed' : 'is-expanded'} ${selectedTreeNodeKey === schemaKey ? 'is-tree-selected' : ''}`}
                                   onClick={() => {
                                     selectConnection(conn.id);
+                                    setSelectedTreeNodeKey(schemaKey);
+                                    setObjectsActiveSchema(bucket.schema);
+                                    setObjectsSelectedTable(null);
+                                    if (!isSchemaOpened) {
+                                      // First click opens a closed database (turns green & expands)
+                                      setOpenedSchemas((prev) => ({ ...prev, [schemaKey]: true }));
+                                      setCollapsedSchemas((prev) => ({ ...prev, [schemaKey]: false }));
+                                      if (
+                                        isTauriRuntime &&
+                                        conn.engine === 'mysql' &&
+                                        bucket.tables.length === 0
+                                      ) {
+                                        void handleRefreshCategory(
+                                          conn,
+                                          connGen,
+                                          bucket.schema,
+                                          'tables',
+                                          false,
+                                        );
+                                      }
+                                      return;
+                                    }
+                                    // Already-open database: only toggle collapse/expand, keep it open (green)!
                                     const nextCollapsed = !isSchemaCollapsed;
                                     setCollapsedSchemas((prev) => ({
                                       ...prev,
                                       [schemaKey]: nextCollapsed,
                                     }));
-                                    if (
-                                      !nextCollapsed &&
-                                      isTauriRuntime &&
-                                      conn.engine === 'mysql' &&
-                                      bucket.tables.length === 0
-                                    ) {
-                                      void handleRefreshCategory(
-                                        conn,
-                                        connGen,
-                                        bucket.schema,
-                                        'tables',
-                                        false,
-                                      );
-                                    }
                                   }}
                                   onDoubleClick={() => {
+                                    if (!isSchemaOpened) {
+                                      setOpenedSchemas((prev) => ({ ...prev, [schemaKey]: true }));
+                                      setCollapsedSchemas((prev) => ({ ...prev, [schemaKey]: false }));
+                                    }
                                     if (
                                       isTauriRuntime &&
                                       conn.engine === 'mysql' &&
@@ -4782,56 +5424,159 @@ function App() {
                                       x: e.clientX,
                                       y: e.clientY,
                                       items: [
-                                        ...(conn.engine === 'mysql' &&
-                                        conn.database.trim() !== bucket.schema
-                                          ? [
-                                              {
-                                                id: 'db-activate-mysql',
-                                                label: `设为当前数据库 (${bucket.schema})`,
-                                                onSelect: () =>
-                                                  void handleSelectMysqlDatabase(
+                                        isSchemaOpened
+                                          ? {
+                                              id: 'db-close-schema',
+                                              label: '关闭数据库',
+                                              onSelect: () => {
+                                                setOpenedSchemas((prev) => ({ ...prev, [schemaKey]: false }));
+                                                setCollapsedSchemas((prev) => ({ ...prev, [schemaKey]: true }));
+                                              },
+                                            }
+                                          : {
+                                              id: 'db-open-schema',
+                                              label: '打开数据库',
+                                              onSelect: () => {
+                                                setOpenedSchemas((prev) => ({ ...prev, [schemaKey]: true }));
+                                                setCollapsedSchemas((prev) => ({ ...prev, [schemaKey]: false }));
+                                                if (
+                                                  isTauriRuntime &&
+                                                  conn.engine === 'mysql' &&
+                                                  bucket.tables.length === 0
+                                                ) {
+                                                  void handleRefreshCategory(
                                                     conn,
                                                     connGen,
                                                     bucket.schema,
-                                                  ),
+                                                    'tables',
+                                                    false,
+                                                  );
+                                                }
                                               },
-                                            ]
-                                          : []),
-                                        ...(conn.engine !== 'sqlite'
-                                          ? [
-                                              {
-                                                id: 'db-switch',
-                                                label: '切换数据库 / Schema...',
-                                                onSelect: () => void handleOpenSwitchCatalog(conn, connGen),
-                                              },
-                                              { id: 'sep-db-0', label: '', separator: true },
-                                            ]
-                                          : []),
+                                            },
                                         {
-                                          id: 'db-new-table',
-                                          label: '新建表',
-                                          onSelect: () => openCreateTableTab(conn.id, conn.name),
+                                          id: 'db-edit',
+                                          label: '编辑数据库...',
+                                          disabled: conn.engine === 'sqlite',
+                                          onSelect: () =>
+                                            openSidebarPrompt(
+                                              {
+                                                kind: 'edit-db',
+                                                title: `编辑数据库 · ${bucket.schema}`,
+                                                conn,
+                                                generation: connGen,
+                                                schema: bucket.schema,
+                                              },
+                                              bucket.schema,
+                                              conn.engine === 'postgres' ? 'UTF8' : 'utf8mb4',
+                                              'utf8mb4_0900_ai_ci',
+                                            ),
                                         },
                                         {
-                                          id: 'db-new-query',
-                                          label: '新建查询',
-                                          onSelect: () => openNewSqlTab(conn.id),
+                                          id: 'db-new',
+                                          label: '新建数据库...',
+                                          onSelect: () =>
+                                            openSidebarPrompt(
+                                              {
+                                                kind: 'create-db',
+                                                title: `新建数据库 · ${conn.name}`,
+                                                conn,
+                                                generation: connGen,
+                                              },
+                                              '',
+                                              conn.engine === 'postgres' ? 'UTF8' : 'utf8mb4',
+                                              'utf8mb4_0900_ai_ci',
+                                            ),
+                                        },
+                                        {
+                                          id: 'db-drop',
+                                          label: '删除数据库',
+                                          danger: true,
+                                          disabled:
+                                            conn.engine === 'sqlite' ||
+                                            ['information_schema', 'mysql', 'performance_schema', 'sys', 'pg_catalog'].includes(
+                                              bucket.schema.toLowerCase(),
+                                            ),
+                                          onSelect: () =>
+                                            openSidebarPrompt({
+                                              kind: 'drop-db',
+                                              title: `删除数据库 · ${bucket.schema}`,
+                                              conn,
+                                              generation: connGen,
+                                              schema: bucket.schema,
+                                              danger: true,
+                                            }),
                                         },
                                         { id: 'sep-db-1', label: '', separator: true },
                                         {
-                                          id: 'db-run-sql',
-                                          label: '运行 SQL / 导入向导...',
-                                          onSelect: () => openModal('export'),
+                                          id: 'db-new-query',
+                                          label: '新建查询',
+                                          onSelect: () => {
+                                            if (
+                                              isTauriRuntime &&
+                                              conn.engine === 'mysql' &&
+                                              conn.database.trim() !== bucket.schema
+                                            ) {
+                                              void handleSelectMysqlDatabase(conn, connGen, bucket.schema).then(() =>
+                                                openNewSqlTab(conn.id),
+                                              );
+                                              return;
+                                            }
+                                            openNewSqlTab(conn.id);
+                                          },
                                         },
+                                        { id: 'sep-db-2', label: '', separator: true },
                                         {
-                                          id: 'db-dump',
-                                          label: '转储 SQL / 备份与恢复...',
+                                          id: 'db-cli',
+                                          label: '命令行界面...',
                                           onSelect: () =>
                                             openTab({
-                                              kind: 'ops',
-                                              title: `备份 · ${conn.name}`,
+                                              kind: 'sql',
+                                              title: `命令行 · ${bucket.schema}`,
                                               connId: conn.id,
+                                              sqlText: `-- 数据库 ${bucket.schema} (${conn.engine.toUpperCase()}) 命令行窗口\n`,
                                             }),
+                                        },
+                                        {
+                                          id: 'db-run-sql-file',
+                                          label: '运行 SQL 文件...',
+                                          onSelect: () => triggerLoadSqlFile(conn.id),
+                                        },
+                                        {
+                                          id: 'db-dump-sub',
+                                          label: '转储 SQL 文件',
+                                          children: [
+                                            {
+                                              id: 'db-dump-full',
+                                              label: '结构和数据...',
+                                              onSelect: () =>
+                                                openTab({
+                                                  kind: 'ops',
+                                                  title: `转储备份 · ${bucket.schema}`,
+                                                  connId: conn.id,
+                                                }),
+                                            },
+                                            {
+                                              id: 'db-dump-ddl',
+                                              label: '仅结构...',
+                                              onSelect: () => {
+                                                const ddl = rawBucket.tables
+                                                  .map((t) => generateCreateTableDdl(conn.engine, t))
+                                                  .join('\n\n');
+                                                openTab({
+                                                  kind: 'sql',
+                                                  title: `结构转储 · ${bucket.schema}.sql`,
+                                                  connId: conn.id,
+                                                  sqlText: ddl || `-- 数据库 ${bucket.schema} 暂无表结构\n`,
+                                                });
+                                              },
+                                            },
+                                          ],
+                                        },
+                                        {
+                                          id: 'db-dict',
+                                          label: '数据字典...',
+                                          onSelect: () => openDataDictionary(conn, bucket.schema, rawBucket.tables),
                                         },
                                         {
                                           id: 'db-er',
@@ -4839,21 +5584,22 @@ function App() {
                                           onSelect: () =>
                                             openTab({
                                               kind: 'er',
-                                              title: `ER 图 · ${conn.name}`,
+                                              title: `ER 图 · ${bucket.schema}`,
                                               connId: conn.id,
                                             }),
                                         },
+                                        { id: 'sep-db-3', label: '', separator: true },
                                         {
-                                          id: 'db-diff',
-                                          label: '结构比对...',
-                                          onSelect: () =>
-                                            openTab({
-                                              kind: 'diff',
-                                              title: `结构比对 · ${conn.name}`,
-                                              connId: conn.id,
-                                            }),
+                                          id: 'db-share',
+                                          label: '共享...',
+                                          onSelect: () => {
+                                            const uri = buildConnectionShareText(conn, bucket.schema);
+                                            void navigator.clipboard
+                                              ?.writeText(uri)
+                                              .then(() => toast.success(`已复制数据库地址: ${uri}`));
+                                          },
                                         },
-                                        { id: 'sep-db-2', label: '', separator: true },
+                                        { id: 'sep-db-4', label: '', separator: true },
                                         {
                                           id: 'db-refresh',
                                           label: '刷新',
@@ -4867,7 +5613,10 @@ function App() {
                                     {isSchemaCollapsed ? <IconChevronRight size={10} /> : <IconChevronDown size={10} />}
                                   </span>
                                   <span className="rv-tree-node-icon is-db">
-                                    <NvMiniDb size={14} connected={!isDisconnected} />
+                                    <NvMiniDb
+                                      size={15}
+                                      connected={isSchemaOpened}
+                                    />
                                   </span>
                                   <span className="rv-truncate">{bucket.schema}</span>
                                 </button>
@@ -4883,7 +5632,8 @@ function App() {
                                           <div
                                             role="button"
                                             tabIndex={0}
-                                            className="rv-tree-section-row rv-tree-cat-btn"
+                                            className={`rv-tree-section-row rv-tree-cat-btn ${selectedTreeNodeKey === catKey ? 'is-tree-selected' : ''}`}
+                                            title={cat.count > 0 ? `${cat.label} (${cat.count})` : cat.label}
                                             onClick={() => toggleCat(cat.key)}
                                             onKeyDown={(e) => {
                                               if (e.key === 'Enter' || e.key === ' ') {
@@ -4901,7 +5651,47 @@ function App() {
                                                   connId: conn.id,
                                                   sqlText,
                                                 });
-                                              const firstTbl = bucket.tables[0]?.name ?? 'your_table';
+                                              const firstTbl = rawBucket.tables[0];
+                                              const firstTblName = firstTbl?.name ?? 'your_table';
+                                              const scopeKey = `${schemaKey}:${cat.key}`;
+                                              const pasteKind =
+                                                cat.key === 'tables'
+                                                  ? 'table'
+                                                  : cat.key === 'views'
+                                                    ? 'view'
+                                                    : cat.key === 'routines'
+                                                      ? 'routine'
+                                                      : 'query';
+                                              const canPaste = copiedSidebarObj?.kind === pasteKind;
+                                              const handlePasteHere = () => {
+                                                if (!copiedSidebarObj) return;
+                                                if (copiedSidebarObj.kind === 'table') {
+                                                  openTemplateTab(
+                                                    `粘贴表 · ${copiedSidebarObj.name}_copy`,
+                                                    buildCopyTableSql(
+                                                      conn.engine,
+                                                      bucket.schema,
+                                                      copiedSidebarObj.name,
+                                                      'structure_and_data',
+                                                      `${copiedSidebarObj.name}_copy`,
+                                                    ),
+                                                  );
+                                                  toast.info(`已生成复制表「${copiedSidebarObj.name}_copy」SQL`);
+                                                } else if (copiedSidebarObj.kind === 'query') {
+                                                  openTemplateTab(
+                                                    `${copiedSidebarObj.name} (副本)`,
+                                                    copiedSidebarObj.sqlText || 'SELECT 1;',
+                                                  );
+                                                  toast.success(`已粘贴查询「${copiedSidebarObj.name}」`);
+                                                } else {
+                                                  openTemplateTab(
+                                                    `粘贴 · ${copiedSidebarObj.name}_copy`,
+                                                    copiedSidebarObj.sqlText ||
+                                                      `-- 基于 ${copiedSidebarObj.name} 创建副本\n`,
+                                                  );
+                                                }
+                                              };
+
                                               const catItems: import('./components/ContextMenu').ContextMenuItem[] =
                                                 cat.key === 'tables'
                                                   ? [
@@ -4909,6 +5699,14 @@ function App() {
                                                         id: 'cat-new-table',
                                                         label: '新建表',
                                                         onSelect: () => openCreateTableTab(conn.id, conn.name),
+                                                      },
+                                                      {
+                                                        id: 'cat-ai-new-table',
+                                                        label: '通过 AI 新建表',
+                                                        onSelect: () =>
+                                                          openDockedAiAssistant(
+                                                            `请为 ${conn.engine.toUpperCase()} 数据库「${bucket.schema}」设计一张新表，并生成规范的 CREATE TABLE DDL 语句（含主键、索引与字段注释）。`,
+                                                          ),
                                                       },
                                                       { id: 'sep-cat-tbl-1', label: '', separator: true },
                                                       {
@@ -4922,14 +5720,58 @@ function App() {
                                                         onSelect: () => openModal('export'),
                                                       },
                                                       {
-                                                        id: 'cat-er',
-                                                        label: '逆向表到模型...',
+                                                        id: 'cat-dict',
+                                                        label: '数据字典...',
                                                         onSelect: () =>
-                                                          openTab({
-                                                            kind: 'er',
-                                                            title: `ER 图 · ${conn.name}`,
-                                                            connId: conn.id,
+                                                          openDataDictionary(conn, bucket.schema, rawBucket.tables),
+                                                      },
+                                                      {
+                                                        id: 'cat-datagen',
+                                                        label: '数据生成...',
+                                                        disabled: !firstTbl,
+                                                        onSelect: () => {
+                                                          if (!firstTbl) return;
+                                                          openTemplateTab(
+                                                            `数据生成 · ${firstTbl.name}`,
+                                                            buildSampleInsertSql(conn.engine, bucket.schema, firstTbl, 5),
+                                                          );
+                                                        },
+                                                      },
+                                                      {
+                                                        id: 'cat-masking',
+                                                        label: '数据脱敏...',
+                                                        onSelect: () => openSettingsModal('security'),
+                                                      },
+                                                      { id: 'sep-cat-tbl-2', label: '', separator: true },
+                                                      {
+                                                        id: 'cat-run-sql',
+                                                        label: '运行 SQL 文件...',
+                                                        onSelect: () => triggerLoadSqlFile(conn.id),
+                                                      },
+                                                      {
+                                                        id: 'cat-find-in-db',
+                                                        label: '在数据库中查找',
+                                                        onSelect: () => toggleCommandPalette(),
+                                                      },
+                                                      { id: 'sep-cat-tbl-3', label: '', separator: true },
+                                                      {
+                                                        id: 'cat-new-group',
+                                                        label: '新建组',
+                                                        onSelect: () =>
+                                                          openSidebarPrompt({
+                                                            kind: 'new-obj-group',
+                                                            title: `新建表分组 · ${bucket.schema}`,
+                                                            conn,
+                                                            generation: connGen,
+                                                            schema: bucket.schema,
+                                                            scopeKey,
                                                           }),
+                                                      },
+                                                      {
+                                                        id: 'cat-paste',
+                                                        label: '粘贴',
+                                                        disabled: !canPaste,
+                                                        onSelect: handlePasteHere,
                                                       },
                                                     ]
                                                   : cat.key === 'views'
@@ -4940,14 +5782,40 @@ function App() {
                                                           onSelect: () =>
                                                             openTemplateTab(
                                                               '新建视图',
-                                                              `CREATE VIEW new_view AS\nSELECT *\nFROM ${quoteSqlIdent(conn.engine, firstTbl)}\nLIMIT 100;`,
+                                                              `CREATE VIEW new_view AS\nSELECT *\nFROM ${quoteSqlIdent(conn.engine, firstTblName)}\nLIMIT 100;`,
                                                             ),
                                                         },
                                                         { id: 'sep-cat-view-1', label: '', separator: true },
                                                         {
                                                           id: 'cat-view-export',
-                                                          label: '导出向导...',
+                                                          label: '导出向导',
                                                           onSelect: () => openModal('export'),
+                                                        },
+                                                        {
+                                                          id: 'cat-view-dict',
+                                                          label: '数据字典...',
+                                                          onSelect: () =>
+                                                            openDataDictionary(conn, bucket.schema, rawBucket.tables, `${bucket.schema}_views`),
+                                                        },
+                                                        { id: 'sep-cat-view-2', label: '', separator: true },
+                                                        {
+                                                          id: 'cat-view-new-group',
+                                                          label: '新建组',
+                                                          onSelect: () =>
+                                                            openSidebarPrompt({
+                                                              kind: 'new-obj-group',
+                                                              title: `新建视图分组 · ${bucket.schema}`,
+                                                              conn,
+                                                              generation: connGen,
+                                                              schema: bucket.schema,
+                                                              scopeKey,
+                                                            }),
+                                                        },
+                                                        {
+                                                          id: 'cat-view-paste',
+                                                          label: '粘贴',
+                                                          disabled: !canPaste,
+                                                          onSelect: handlePasteHere,
                                                         },
                                                       ]
                                                     : cat.key === 'routines'
@@ -4963,38 +5831,85 @@ function App() {
                                                                   : `CREATE FUNCTION new_function()\nRETURNS INT\nDETERMINISTIC\nBEGIN\n  RETURN 1;\nEND;`,
                                                               ),
                                                           },
+                                                          { id: 'sep-cat-fn-1', label: '', separator: true },
+                                                          {
+                                                            id: 'cat-fn-dict',
+                                                            label: '数据字典...',
+                                                            onSelect: () =>
+                                                              openDataDictionary(conn, bucket.schema, rawBucket.tables, `${bucket.schema}_functions`),
+                                                          },
+                                                          { id: 'sep-cat-fn-2', label: '', separator: true },
+                                                          {
+                                                            id: 'cat-fn-new-group',
+                                                            label: '新建组',
+                                                            onSelect: () =>
+                                                              openSidebarPrompt({
+                                                                kind: 'new-obj-group',
+                                                                title: `新建函数分组 · ${bucket.schema}`,
+                                                                conn,
+                                                                generation: connGen,
+                                                                schema: bucket.schema,
+                                                                scopeKey,
+                                                              }),
+                                                          },
+                                                          {
+                                                            id: 'cat-fn-paste',
+                                                            label: '粘贴',
+                                                            disabled: !canPaste,
+                                                            onSelect: handlePasteHere,
+                                                          },
                                                         ]
-                                                      : cat.key === 'indexes'
-                                                        ? [
-                                                            {
-                                                              id: 'cat-new-idx',
-                                                              label: '新建索引',
-                                                              onSelect: () =>
-                                                                openTemplateTab(
-                                                                  '新建索引',
-                                                                  `CREATE INDEX idx_${firstTbl}_col\nON ${quoteSqlIdent(conn.engine, firstTbl)} (id);`,
-                                                                ),
-                                                            },
-                                                          ]
-                                                        : [
-                                                            {
-                                                              id: 'cat-new-trg',
-                                                              label: '新建触发器',
-                                                              onSelect: () =>
-                                                                openTemplateTab(
-                                                                  '新建触发器',
-                                                                  `CREATE TRIGGER trg_${firstTbl}_after_update\nAFTER UPDATE ON ${quoteSqlIdent(conn.engine, firstTbl)}\nFOR EACH ROW\nBEGIN\n  -- trigger logic\nEND;`,
-                                                                ),
-                                                            },
-                                                          ];
+                                                      : [
+                                                          {
+                                                            id: 'cat-new-query',
+                                                            label: '新建查询',
+                                                            onSelect: () => openNewSqlTab(conn.id),
+                                                          },
+                                                          { id: 'sep-cat-q-1', label: '', separator: true },
+                                                          {
+                                                            id: 'cat-q-new-group',
+                                                            label: '新建组',
+                                                            onSelect: () =>
+                                                              openSidebarPrompt({
+                                                                kind: 'new-obj-group',
+                                                                title: `新建查询分组 · ${bucket.schema}`,
+                                                                conn,
+                                                                generation: connGen,
+                                                                schema: bucket.schema,
+                                                                scopeKey,
+                                                              }),
+                                                          },
+                                                          {
+                                                            id: 'cat-q-paste',
+                                                            label: '粘贴',
+                                                            disabled: !canPaste,
+                                                            onSelect: handlePasteHere,
+                                                          },
+                                                          { id: 'sep-cat-q-2', label: '', separator: true },
+                                                          {
+                                                            id: 'cat-q-open-folder',
+                                                            label: '打开所在的文件夹...',
+                                                            onSelect: () => openSettingsModal('storage'),
+                                                          },
+                                                          {
+                                                            id: 'cat-q-open-external',
+                                                            label: '打开外部查询...',
+                                                            onSelect: () => triggerLoadSqlFile(conn.id),
+                                                          },
+                                                        ];
 
                                               catItems.push(
                                                 { id: 'sep-cat-last', label: '', separator: true },
                                                 {
                                                   id: 'cat-refresh',
                                                   label: '刷新',
-                                                  onSelect: () =>
-                                                    void handleRefreshCategory(conn, connGen, bucket.schema, cat.key, true),
+                                                  onSelect: () => {
+                                                    if (cat.key === 'queries') {
+                                                      void refreshSavedQueries();
+                                                    } else {
+                                                      void handleRefreshCategory(conn, connGen, bucket.schema, cat.key, true);
+                                                    }
+                                                  },
                                                 },
                                               );
 
@@ -5006,17 +5921,15 @@ function App() {
                                             }}
                                           >
                                             <span className="rv-tree-cat-left">
-                                              <span className="rv-tree-chevron">
+                                              <span className={`rv-tree-chevron ${cat.count === 0 && !loadingCatByKey[catKey] ? 'is-empty' : ''}`}>
                                                 {open ? <IconChevronDown size={10} /> : <IconChevronRight size={10} />}
                                               </span>
                                               <span className={`rv-tree-node-icon ${cat.iconClass}`}>
                                                 {cat.icon}
                                               </span>
                                               <span>{cat.label}</span>
-                                              {(loadingCatByKey[catKey] || cat.count > 0) && (
-                                                <span className="rv-tree-cat-count mono">
-                                                  {loadingCatByKey[catKey] ? '…' : cat.count}
-                                                </span>
+                                              {loadingCatByKey[catKey] && (
+                                                <span className="rv-tree-cat-count mono">…</span>
                                               )}
                                             </span>
                                             <span
@@ -5033,33 +5946,978 @@ function App() {
                                                   <IconPlus size={11} />
                                                 </button>
                                               )}
+                                              {cat.key === 'queries' && (
+                                                <button
+                                                  type="button"
+                                                  className="rv-icon-btn-xs"
+                                                  title="新建查询"
+                                                  onClick={() => openNewSqlTab(conn.id)}
+                                                >
+                                                  <IconPlus size={11} />
+                                                </button>
+                                              )}
                                               <button
                                                 type="button"
                                                 className="rv-icon-btn-xs"
                                                 title={`刷新${cat.label}`}
-                                                onClick={() =>
-                                                  void handleRefreshCategory(conn, connGen, bucket.schema, cat.key, true)
-                                                }
+                                                onClick={() => {
+                                                  if (cat.key === 'queries') {
+                                                    void refreshSavedQueries();
+                                                  } else {
+                                                    void handleRefreshCategory(conn, connGen, bucket.schema, cat.key, true);
+                                                  }
+                                                }}
                                               >
                                                 <IconRefresh size={10} />
                                               </button>
                                             </span>
                                           </div>
 
-                                          {open && cat.key === 'tables' && bucket.tables.map((tbl) => {
+                                          {open && cat.key === 'tables' && visibleTables.map((tbl) => {
+                                            const tableKey = `${schemaKey}:tbl:${tbl.name}`;
                                             const isActiveTbl =
-                                              activeTab?.kind === 'grid' &&
-                                              activeTab.connId === conn.id &&
-                                              activeTab.tableName === tbl.name;
+                                              selectedTreeNodeKey
+                                                ? selectedTreeNodeKey === tableKey
+                                                : activeTab?.kind === 'grid' &&
+                                                  activeTab.connId === conn.id &&
+                                                  activeTab.tableName === tbl.name;
+                                            const tableIndexes = bucket.indexes.filter(
+                                              (idx) => idx.tableName.toLowerCase() === tbl.name.toLowerCase(),
+                                            );
+                                            const tableTriggers = bucket.triggers.filter(
+                                              (tr) => tr.tableName.toLowerCase() === tbl.name.toLowerCase(),
+                                            );
+                                            const tableFks = tbl.foreignKeys ?? [];
+                                            const hasSearchMatchInside =
+                                              Boolean(q) &&
+                                              (Boolean(tbl.matchHint) ||
+                                                tableIndexes.length > 0 ||
+                                                tableTriggers.length > 0);
+                                            const isTableExpanded =
+                                              Boolean(expandedTables[tableKey]) || hasSearchMatchInside;
+                                            const toggleTableExpand = () => {
+                                              const next = !isTableExpanded;
+                                              setExpandedTables((prev) => ({ ...prev, [tableKey]: next }));
+                                              if (next && isTauriRuntime) {
+                                                if (rawBucket.indexes.length === 0 && !loadingCatByKey[`${schemaKey}:indexes`]) {
+                                                  void handleRefreshCategory(conn, connGen, bucket.schema, 'indexes', false);
+                                                }
+                                                if (rawBucket.triggers.length === 0 && !loadingCatByKey[`${schemaKey}:triggers`]) {
+                                                  void handleRefreshCategory(conn, connGen, bucket.schema, 'triggers', false);
+                                                }
+                                              }
+                                            };
+                                            const isSubOpen = (sub: 'columns' | 'indexes' | 'fks' | 'checks' | 'triggers') => {
+                                              const sk = `${tableKey}:${sub}`;
+                                              if (q) {
+                                                if (sub === 'columns' && tbl.matchHint) return true;
+                                                if (sub === 'indexes' && tableIndexes.length > 0) return true;
+                                                if (sub === 'triggers' && tableTriggers.length > 0) return true;
+                                              }
+                                              if (expandedTableSubs[sk] !== undefined) {
+                                                return Boolean(expandedTableSubs[sk]);
+                                              }
+                                              return sub === 'columns';
+                                            };
+                                            const toggleSub = (sub: 'columns' | 'indexes' | 'fks' | 'checks' | 'triggers') => {
+                                              const sk = `${tableKey}:${sub}`;
+                                              setSelectedTreeNodeKey(sk);
+                                              setExpandedTableSubs((prev) => ({ ...prev, [sk]: !isSubOpen(sub) }));
+                                            };
                                             const rowCountLabel =
                                               typeof tbl.rowCountEstimate === 'number'
                                                 ? tbl.rowCountEstimate.toLocaleString()
                                                 : `${tbl.columns.length} 列`;
+                                            const tableScopeKey = `${schemaKey}:tables`;
+                                            const tableGroupState = objectGroupsByScope[tableScopeKey] ?? {
+                                              groups: [],
+                                              assignments: {},
+                                            };
+                                            const currentTableGroup = tableGroupState.assignments[tbl.name] ?? null;
+                                            return (
+                                              <div key={`${conn.id}-${bucket.schema}-tbl-${tbl.name}`}>
+                                                <div
+                                                  className={`rv-tree-table-row ${isActiveTbl ? 'is-active' : ''}`}
+                                                  onClick={() => {
+                                                    setSelectedTreeNodeKey(tableKey);
+                                                    openTableWithDbEnsure(tbl.name, 'grid');
+                                                  }}
+                                                  onContextMenu={(e) => {
+                                                    e.preventDefault();
+                                                    e.stopPropagation();
+                                                    const openTableSqlTab = (title: string, sqlText: string) =>
+                                                      openTab({
+                                                        kind: 'sql',
+                                                        title,
+                                                        connId: conn.id,
+                                                        sqlText,
+                                                      });
+                                                    const openMaint = (op: TableMaintenanceOp, label: string) =>
+                                                      openTableSqlTab(
+                                                        `${label} · ${tbl.name}`,
+                                                        buildTableMaintenanceSql(conn.engine, bucket.schema, tbl.name, op),
+                                                      );
+                                                    setExplorerMenu({
+                                                      x: e.clientX,
+                                                      y: e.clientY,
+                                                      items: [
+                                                        {
+                                                          id: 'tbl-open',
+                                                          label: '打开表',
+                                                          onSelect: () => openTableWithDbEnsure(tbl.name, 'grid'),
+                                                        },
+                                                        {
+                                                          id: 'tbl-design',
+                                                          label: '设计表',
+                                                          onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'columns'),
+                                                        },
+                                                        {
+                                                          id: 'tbl-new',
+                                                          label: '新建表',
+                                                          onSelect: () => openCreateTableTab(conn.id, conn.name),
+                                                        },
+                                                        {
+                                                          id: 'tbl-ai-new',
+                                                          label: '通过 AI 新建表',
+                                                          onSelect: () =>
+                                                            openDockedAiAssistant(
+                                                              `参考表「${tbl.name}」的字段风格，为 ${conn.engine.toUpperCase()} 数据库「${bucket.schema}」设计一张新的业务表并生成 CREATE TABLE DDL。`,
+                                                            ),
+                                                        },
+                                                        {
+                                                          id: 'tbl-drop',
+                                                          label: '删除表',
+                                                          danger: true,
+                                                          onSelect: () => {
+                                                            setTableActionInput('');
+                                                            setTableActionModal({ kind: 'drop', conn, generation: connGen, table: tbl });
+                                                          },
+                                                        },
+                                                        {
+                                                          id: 'tbl-clear',
+                                                          label: '清空表',
+                                                          danger: true,
+                                                          onSelect: () => {
+                                                            setTableActionInput('');
+                                                            setTableActionModal({ kind: 'clear', conn, generation: connGen, table: tbl });
+                                                          },
+                                                        },
+                                                        {
+                                                          id: 'tbl-truncate',
+                                                          label: '截断表',
+                                                          danger: true,
+                                                          onSelect: () => {
+                                                            setTableActionInput('');
+                                                            setTableActionModal({ kind: 'truncate', conn, generation: connGen, table: tbl });
+                                                          },
+                                                        },
+                                                        {
+                                                          id: 'tbl-copy-table-sub',
+                                                          label: '复制表',
+                                                          children: [
+                                                            {
+                                                              id: 'tbl-copy-both',
+                                                              label: '结构和数据',
+                                                              onSelect: () =>
+                                                                openTableSqlTab(
+                                                                  `复制表 · ${tbl.name}_copy`,
+                                                                  buildCopyTableSql(conn.engine, bucket.schema, tbl.name, 'structure_and_data'),
+                                                                ),
+                                                            },
+                                                            {
+                                                              id: 'tbl-copy-struct',
+                                                              label: '仅结构',
+                                                              onSelect: () =>
+                                                                openTableSqlTab(
+                                                                  `复制表结构 · ${tbl.name}_copy`,
+                                                                  buildCopyTableSql(conn.engine, bucket.schema, tbl.name, 'structure_only'),
+                                                                ),
+                                                            },
+                                                          ],
+                                                        },
+                                                        {
+                                                          id: 'tbl-privileges',
+                                                          label: '设置权限',
+                                                          onSelect: () =>
+                                                            openTableSqlTab(
+                                                              `权限设置 · ${tbl.name}`,
+                                                              buildGrantTemplateSql(conn.engine, bucket.schema, tbl.name),
+                                                            ),
+                                                        },
+                                                        { id: 'sep-tbl-1', label: '', separator: true },
+                                                        {
+                                                          id: 'tbl-import',
+                                                          label: '导入向导...',
+                                                          onSelect: () => {
+                                                            openTab({ kind: 'grid', title: tbl.name, connId: conn.id, tableName: tbl.name });
+                                                            openModal('export');
+                                                          },
+                                                        },
+                                                        {
+                                                          id: 'tbl-export',
+                                                          label: '导出向导...',
+                                                          onSelect: () => {
+                                                            openTab({ kind: 'grid', title: tbl.name, connId: conn.id, tableName: tbl.name });
+                                                            openModal('export');
+                                                          },
+                                                        },
+                                                        {
+                                                          id: 'tbl-dict',
+                                                          label: '数据字典...',
+                                                          onSelect: () => openDataDictionary(conn, bucket.schema, [tbl], tbl.name),
+                                                        },
+                                                        {
+                                                          id: 'tbl-datagen',
+                                                          label: '数据生成...',
+                                                          onSelect: () =>
+                                                            openTableSqlTab(
+                                                              `数据生成 · ${tbl.name}`,
+                                                              buildSampleInsertSql(conn.engine, bucket.schema, tbl, 5),
+                                                            ),
+                                                        },
+                                                        {
+                                                          id: 'tbl-masking',
+                                                          label: '数据脱敏...',
+                                                          onSelect: () => openSettingsModal('security'),
+                                                        },
+                                                        { id: 'sep-tbl-2', label: '', separator: true },
+                                                        {
+                                                          id: 'tbl-dump',
+                                                          label: '转储 SQL 文件',
+                                                          children: [
+                                                            {
+                                                              id: 'tbl-dump-both',
+                                                              label: '结构和数据...',
+                                                              onSelect: () => {
+                                                                openTab({ kind: 'grid', title: tbl.name, connId: conn.id, tableName: tbl.name });
+                                                                openModal('export');
+                                                              },
+                                                            },
+                                                            {
+                                                              id: 'tbl-dump-struct',
+                                                              label: '仅结构...',
+                                                              onSelect: () => {
+                                                                if (isTauriRuntime) {
+                                                                  copyObjectDdl('table', bucket.schema, tbl.name, tbl.name);
+                                                                } else {
+                                                                  const ddl = generateCreateTableDdl(conn.engine, tbl);
+                                                                  openTableSqlTab(`转储结构 · ${tbl.name}.sql`, ddl);
+                                                                }
+                                                              },
+                                                            },
+                                                          ],
+                                                        },
+                                                        {
+                                                          id: 'tbl-maint',
+                                                          label: '维护',
+                                                          children: [
+                                                            {
+                                                              id: 'tbl-maint-analyze',
+                                                              label: '分析表 (ANALYZE)',
+                                                              onSelect: () => openMaint('analyze', '分析表'),
+                                                            },
+                                                            {
+                                                              id: 'tbl-maint-check',
+                                                              label: '检查表 (CHECK)',
+                                                              onSelect: () => openMaint('check', '检查表'),
+                                                            },
+                                                            {
+                                                              id: 'tbl-maint-optimize',
+                                                              label: '优化表 (OPTIMIZE)',
+                                                              onSelect: () => openMaint('optimize', '优化表'),
+                                                            },
+                                                            {
+                                                              id: 'tbl-maint-repair',
+                                                              label: '修复表 (REPAIR)',
+                                                              onSelect: () => openMaint('repair', '修复表'),
+                                                            },
+                                                          ],
+                                                        },
+                                                        {
+                                                          id: 'tbl-er',
+                                                          label: '逆向表到模型...',
+                                                          onSelect: () =>
+                                                            openTab({
+                                                              kind: 'er',
+                                                              title: `ER 图 · ${tbl.name}`,
+                                                              connId: conn.id,
+                                                            }),
+                                                        },
+                                                        { id: 'sep-tbl-3', label: '', separator: true },
+                                                        {
+                                                          id: 'tbl-manage-group',
+                                                          label: '管理组',
+                                                          children: [
+                                                            {
+                                                              id: 'tbl-grp-new',
+                                                              label: '新建组...',
+                                                              onSelect: () =>
+                                                                openSidebarPrompt({
+                                                                  kind: 'new-obj-group',
+                                                                  title: `将表「${tbl.name}」移至新组`,
+                                                                  conn,
+                                                                  generation: connGen,
+                                                                  schema: bucket.schema,
+                                                                  scopeKey: tableScopeKey,
+                                                                  targetName: tbl.name,
+                                                                }),
+                                                            },
+                                                            ...(tableGroupState.groups.length > 0
+                                                              ? [
+                                                                  { id: 'sep-tbl-grp-1', label: '', separator: true },
+                                                                  ...tableGroupState.groups.map((gName) => ({
+                                                                    id: `tbl-grp-set-${gName}`,
+                                                                    label: gName,
+                                                                    checked: currentTableGroup === gName,
+                                                                    onSelect: () => {
+                                                                      handleAssignObjectGroup(tableScopeKey, tbl.name, gName);
+                                                                      toast.success(`已将表「${tbl.name}」移至组「${gName}」`);
+                                                                    },
+                                                                  })),
+                                                                ]
+                                                              : []),
+                                                            ...(currentTableGroup
+                                                              ? [
+                                                                  { id: 'sep-tbl-grp-2', label: '', separator: true },
+                                                                  {
+                                                                    id: 'tbl-grp-clear',
+                                                                    label: '移出当前分组',
+                                                                    onSelect: () => {
+                                                                      handleAssignObjectGroup(tableScopeKey, tbl.name, null);
+                                                                      toast.info(`已将表「${tbl.name}」移出分组`);
+                                                                    },
+                                                                  },
+                                                                ]
+                                                              : []),
+                                                          ],
+                                                        },
+                                                        {
+                                                          id: 'tbl-copy',
+                                                          label: '复制',
+                                                          onSelect: () => {
+                                                            setCopiedSidebarObj({
+                                                              kind: 'table',
+                                                              connId: conn.id,
+                                                              engine: conn.engine,
+                                                              schema: bucket.schema,
+                                                              name: tbl.name,
+                                                            });
+                                                            void navigator.clipboard
+                                                              ?.writeText(tbl.name)
+                                                              .then(() => toast.success(`已复制表「${tbl.name}」（可在「表」上右键粘贴）`));
+                                                          },
+                                                        },
+                                                        {
+                                                          id: 'tbl-share',
+                                                          label: '共享...',
+                                                          onSelect: () => {
+                                                            const ddl = generateCreateTableDdl(conn.engine, tbl);
+                                                            void navigator.clipboard
+                                                              ?.writeText(ddl)
+                                                              .then(() => toast.success(`已复制表「${tbl.name}」的 DDL 用于共享`));
+                                                          },
+                                                        },
+                                                        {
+                                                          id: 'tbl-rename',
+                                                          label: '重命名',
+                                                          onSelect: () => {
+                                                            setTableActionInput(tbl.name);
+                                                            setTableActionModal({ kind: 'rename', conn, generation: connGen, table: tbl });
+                                                          },
+                                                        },
+                                                        { id: 'sep-tbl-4', label: '', separator: true },
+                                                        {
+                                                          id: 'tbl-refresh-one',
+                                                          label: '刷新',
+                                                          onSelect: () =>
+                                                            void handleRefreshSingleObject(conn, connGen, 'table', bucket.schema, tbl.name, tbl.name)
+                                                              .then((d) => { if (d) toast.success(`已刷新表 ${tbl.name}`); }),
+                                                        },
+                                                      ],
+                                                    });
+                                                  }}
+                                                >
+                                                  <span
+                                                    className="rv-tree-chevron is-clickable"
+                                                    role="button"
+                                                    aria-label={isTableExpanded ? `收起 ${tbl.name}` : `展开 ${tbl.name}`}
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      toggleTableExpand();
+                                                    }}
+                                                  >
+                                                    {isTableExpanded ? <IconChevronDown size={10} /> : <IconChevronRight size={10} />}
+                                                  </span>
+                                                  <span className="rv-tree-node-icon is-table">
+                                                    <NvMiniTable size={15} />
+                                                  </span>
+                                                  <span className="rv-truncate" title={`${tbl.name} (${rowCountLabel})${currentTableGroup ? ` · 分组: ${currentTableGroup}` : ''}`}>
+                                                    {tbl.name}
+                                                  </span>
+                                                  {tbl.matchHint && (
+                                                    <span className="rv-tree-match-hint mono" title={tbl.matchHint}>
+                                                      {tbl.matchHint}
+                                                    </span>
+                                                  )}
+                                                  <span className="rv-tree-table-meta">
+                                                    <button
+                                                      type="button"
+                                                      className="rv-icon-btn-xs rv-tree-hover-btn"
+                                                      title={`设计 ${tbl.name} 表结构`}
+                                                      onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        openTableWithDbEnsure(tbl.name, 'schema', 'columns');
+                                                      }}
+                                                    >
+                                                      <IconColumns size={11} />
+                                                    </button>
+                                                  </span>
+                                                </div>
+
+                                                {/* Navicat 1:1 Expandable Table Sub-Tree: 字段 / 索引 / 外键 / 检查 / 触发器 */}
+                                                {isTableExpanded && (
+                                                  <>
+                                                    {/* 字段 (Columns) */}
+                                                    <button
+                                                      type="button"
+                                                      className={`rv-tree-subcat-row ${selectedTreeNodeKey === `${tableKey}:columns` ? 'is-tree-selected' : ''}`}
+                                                      title={`字段 (${tbl.columns.length})`}
+                                                      onClick={() => toggleSub('columns')}
+                                                      onContextMenu={(e) => {
+                                                        e.preventDefault();
+                                                        e.stopPropagation();
+                                                        setExplorerMenu({
+                                                          x: e.clientX,
+                                                          y: e.clientY,
+                                                          items: [
+                                                            {
+                                                              id: 'sub-col-add',
+                                                              label: '添加字段',
+                                                              onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'columns'),
+                                                            },
+                                                            { id: 'sep-sub-col', label: '', separator: true },
+                                                            {
+                                                              id: 'sub-col-refresh',
+                                                              label: '刷新',
+                                                              onSelect: () => void refreshSchemaForConn(conn.id, connGen, true),
+                                                            },
+                                                          ],
+                                                        });
+                                                      }}
+                                                    >
+                                                      <span className={`rv-tree-chevron ${tbl.columns.length === 0 ? 'is-empty' : ''}`}>
+                                                        {isSubOpen('columns') ? <IconChevronDown size={10} /> : <IconChevronRight size={10} />}
+                                                      </span>
+                                                      <span className="rv-tree-node-icon"><NvMiniColumn size={15} /></span>
+                                                      <span>字段</span>
+                                                    </button>
+                                                    {isSubOpen('columns') && tbl.columns.map((col) => {
+                                                      const colKey = `${tableKey}:col:${col.name}`;
+                                                      return (
+                                                        <button
+                                                          key={colKey}
+                                                          type="button"
+                                                          className={`rv-tree-leaf-row ${selectedTreeNodeKey === colKey ? 'is-tree-selected' : ''}`}
+                                                          title={`${col.name} · ${col.dataType || 'TEXT'}${col.isPrimaryKey ? ' · PK' : ''}${col.nullable ? '' : ' · NOT NULL'}（双击复制列名）`}
+                                                          onClick={() => setSelectedTreeNodeKey(colKey)}
+                                                          onDoubleClick={() => {
+                                                            void navigator.clipboard
+                                                              ?.writeText(col.name)
+                                                              .then(() => toast.success(`已复制列名 ${col.name}`));
+                                                          }}
+                                                          onContextMenu={(e) => {
+                                                            e.preventDefault();
+                                                            e.stopPropagation();
+                                                            setSelectedTreeNodeKey(colKey);
+                                                            setExplorerMenu({
+                                                              x: e.clientX,
+                                                              y: e.clientY,
+                                                              items: [
+                                                                {
+                                                                  id: 'col-edit',
+                                                                  label: '编辑字段',
+                                                                  onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'columns'),
+                                                                },
+                                                                {
+                                                                  id: 'col-add',
+                                                                  label: '添加字段',
+                                                                  onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'columns'),
+                                                                },
+                                                                {
+                                                                  id: 'col-drop',
+                                                                  label: '删除字段',
+                                                                  danger: true,
+                                                                  disabled: col.isPrimaryKey,
+                                                                  onSelect: () =>
+                                                                    openSidebarPrompt({
+                                                                      kind: 'drop-col',
+                                                                      title: `删除字段 · ${tbl.name}.${col.name}`,
+                                                                      conn,
+                                                                      generation: connGen,
+                                                                      schema: bucket.schema,
+                                                                      tableName: tbl.name,
+                                                                      targetName: col.name,
+                                                                      danger: true,
+                                                                    }),
+                                                                },
+                                                                { id: 'sep-col-1', label: '', separator: true },
+                                                                {
+                                                                  id: 'col-rename',
+                                                                  label: '重命名',
+                                                                  onSelect: () =>
+                                                                    openSidebarPrompt(
+                                                                      {
+                                                                        kind: 'rename-col',
+                                                                        title: `重命名字段 · ${tbl.name}.${col.name}`,
+                                                                        conn,
+                                                                        generation: connGen,
+                                                                        schema: bucket.schema,
+                                                                        tableName: tbl.name,
+                                                                        targetName: col.name,
+                                                                      },
+                                                                      col.name,
+                                                                    ),
+                                                                },
+                                                                { id: 'sep-col-2', label: '', separator: true },
+                                                                {
+                                                                  id: 'col-refresh',
+                                                                  label: '刷新',
+                                                                  onSelect: () => void refreshSchemaForConn(conn.id, connGen, true),
+                                                                },
+                                                              ],
+                                                            });
+                                                          }}
+                                                        >
+                                                          <span className="rv-tree-node-icon">
+                                                            {col.isPrimaryKey ? (
+                                                              <NvMiniPrimaryKey size={14} />
+                                                            ) : (
+                                                              <NvMiniColumn size={14} />
+                                                            )}
+                                                          </span>
+                                                          <span className="rv-truncate">{col.name}</span>
+                                                        </button>
+                                                      );
+                                                    })}
+
+                                                    {/* 索引 (Indexes) */}
+                                                    <button
+                                                      type="button"
+                                                      className={`rv-tree-subcat-row ${selectedTreeNodeKey === `${tableKey}:indexes` ? 'is-tree-selected' : ''}`}
+                                                      title={`索引 (${tableIndexes.length})`}
+                                                      onClick={() => toggleSub('indexes')}
+                                                      onContextMenu={(e) => {
+                                                        e.preventDefault();
+                                                        e.stopPropagation();
+                                                        setExplorerMenu({
+                                                          x: e.clientX,
+                                                          y: e.clientY,
+                                                          items: [
+                                                            {
+                                                              id: 'sub-idx-add',
+                                                              label: '添加索引',
+                                                              onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'indexes'),
+                                                            },
+                                                            { id: 'sep-sub-idx', label: '', separator: true },
+                                                            {
+                                                              id: 'sub-idx-refresh',
+                                                              label: '刷新',
+                                                              onSelect: () => void handleRefreshCategory(conn, connGen, bucket.schema, 'indexes', true),
+                                                            },
+                                                          ],
+                                                        });
+                                                      }}
+                                                    >
+                                                      <span className={`rv-tree-chevron ${tableIndexes.length === 0 ? 'is-empty' : ''}`}>
+                                                        {isSubOpen('indexes') ? <IconChevronDown size={10} /> : <IconChevronRight size={10} />}
+                                                      </span>
+                                                      <span className="rv-tree-node-icon"><NvMiniIndex size={15} /></span>
+                                                      <span>索引</span>
+                                                    </button>
+                                                    {isSubOpen('indexes') && tableIndexes.map((idx) => {
+                                                      const idxKey = `${tableKey}:idx:${idx.name}`;
+                                                      return (
+                                                        <button
+                                                          key={idxKey}
+                                                          type="button"
+                                                          className={`rv-tree-leaf-row ${selectedTreeNodeKey === idxKey ? 'is-tree-selected' : ''}`}
+                                                          title={`${idx.name} (${idx.columns.join(', ')})${idx.unique ? ' · UNIQUE' : ''}`}
+                                                          onClick={() => {
+                                                            setSelectedTreeNodeKey(idxKey);
+                                                            openTab({
+                                                              kind: 'object',
+                                                              title: `索引 · ${idx.name}`,
+                                                              connId: conn.id,
+                                                              objectMeta: { kind: 'index', schema: bucket.schema, name: idx.name, tableName: idx.tableName },
+                                                            });
+                                                          }}
+                                                          onContextMenu={(e) => {
+                                                            e.preventDefault();
+                                                            e.stopPropagation();
+                                                            setSelectedTreeNodeKey(idxKey);
+                                                            setExplorerMenu({
+                                                              x: e.clientX,
+                                                              y: e.clientY,
+                                                              items: [
+                                                                {
+                                                                  id: 'idx-edit',
+                                                                  label: '编辑索引',
+                                                                  onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'indexes'),
+                                                                },
+                                                                {
+                                                                  id: 'idx-add',
+                                                                  label: '添加索引',
+                                                                  onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'indexes'),
+                                                                },
+                                                                {
+                                                                  id: 'idx-drop',
+                                                                  label: '删除索引',
+                                                                  danger: true,
+                                                                  disabled: idx.isPrimary,
+                                                                  onSelect: () => openDropPrompt({ kind: 'index', schema: bucket.schema, name: idx.name, tableName: idx.tableName }),
+                                                                },
+                                                                { id: 'sep-i-1', label: '', separator: true },
+                                                                {
+                                                                  id: 'idx-rename',
+                                                                  label: '重命名',
+                                                                  disabled: idx.isPrimary,
+                                                                  onSelect: () =>
+                                                                    openSidebarPrompt(
+                                                                      {
+                                                                        kind: 'rename-index',
+                                                                        title: `重命名索引 · ${idx.name}`,
+                                                                        conn,
+                                                                        generation: connGen,
+                                                                        schema: bucket.schema,
+                                                                        tableName: tbl.name,
+                                                                        targetName: idx.name,
+                                                                      },
+                                                                      idx.name,
+                                                                    ),
+                                                                },
+                                                                { id: 'sep-i-2', label: '', separator: true },
+                                                                {
+                                                                  id: 'idx-refresh',
+                                                                  label: '刷新',
+                                                                  onSelect: () => void handleRefreshSingleObject(conn, connGen, 'index', bucket.schema, idx.name, idx.tableName).then((d) => { if (d) toast.success(`已刷新索引 ${idx.name}`); }),
+                                                                },
+                                                              ],
+                                                            });
+                                                          }}
+                                                        >
+                                                          <span className="rv-tree-node-icon"><NvMiniIndex size={14} /></span>
+                                                          <span className="rv-truncate">{idx.name}</span>
+                                                        </button>
+                                                      );
+                                                    })}
+
+                                                    {/* 外键 (Foreign Keys) */}
+                                                    <button
+                                                      type="button"
+                                                      className={`rv-tree-subcat-row ${selectedTreeNodeKey === `${tableKey}:fks` ? 'is-tree-selected' : ''}`}
+                                                      title={`外键 (${tableFks.length})`}
+                                                      onClick={() => toggleSub('fks')}
+                                                      onContextMenu={(e) => {
+                                                        e.preventDefault();
+                                                        e.stopPropagation();
+                                                        setExplorerMenu({
+                                                          x: e.clientX,
+                                                          y: e.clientY,
+                                                          items: [
+                                                            {
+                                                              id: 'sub-fk-add',
+                                                              label: '添加外键',
+                                                              onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'fks'),
+                                                            },
+                                                            { id: 'sep-sub-fk', label: '', separator: true },
+                                                            {
+                                                              id: 'sub-fk-refresh',
+                                                              label: '刷新',
+                                                              onSelect: () => void refreshSchemaForConn(conn.id, connGen, true),
+                                                            },
+                                                          ],
+                                                        });
+                                                      }}
+                                                    >
+                                                      <span className={`rv-tree-chevron ${tableFks.length === 0 ? 'is-empty' : ''}`}>
+                                                        {isSubOpen('fks') ? <IconChevronDown size={10} /> : <IconChevronRight size={10} />}
+                                                      </span>
+                                                      <span className="rv-tree-node-icon"><NvMiniForeignKey size={15} /></span>
+                                                      <span>外键</span>
+                                                    </button>
+                                                    {isSubOpen('fks') && tableFks.map((fk, fkIdx) => {
+                                                      const fkKey = `${tableKey}:fk:${fk.fromColumn}:${fk.toTable}:${fkIdx}`;
+                                                      const fkName = `fk_${tbl.name}_${fk.fromColumn}`;
+                                                      const fkLabel = `${fk.fromColumn} → ${fk.toTable}.${fk.toColumn}`;
+                                                      return (
+                                                        <button
+                                                          key={fkKey}
+                                                          type="button"
+                                                          className={`rv-tree-leaf-row ${selectedTreeNodeKey === fkKey ? 'is-tree-selected' : ''}`}
+                                                          title={`${fkLabel}${fk.onDelete ? ` · ON DELETE ${fk.onDelete}` : ''}`}
+                                                          onClick={() => {
+                                                            setSelectedTreeNodeKey(fkKey);
+                                                            openTableWithDbEnsure(tbl.name, 'schema', 'fks');
+                                                          }}
+                                                          onContextMenu={(e) => {
+                                                            e.preventDefault();
+                                                            e.stopPropagation();
+                                                            setSelectedTreeNodeKey(fkKey);
+                                                            setExplorerMenu({
+                                                              x: e.clientX,
+                                                              y: e.clientY,
+                                                              items: [
+                                                                {
+                                                                  id: 'fk-edit',
+                                                                  label: '编辑外键',
+                                                                  onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'fks'),
+                                                                },
+                                                                {
+                                                                  id: 'fk-add',
+                                                                  label: '添加外键',
+                                                                  onSelect: () => openTableWithDbEnsure(tbl.name, 'schema', 'fks'),
+                                                                },
+                                                                {
+                                                                  id: 'fk-drop',
+                                                                  label: '删除外键',
+                                                                  danger: true,
+                                                                  onSelect: () =>
+                                                                    openSidebarPrompt({
+                                                                      kind: 'drop-fk',
+                                                                      title: `删除外键 · ${fkName}`,
+                                                                      conn,
+                                                                      generation: connGen,
+                                                                      schema: bucket.schema,
+                                                                      tableName: tbl.name,
+                                                                      targetName: fkName,
+                                                                      danger: true,
+                                                                    }),
+                                                                },
+                                                                { id: 'sep-fk-1', label: '', separator: true },
+                                                                {
+                                                                  id: 'fk-rename',
+                                                                  label: '重命名',
+                                                                  onSelect: () =>
+                                                                    openSidebarPrompt(
+                                                                      {
+                                                                        kind: 'rename-fk',
+                                                                        title: `重命名外键 · ${fkName}`,
+                                                                        conn,
+                                                                        generation: connGen,
+                                                                        schema: bucket.schema,
+                                                                        tableName: tbl.name,
+                                                                        targetName: fkName,
+                                                                      },
+                                                                      fkName,
+                                                                    ),
+                                                                },
+                                                                { id: 'sep-fk-2', label: '', separator: true },
+                                                                {
+                                                                  id: 'fk-refresh',
+                                                                  label: '刷新',
+                                                                  onSelect: () => void refreshSchemaForConn(conn.id, connGen, true),
+                                                                },
+                                                              ],
+                                                            });
+                                                          }}
+                                                        >
+                                                          <span className="rv-tree-node-icon"><NvMiniForeignKey size={14} /></span>
+                                                          <span className="rv-truncate">{fkLabel}</span>
+                                                        </button>
+                                                      );
+                                                    })}
+
+                                                    {/* 检查 (Check Constraints) */}
+                                                    <button
+                                                      type="button"
+                                                      className={`rv-tree-subcat-row ${selectedTreeNodeKey === `${tableKey}:checks` ? 'is-tree-selected' : ''}`}
+                                                      title="检查约束"
+                                                      onClick={() => toggleSub('checks')}
+                                                      onDoubleClick={() => openTableWithDbEnsure(tbl.name, 'schema', 'checks')}
+                                                      onContextMenu={(e) => {
+                                                        e.preventDefault();
+                                                        e.stopPropagation();
+                                                        setExplorerMenu({
+                                                          x: e.clientX,
+                                                          y: e.clientY,
+                                                          items: [
+                                                            {
+                                                              id: 'sub-chk-add',
+                                                              label: '添加检查',
+                                                              onSelect: () => {
+                                                                openTableWithDbEnsure(tbl.name, 'schema', 'checks');
+                                                              },
+                                                            },
+                                                            {
+                                                              id: 'sub-chk-sql',
+                                                              label: '生成 CHECK SQL 模板',
+                                                              onSelect: () =>
+                                                                openTab({
+                                                                  kind: 'sql',
+                                                                  title: `添加检查 · ${tbl.name}`,
+                                                                  connId: conn.id,
+                                                                  sqlText: buildCreateCheckTemplateSql(
+                                                                    conn.engine,
+                                                                    bucket.schema,
+                                                                    tbl.name,
+                                                                    tbl.columns[0]?.name,
+                                                                  ),
+                                                                }),
+                                                            },
+                                                            { id: 'sep-sub-chk', label: '', separator: true },
+                                                            {
+                                                              id: 'sub-chk-refresh',
+                                                              label: '刷新',
+                                                              onSelect: () => void refreshSchemaForConn(conn.id, connGen, true),
+                                                            },
+                                                          ],
+                                                        });
+                                                      }}
+                                                    >
+                                                      <span className="rv-tree-chevron is-empty">
+                                                        {isSubOpen('checks') ? <IconChevronDown size={10} /> : <IconChevronRight size={10} />}
+                                                      </span>
+                                                      <span className="rv-tree-node-icon"><NvMiniCheck size={15} /></span>
+                                                      <span>检查</span>
+                                                    </button>
+
+                                                    {/* 触发器 (Triggers) */}
+                                                    <button
+                                                      type="button"
+                                                      className={`rv-tree-subcat-row ${selectedTreeNodeKey === `${tableKey}:triggers` ? 'is-tree-selected' : ''}`}
+                                                      title={`触发器 (${tableTriggers.length})`}
+                                                      onClick={() => toggleSub('triggers')}
+                                                      onContextMenu={(e) => {
+                                                        e.preventDefault();
+                                                        e.stopPropagation();
+                                                        setExplorerMenu({
+                                                          x: e.clientX,
+                                                          y: e.clientY,
+                                                          items: [
+                                                            {
+                                                              id: 'sub-tr-add',
+                                                              label: '添加触发器',
+                                                              onSelect: () =>
+                                                                openTab({
+                                                                  kind: 'sql',
+                                                                  title: `添加触发器 · ${tbl.name}`,
+                                                                  connId: conn.id,
+                                                                  sqlText: buildCreateTriggerTemplateSql(
+                                                                    conn.engine,
+                                                                    bucket.schema,
+                                                                    tbl.name,
+                                                                  ),
+                                                                }),
+                                                            },
+                                                            { id: 'sep-sub-tr', label: '', separator: true },
+                                                            {
+                                                              id: 'sub-tr-refresh',
+                                                              label: '刷新',
+                                                              onSelect: () => void handleRefreshCategory(conn, connGen, bucket.schema, 'triggers', true),
+                                                            },
+                                                          ],
+                                                        });
+                                                      }}
+                                                    >
+                                                      <span className={`rv-tree-chevron ${tableTriggers.length === 0 ? 'is-empty' : ''}`}>
+                                                        {isSubOpen('triggers') ? <IconChevronDown size={10} /> : <IconChevronRight size={10} />}
+                                                      </span>
+                                                      <span className="rv-tree-node-icon"><NvMiniTrigger size={15} /></span>
+                                                      <span>触发器</span>
+                                                    </button>
+                                                    {isSubOpen('triggers') && tableTriggers.map((tr) => {
+                                                      const trKey = `${tableKey}:tr:${tr.name}`;
+                                                      return (
+                                                        <button
+                                                          key={trKey}
+                                                          type="button"
+                                                          className={`rv-tree-leaf-row ${selectedTreeNodeKey === trKey ? 'is-tree-selected' : ''}`}
+                                                          title={`${tr.name}${tr.timing ? ` · ${tr.timing}` : ''}${tr.events.length ? ` ${tr.events.join('/')}` : ''}`}
+                                                          onClick={() => {
+                                                            setSelectedTreeNodeKey(trKey);
+                                                            openTab({
+                                                              kind: 'object',
+                                                              title: `触发器 · ${tr.name}`,
+                                                              connId: conn.id,
+                                                              objectMeta: { kind: 'trigger', schema: bucket.schema, name: tr.name, tableName: tr.tableName },
+                                                            });
+                                                          }}
+                                                          onContextMenu={(e) => {
+                                                            e.preventDefault();
+                                                            e.stopPropagation();
+                                                            setSelectedTreeNodeKey(trKey);
+                                                            setExplorerMenu({
+                                                              x: e.clientX,
+                                                              y: e.clientY,
+                                                              items: [
+                                                                {
+                                                                  id: 'tr-open',
+                                                                  label: '编辑触发器',
+                                                                  onSelect: () => openTab({ kind: 'object', title: `触发器 · ${tr.name}`, connId: conn.id, objectMeta: { kind: 'trigger', schema: bucket.schema, name: tr.name, tableName: tr.tableName } }),
+                                                                },
+                                                                {
+                                                                  id: 'tr-add',
+                                                                  label: '添加触发器',
+                                                                  onSelect: () =>
+                                                                    openTab({
+                                                                      kind: 'sql',
+                                                                      title: `添加触发器 · ${tbl.name}`,
+                                                                      connId: conn.id,
+                                                                      sqlText: buildCreateTriggerTemplateSql(
+                                                                        conn.engine,
+                                                                        bucket.schema,
+                                                                        tbl.name,
+                                                                      ),
+                                                                    }),
+                                                                },
+                                                                {
+                                                                  id: 'tr-drop',
+                                                                  label: '删除触发器',
+                                                                  danger: true,
+                                                                  onSelect: () => openDropPrompt({ kind: 'trigger', schema: bucket.schema, name: tr.name, tableName: tr.tableName }),
+                                                                },
+                                                                { id: 'sep-tr-1', label: '', separator: true },
+                                                                {
+                                                                  id: 'tr-copy-ddl',
+                                                                  label: '复制 DDL',
+                                                                  onSelect: () => copyObjectDdl('trigger', bucket.schema, tr.name, tr.tableName),
+                                                                },
+                                                                { id: 'sep-tr-2', label: '', separator: true },
+                                                                {
+                                                                  id: 'tr-refresh',
+                                                                  label: '刷新',
+                                                                  onSelect: () => void handleRefreshSingleObject(conn, connGen, 'trigger', bucket.schema, tr.name, tr.tableName).then((d) => { if (d) toast.success(`已刷新触发器 ${tr.name}`); }),
+                                                                },
+                                                              ],
+                                                            });
+                                                          }}
+                                                        >
+                                                          <span className="rv-tree-node-icon"><NvMiniTrigger size={14} /></span>
+                                                          <span className="rv-truncate">{tr.name}</span>
+                                                        </button>
+                                                      );
+                                                    })}
+                                                  </>
+                                                )}
+                                              </div>
+                                            );
+                                          })}
+
+                                          {open && cat.key === 'views' && bucket.views.map((v) => {
+                                            const viewKey = `${schemaKey}:view:${v.name}`;
                                             return (
                                               <div
-                                                key={`${conn.id}-${bucket.schema}-tbl-${tbl.name}`}
-                                                className={`rv-tree-table-row ${isActiveTbl ? 'is-active' : ''}`}
-                                                onClick={() => openTableWithDbEnsure(tbl.name, 'grid')}
+                                                key={`${conn.id}-${bucket.schema}-view-${v.name}`}
+                                                className={`rv-tree-table-row ${selectedTreeNodeKey === viewKey ? 'is-tree-selected' : ''}`}
+                                                onClick={() => {
+                                                  setSelectedTreeNodeKey(viewKey);
+                                                  openTab({
+                                                    kind: 'object',
+                                                    title: `视图 · ${v.name}`,
+                                                    connId: conn.id,
+                                                    objectMeta: { kind: 'view', schema: bucket.schema, name: v.name },
+                                                  });
+                                                }}
                                                 onContextMenu={(e) => {
                                                   e.preventDefault();
                                                   e.stopPropagation();
@@ -5068,381 +6926,217 @@ function App() {
                                                     y: e.clientY,
                                                     items: [
                                                       {
-                                                        id: 'tbl-open',
-                                                        label: '打开表',
-                                                        onSelect: () => openTableWithDbEnsure(tbl.name, 'grid'),
+                                                        id: 'view-open-data',
+                                                        label: '打开视图',
+                                                        onSelect: () => openTab({ kind: 'grid', title: v.name, connId: conn.id, tableName: v.name }),
                                                       },
                                                       {
-                                                        id: 'tbl-design',
-                                                        label: '设计表',
-                                                        onSelect: () => openTableWithDbEnsure(tbl.name, 'schema'),
+                                                        id: 'view-ddl',
+                                                        label: '设计视图 / 查看 DDL',
+                                                        onSelect: () => openTab({ kind: 'object', title: `视图 · ${v.name}`, connId: conn.id, objectMeta: { kind: 'view', schema: bucket.schema, name: v.name } }),
                                                       },
+                                                      { id: 'sep-v-1', label: '', separator: true },
                                                       {
-                                                        id: 'tbl-new',
-                                                        label: '新建表',
-                                                        onSelect: () => openCreateTableTab(conn.id, conn.name),
-                                                      },
-                                                      {
-                                                        id: 'tbl-ddl',
-                                                        label: '查看 DDL 源码',
-                                                        onSelect: () =>
-                                                          openTab({
-                                                            kind: 'object',
-                                                            title: `DDL · ${tbl.name}`,
-                                                            connId: conn.id,
-                                                            objectMeta: { kind: 'table', schema: bucket.schema, name: tbl.name, tableName: tbl.name },
-                                                          }),
-                                                      },
-                                                      { id: 'sep-tbl-1', label: '', separator: true },
-                                                      {
-                                                        id: 'tbl-drop',
-                                                        label: '删除表',
+                                                        id: 'view-drop',
+                                                        label: '删除视图',
                                                         danger: true,
-                                                        onSelect: () => {
-                                                          setTableActionInput('');
-                                                          setTableActionModal({ kind: 'drop', conn, generation: connGen, table: tbl });
-                                                        },
+                                                        onSelect: () => openDropPrompt({ kind: 'view', schema: bucket.schema, name: v.name, isMaterialized: v.isMaterialized }),
                                                       },
+                                                      { id: 'sep-v-2', label: '', separator: true },
                                                       {
-                                                        id: 'tbl-truncate',
-                                                        label: '清空表',
-                                                        danger: true,
-                                                        onSelect: () => {
-                                                          setTableActionInput('');
-                                                          setTableActionModal({ kind: 'truncate', conn, generation: connGen, table: tbl });
-                                                        },
+                                                        id: 'view-copy-ddl',
+                                                        label: '复制 DDL',
+                                                        onSelect: () => copyObjectDdl('view', bucket.schema, v.name),
                                                       },
-                                                      { id: 'sep-tbl-2', label: '', separator: true },
+                                                      { id: 'sep-v-3', label: '', separator: true },
                                                       {
-                                                        id: 'tbl-import',
-                                                        label: '导入向导...',
-                                                        onSelect: () => {
-                                                          openTab({ kind: 'grid', title: tbl.name, connId: conn.id, tableName: tbl.name });
-                                                          openModal('export');
-                                                        },
-                                                      },
-                                                      {
-                                                        id: 'tbl-export',
-                                                        label: '导出向导...',
-                                                        onSelect: () => {
-                                                          openTab({ kind: 'grid', title: tbl.name, connId: conn.id, tableName: tbl.name });
-                                                          openModal('export');
-                                                        },
-                                                      },
-                                                      {
-                                                        id: 'tbl-dump',
-                                                        label: '转储 SQL 文件',
-                                                        children: [
-                                                          {
-                                                            id: 'tbl-copy-ddl',
-                                                            label: '复制建表结构 (DDL)',
-                                                            onSelect: () => {
-                                                              if (isTauriRuntime) {
-                                                                copyObjectDdl('table', bucket.schema, tbl.name, tbl.name);
-                                                              } else {
-                                                                void navigator.clipboard?.writeText(generateCreateTableDdl(conn.engine, tbl)).then(() => toast.success(`已复制 ${tbl.name} 的建表 DDL`));
-                                                              }
-                                                            },
-                                                          },
-                                                          {
-                                                            id: 'tbl-open-ops',
-                                                            label: '备份 / 导出任务...',
-                                                            onSelect: () =>
-                                                              openTab({
-                                                                kind: 'ops',
-                                                                title: `备份 · ${conn.name}`,
-                                                                connId: conn.id,
-                                                              }),
-                                                          },
-                                                        ],
-                                                      },
-                                                      {
-                                                        id: 'tbl-er',
-                                                        label: '逆向表到模型...',
-                                                        onSelect: () =>
-                                                          openTab({
-                                                            kind: 'er',
-                                                            title: `ER 图 · ${conn.name}`,
-                                                            connId: conn.id,
-                                                          }),
-                                                      },
-                                                      { id: 'sep-tbl-3', label: '', separator: true },
-                                                      {
-                                                        id: 'tbl-copy-name',
-                                                        label: '复制表名',
-                                                        onSelect: () => void navigator.clipboard?.writeText(tbl.name).then(() => toast.success(`已复制表名 ${tbl.name}`)),
-                                                      },
-                                                      {
-                                                        id: 'tbl-rename',
-                                                        label: '重命名',
-                                                        onSelect: () => {
-                                                          setTableActionInput(tbl.name);
-                                                          setTableActionModal({ kind: 'rename', conn, generation: connGen, table: tbl });
-                                                        },
-                                                      },
-                                                      { id: 'sep-tbl-4', label: '', separator: true },
-                                                      {
-                                                        id: 'tbl-refresh-one',
+                                                        id: 'view-refresh',
                                                         label: '刷新',
-                                                        onSelect: () =>
-                                                          void handleRefreshSingleObject(conn, connGen, 'table', bucket.schema, tbl.name, tbl.name)
-                                                            .then((d) => { if (d) toast.success(`已刷新表 ${tbl.name}`); }),
+                                                        onSelect: () => void handleRefreshSingleObject(conn, connGen, 'view', bucket.schema, v.name).then((d) => { if (d) toast.success(`已刷新视图 ${v.name}`); }),
                                                       },
                                                     ],
                                                   });
                                                 }}
                                               >
-                                                <span className="rv-tree-node-icon is-table">
-                                                  <NvMiniTable size={14} />
+                                                <span className="rv-tree-chevron is-empty" />
+                                                <span className="rv-tree-node-icon is-view">
+                                                  <NvMiniView size={15} />
                                                 </span>
-                                                <span className="rv-truncate" title={`${tbl.name} (${rowCountLabel})`}>
-                                                  {tbl.name}
-                                                </span>
-                                                {tbl.matchHint && (
-                                                  <span className="rv-tree-match-hint mono" title={tbl.matchHint}>
-                                                    {tbl.matchHint}
-                                                  </span>
-                                                )}
-                                                <span className="rv-tree-table-meta">
-                                                  <button
-                                                    type="button"
-                                                    className="rv-icon-btn-xs rv-tree-hover-btn"
-                                                    title={`设计 ${tbl.name} 表结构`}
-                                                    onClick={(e) => {
-                                                      e.stopPropagation();
-                                                      openTab({ kind: 'schema', schemaMode: 'alter', title: `结构 · ${tbl.name}`, connId: conn.id, tableName: tbl.name });
-                                                    }}
-                                                  >
-                                                    <IconColumns size={11} />
-                                                  </button>
-                                                </span>
+                                                <span className="rv-truncate">{v.name}</span>
+                                                {v.matchHint && <span className="rv-tree-match-hint mono">{v.matchHint}</span>}
                                               </div>
                                             );
                                           })}
 
-                                          {open && cat.key === 'views' && bucket.views.map((v) => (
-                                            <div
-                                              key={`${conn.id}-${bucket.schema}-view-${v.name}`}
-                                              className="rv-tree-table-row"
-                                              onClick={() =>
-                                                openTab({
-                                                  kind: 'object',
-                                                  title: `视图 · ${v.name}`,
-                                                  connId: conn.id,
-                                                  objectMeta: { kind: 'view', schema: bucket.schema, name: v.name },
-                                                })
-                                              }
-                                              onContextMenu={(e) => {
-                                                e.preventDefault();
-                                                e.stopPropagation();
-                                                setExplorerMenu({
-                                                  x: e.clientX,
-                                                  y: e.clientY,
-                                                  items: [
-                                                    {
-                                                      id: 'view-open-data',
-                                                      label: '打开视图',
-                                                      onSelect: () => openTab({ kind: 'grid', title: v.name, connId: conn.id, tableName: v.name }),
-                                                    },
-                                                    {
-                                                      id: 'view-ddl',
-                                                      label: '设计视图 / 查看 DDL',
-                                                      onSelect: () => openTab({ kind: 'object', title: `视图 · ${v.name}`, connId: conn.id, objectMeta: { kind: 'view', schema: bucket.schema, name: v.name } }),
-                                                    },
-                                                    { id: 'sep-v-1', label: '', separator: true },
-                                                    {
-                                                      id: 'view-drop',
-                                                      label: '删除视图',
-                                                      danger: true,
-                                                      onSelect: () => openDropPrompt({ kind: 'view', schema: bucket.schema, name: v.name, isMaterialized: v.isMaterialized }),
-                                                    },
-                                                    { id: 'sep-v-2', label: '', separator: true },
-                                                    {
-                                                      id: 'view-copy-ddl',
-                                                      label: '复制 DDL',
-                                                      onSelect: () => copyObjectDdl('view', bucket.schema, v.name),
-                                                    },
-                                                    { id: 'sep-v-3', label: '', separator: true },
-                                                    {
-                                                      id: 'view-refresh',
-                                                      label: '刷新',
-                                                      onSelect: () => void handleRefreshSingleObject(conn, connGen, 'view', bucket.schema, v.name).then((d) => { if (d) toast.success(`已刷新视图 ${v.name}`); }),
-                                                    },
-                                                  ],
-                                                });
-                                              }}
-                                            >
-                                              <span className="rv-tree-node-icon is-view">
-                                                <NvMiniView size={14} />
-                                              </span>
-                                              <span className="rv-truncate">{v.name}</span>
-                                              {v.matchHint && <span className="rv-tree-match-hint mono">{v.matchHint}</span>}
-                                            </div>
-                                          ))}
+                                          {open && cat.key === 'routines' && bucket.routines.map((rt) => {
+                                            const rtKey = `${schemaKey}:rt:${rt.kind}:${rt.name}`;
+                                            return (
+                                              <div
+                                                key={`${conn.id}-${bucket.schema}-rt-${rt.kind}-${rt.name}`}
+                                                className={`rv-tree-table-row ${selectedTreeNodeKey === rtKey ? 'is-tree-selected' : ''}`}
+                                                onClick={() => {
+                                                  setSelectedTreeNodeKey(rtKey);
+                                                  openTab({
+                                                    kind: 'object',
+                                                    title: `${rt.kind === 'procedure' ? '过程' : '函数'} · ${rt.name}`,
+                                                    connId: conn.id,
+                                                    objectMeta: { kind: rt.kind, schema: bucket.schema, name: rt.name },
+                                                  });
+                                                }}
+                                                onContextMenu={(e) => {
+                                                  e.preventDefault();
+                                                  e.stopPropagation();
+                                                  setExplorerMenu({
+                                                    x: e.clientX,
+                                                    y: e.clientY,
+                                                    items: [
+                                                      {
+                                                        id: 'rt-open',
+                                                        label: `设计${rt.kind === 'procedure' ? '存储过程' : '函数'} / 查看源码`,
+                                                        onSelect: () => openTab({ kind: 'object', title: `${rt.kind === 'procedure' ? '过程' : '函数'} · ${rt.name}`, connId: conn.id, objectMeta: { kind: rt.kind, schema: bucket.schema, name: rt.name } }),
+                                                      },
+                                                      {
+                                                        id: 'rt-copy-ddl',
+                                                        label: '复制 DDL',
+                                                        onSelect: () => copyObjectDdl(rt.kind, bucket.schema, rt.name),
+                                                      },
+                                                      { id: 'sep-rt-1', label: '', separator: true },
+                                                      {
+                                                        id: 'rt-drop',
+                                                        label: `删除${rt.kind === 'procedure' ? '存储过程' : '函数'}`,
+                                                        danger: true,
+                                                        onSelect: () => openDropPrompt({ kind: rt.kind, schema: bucket.schema, name: rt.name }),
+                                                      },
+                                                      { id: 'sep-rt-2', label: '', separator: true },
+                                                      {
+                                                        id: 'rt-refresh',
+                                                        label: '刷新',
+                                                        onSelect: () => void handleRefreshSingleObject(conn, connGen, rt.kind, bucket.schema, rt.name).then((d) => { if (d) toast.success(`已刷新 ${rt.name}`); }),
+                                                      },
+                                                    ],
+                                                  });
+                                                }}
+                                              >
+                                                <span className="rv-tree-chevron is-empty" />
+                                                <span className="rv-tree-node-icon is-routine">
+                                                  <NvMiniFunction size={15} />
+                                                </span>
+                                                <span className="rv-truncate">{rt.name}</span>
+                                              </div>
+                                            );
+                                          })}
 
-                                          {open && cat.key === 'indexes' && bucket.indexes.map((idx) => (
-                                            <div
-                                              key={`${conn.id}-${bucket.schema}-idx-${idx.tableName}-${idx.name}`}
-                                              className="rv-tree-table-row"
-                                              onClick={() =>
-                                                openTab({
-                                                  kind: 'object',
-                                                  title: `索引 · ${idx.name}`,
-                                                  connId: conn.id,
-                                                  objectMeta: { kind: 'index', schema: bucket.schema, name: idx.name, tableName: idx.tableName },
-                                                })
-                                              }
-                                              onContextMenu={(e) => {
-                                                e.preventDefault();
-                                                e.stopPropagation();
-                                                setExplorerMenu({
-                                                  x: e.clientX,
-                                                  y: e.clientY,
-                                                  items: [
-                                                    {
-                                                      id: 'idx-open',
-                                                      label: '查看索引定义',
-                                                      onSelect: () => openTab({ kind: 'object', title: `索引 · ${idx.name}`, connId: conn.id, objectMeta: { kind: 'index', schema: bucket.schema, name: idx.name, tableName: idx.tableName } }),
-                                                    },
-                                                    {
-                                                      id: 'idx-copy-ddl',
-                                                      label: '复制 DDL',
-                                                      onSelect: () => copyObjectDdl('index', bucket.schema, idx.name, idx.tableName),
-                                                    },
-                                                    { id: 'sep-i-1', label: '', separator: true },
-                                                    {
-                                                      id: 'idx-drop',
-                                                      label: '删除索引',
-                                                      danger: true,
-                                                      disabled: idx.isPrimary,
-                                                      onSelect: () => openDropPrompt({ kind: 'index', schema: bucket.schema, name: idx.name, tableName: idx.tableName }),
-                                                    },
-                                                    { id: 'sep-i-2', label: '', separator: true },
-                                                    {
-                                                      id: 'idx-refresh',
-                                                      label: '刷新',
-                                                      onSelect: () => void handleRefreshSingleObject(conn, connGen, 'index', bucket.schema, idx.name, idx.tableName).then((d) => { if (d) toast.success(`已刷新索引 ${idx.name}`); }),
-                                                    },
-                                                  ],
-                                                });
-                                              }}
-                                            >
-                                              <span className="rv-tree-node-icon is-index">
-                                                <NvMiniIndex size={13} />
-                                              </span>
-                                              <span className="rv-truncate" title={`${idx.name} (${idx.tableName})`}>{idx.name}</span>
-                                              {idx.unique && <span className="rv-tree-col-count mono">UQ</span>}
-                                            </div>
-                                          ))}
-
-                                          {open && cat.key === 'triggers' && bucket.triggers.map((tr) => (
-                                            <div
-                                              key={`${conn.id}-${bucket.schema}-tr-${tr.tableName}-${tr.name}`}
-                                              className="rv-tree-table-row"
-                                              onClick={() =>
-                                                openTab({
-                                                  kind: 'object',
-                                                  title: `触发器 · ${tr.name}`,
-                                                  connId: conn.id,
-                                                  objectMeta: { kind: 'trigger', schema: bucket.schema, name: tr.name, tableName: tr.tableName },
-                                                })
-                                              }
-                                              onContextMenu={(e) => {
-                                                e.preventDefault();
-                                                e.stopPropagation();
-                                                setExplorerMenu({
-                                                  x: e.clientX,
-                                                  y: e.clientY,
-                                                  items: [
-                                                    {
-                                                      id: 'tr-open',
-                                                      label: '查看触发器定义',
-                                                      onSelect: () => openTab({ kind: 'object', title: `触发器 · ${tr.name}`, connId: conn.id, objectMeta: { kind: 'trigger', schema: bucket.schema, name: tr.name, tableName: tr.tableName } }),
-                                                    },
-                                                    {
-                                                      id: 'tr-copy-ddl',
-                                                      label: '复制 DDL',
-                                                      onSelect: () => copyObjectDdl('trigger', bucket.schema, tr.name, tr.tableName),
-                                                    },
-                                                    { id: 'sep-tr-1', label: '', separator: true },
-                                                    {
-                                                      id: 'tr-drop',
-                                                      label: '删除触发器',
-                                                      danger: true,
-                                                      onSelect: () => openDropPrompt({ kind: 'trigger', schema: bucket.schema, name: tr.name, tableName: tr.tableName }),
-                                                    },
-                                                    { id: 'sep-tr-2', label: '', separator: true },
-                                                    {
-                                                      id: 'tr-refresh',
-                                                      label: '刷新',
-                                                      onSelect: () => void handleRefreshSingleObject(conn, connGen, 'trigger', bucket.schema, tr.name, tr.tableName).then((d) => { if (d) toast.success(`已刷新触发器 ${tr.name}`); }),
-                                                    },
-                                                  ],
-                                                });
-                                              }}
-                                            >
-                                              <span className="rv-tree-node-icon is-trigger">
-                                                <NvMiniTrigger size={13} />
-                                              </span>
-                                              <span className="rv-truncate" title={`${tr.name} (${tr.tableName})`}>{tr.name}</span>
-                                            </div>
-                                          ))}
-
-                                          {open && cat.key === 'routines' && bucket.routines.map((rt) => (
-                                            <div
-                                              key={`${conn.id}-${bucket.schema}-rt-${rt.kind}-${rt.name}`}
-                                              className="rv-tree-table-row"
-                                              onClick={() =>
-                                                openTab({
-                                                  kind: 'object',
-                                                  title: `${rt.kind === 'procedure' ? '过程' : '函数'} · ${rt.name}`,
-                                                  connId: conn.id,
-                                                  objectMeta: { kind: rt.kind, schema: bucket.schema, name: rt.name },
-                                                })
-                                              }
-                                              onContextMenu={(e) => {
-                                                e.preventDefault();
-                                                e.stopPropagation();
-                                                setExplorerMenu({
-                                                  x: e.clientX,
-                                                  y: e.clientY,
-                                                  items: [
-                                                    {
-                                                      id: 'rt-open',
-                                                      label: `设计${rt.kind === 'procedure' ? '存储过程' : '函数'} / 查看源码`,
-                                                      onSelect: () => openTab({ kind: 'object', title: `${rt.kind === 'procedure' ? '过程' : '函数'} · ${rt.name}`, connId: conn.id, objectMeta: { kind: rt.kind, schema: bucket.schema, name: rt.name } }),
-                                                    },
-                                                    {
-                                                      id: 'rt-copy-ddl',
-                                                      label: '复制 DDL',
-                                                      onSelect: () => copyObjectDdl(rt.kind, bucket.schema, rt.name),
-                                                    },
-                                                    { id: 'sep-rt-1', label: '', separator: true },
-                                                    {
-                                                      id: 'rt-drop',
-                                                      label: `删除${rt.kind === 'procedure' ? '存储过程' : '函数'}`,
-                                                      danger: true,
-                                                      onSelect: () => openDropPrompt({ kind: rt.kind, schema: bucket.schema, name: rt.name }),
-                                                    },
-                                                    { id: 'sep-rt-2', label: '', separator: true },
-                                                    {
-                                                      id: 'rt-refresh',
-                                                      label: '刷新',
-                                                      onSelect: () => void handleRefreshSingleObject(conn, connGen, rt.kind, bucket.schema, rt.name).then((d) => { if (d) toast.success(`已刷新 ${rt.name}`); }),
-                                                    },
-                                                  ],
-                                                });
-                                              }}
-                                            >
-                                              <span className="rv-tree-node-icon is-routine">
-                                                <NvMiniFunction size={13} />
-                                              </span>
-                                              <span className="rv-truncate">{rt.name}</span>
-                                              <span className="rv-tree-col-count mono">
-                                                {rt.kind === 'procedure' ? 'PROC' : 'FN'}
-                                              </span>
-                                            </div>
-                                          ))}
+                                          {open && cat.key === 'queries' && connSavedQueries.map((sq) => {
+                                            const sqKey = `${schemaKey}:sq:${sq.id}`;
+                                            return (
+                                              <div
+                                                key={sqKey}
+                                                className={`rv-tree-table-row ${selectedTreeNodeKey === sqKey ? 'is-tree-selected' : ''}`}
+                                                title={sq.title}
+                                                onClick={() => {
+                                                  setSelectedTreeNodeKey(sqKey);
+                                                  openTab({
+                                                    kind: 'sql',
+                                                    title: sq.title,
+                                                    connId: conn.id,
+                                                    sqlText: sq.sqlText,
+                                                    savedQueryId: sq.id,
+                                                  });
+                                                }}
+                                                onContextMenu={(e) => {
+                                                  e.preventDefault();
+                                                  e.stopPropagation();
+                                                  setSelectedTreeNodeKey(sqKey);
+                                                  setExplorerMenu({
+                                                    x: e.clientX,
+                                                    y: e.clientY,
+                                                    items: [
+                                                      {
+                                                        id: 'sq-open',
+                                                        label: '打开查询',
+                                                        onSelect: () =>
+                                                          openTab({
+                                                            kind: 'sql',
+                                                            title: sq.title,
+                                                            connId: conn.id,
+                                                            sqlText: sq.sqlText,
+                                                            savedQueryId: sq.id,
+                                                          }),
+                                                      },
+                                                      {
+                                                        id: 'sq-new',
+                                                        label: '新建查询',
+                                                        onSelect: () => openNewSqlTab(conn.id),
+                                                      },
+                                                      { id: 'sep-sq-1', label: '', separator: true },
+                                                      {
+                                                        id: 'sq-copy',
+                                                        label: '复制',
+                                                        onSelect: () => {
+                                                          setCopiedSidebarObj({
+                                                            kind: 'query',
+                                                            connId: conn.id,
+                                                            engine: conn.engine,
+                                                            schema: bucket.schema,
+                                                            name: sq.title,
+                                                            sqlText: sq.sqlText,
+                                                          });
+                                                          void navigator.clipboard
+                                                            ?.writeText(sq.sqlText)
+                                                            .then(() => toast.success(`已复制查询「${sq.title}」`));
+                                                        },
+                                                      },
+                                                      {
+                                                        id: 'sq-rename',
+                                                        label: '重命名',
+                                                        onSelect: () =>
+                                                          openSidebarPrompt(
+                                                            {
+                                                              kind: 'rename-query',
+                                                              title: `重命名查询 · ${sq.title}`,
+                                                              conn,
+                                                              generation: connGen,
+                                                              savedQuery: sq,
+                                                            },
+                                                            sq.title,
+                                                          ),
+                                                      },
+                                                      {
+                                                        id: 'sq-delete',
+                                                        label: '删除查询',
+                                                        danger: true,
+                                                        onSelect: () => {
+                                                          if (!isTauriRuntime) {
+                                                            setSavedQueries((prev) => prev.filter((item) => item.id !== sq.id));
+                                                            toast.success(`已删除查询「${sq.title}」`);
+                                                            return;
+                                                          }
+                                                          void deleteSavedQuery(sq.id)
+                                                            .then(() => {
+                                                              void refreshSavedQueries();
+                                                              toast.success(`已删除查询「${sq.title}」`);
+                                                            })
+                                                            .catch((err) => toast.error(`删除失败: ${formatIpcError(err)}`));
+                                                        },
+                                                      },
+                                                      { id: 'sep-sq-2', label: '', separator: true },
+                                                      {
+                                                        id: 'sq-refresh',
+                                                        label: '刷新',
+                                                        onSelect: () => void refreshSavedQueries(),
+                                                      },
+                                                    ],
+                                                  });
+                                                }}
+                                              >
+                                                <span className="rv-tree-chevron is-empty" />
+                                                <span className="rv-tree-node-icon">
+                                                  <NvMiniQuery size={15} />
+                                                </span>
+                                                <span className="rv-truncate">{sq.title}</span>
+                                              </div>
+                                            );
+                                          })}
                                         </div>
                                       );
                                     })}
@@ -6248,6 +7942,7 @@ function App() {
               <ObjectsBrowserPane
                 activeConn={activeConn}
                 connectionState={activeConnState}
+                activeSchema={objectsActiveSchema}
                 schemaSnapshot={activeConn ? schemasByConnId[activeConn.id] ?? null : null}
                 savedQueries={savedQueries}
                 category={objectsCategory}
@@ -6756,6 +8451,8 @@ function App() {
               onClose={() => setRightInspectorOpen(false)}
               activeConn={activeConn}
               activeConnState={activeConnState}
+              activeSchema={objectsActiveSchema}
+              objectsViewActive={objectsViewActive || !activeTab}
               generation={activeGen}
               activeWorkspaceTab={activeTab}
               selectedObjectTableName={objectsViewActive ? objectsSelectedTable : null}
@@ -7304,9 +9001,11 @@ function App() {
                 <span>
                   {tableActionModal.kind === 'rename'
                     ? `重命名表 · ${tableActionModal.table.name}`
-                    : tableActionModal.kind === 'truncate'
-                      ? `清空表 (TRUNCATE) · ${tableActionModal.table.name}`
-                      : `删除表 (DROP TABLE) · ${tableActionModal.table.name}`}
+                    : tableActionModal.kind === 'clear'
+                      ? `清空表 (DELETE) · ${tableActionModal.table.name}`
+                      : tableActionModal.kind === 'truncate'
+                        ? `截断表 (TRUNCATE) · ${tableActionModal.table.name}`
+                        : `删除表 (DROP TABLE) · ${tableActionModal.table.name}`}
                 </span>
               </h3>
               <button
@@ -7336,9 +9035,11 @@ function App() {
                   <div className="rv-warn-banner" style={{ borderRadius: 6 }}>
                     <IconAlertTriangle size={13} />
                     <span>
-                      {tableActionModal.kind === 'truncate'
-                        ? `将清空表「${tableActionModal.table.name}」内的全部数据，操作不可撤销！`
-                        : `将永久删除表「${tableActionModal.table.name}」及其全部数据与索引，操作不可撤销！`}
+                      {tableActionModal.kind === 'clear'
+                        ? `将执行 DELETE FROM 清空表「${tableActionModal.table.name}」内的全部行，操作不可撤销！`
+                        : tableActionModal.kind === 'truncate'
+                          ? `将执行 TRUNCATE 截断表「${tableActionModal.table.name}」并重置自增计数，操作不可撤销！`
+                          : `将永久删除表「${tableActionModal.table.name}」及其全部数据与索引，操作不可撤销！`}
                     </span>
                   </div>
                   <label className="rv-field">
@@ -7380,9 +9081,237 @@ function App() {
                   ? '执行中...'
                   : tableActionModal.kind === 'rename'
                     ? '确认重命名'
-                    : tableActionModal.kind === 'truncate'
+                    : tableActionModal.kind === 'clear'
                       ? '确认清空表'
-                      : '确认删除表'}
+                      : tableActionModal.kind === 'truncate'
+                        ? '确认截断表'
+                        : '确认删除表'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Hidden SQL file loader for "运行 SQL 文件..." / "打开外部查询..." */}
+      <input
+        ref={sqlFileInputRef}
+        type="file"
+        accept=".sql,.txt"
+        style={{ display: 'none' }}
+        onChange={handleSqlFileSelected}
+      />
+
+      {/* Navicat Sidebar Action Input / Confirmation Dialog */}
+      {sidebarPromptModal && (
+        <div
+          className="rv-modal-backdrop"
+          onClick={() => {
+            if (!sidebarPromptBusy) setSidebarPromptModal(null);
+          }}
+        >
+          <div
+            className="rv-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={sidebarPromptModal.title}
+            style={{ maxWidth: 450 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="rv-modal-header">
+              <h3
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 7,
+                  color: sidebarPromptModal.danger ? 'var(--danger)' : 'var(--text-primary)',
+                }}
+              >
+                {sidebarPromptModal.danger ? <IconAlertTriangle size={15} /> : <IconEdit size={15} />}
+                <span>{sidebarPromptModal.title}</span>
+              </h3>
+              <button
+                type="button"
+                className="rv-icon-btn-xs"
+                disabled={sidebarPromptBusy}
+                onClick={() => setSidebarPromptModal(null)}
+                aria-label="关闭"
+              >
+                <IconX size={14} />
+              </button>
+            </div>
+            <div className="rv-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {sidebarPromptModal.danger && (
+                <div className="rv-warn-banner" style={{ borderRadius: 6 }}>
+                  <IconAlertTriangle size={13} />
+                  <span>
+                    此操作不可撤销。请输入{' '}
+                    <strong className="mono">
+                      {sidebarPromptModal.kind === 'drop-db'
+                        ? sidebarPromptModal.schema || sidebarPromptModal.conn.database
+                        : sidebarPromptModal.targetName}
+                    </strong>{' '}
+                    以确认删除。
+                  </span>
+                </div>
+              )}
+
+              {sidebarPromptModal.kind !== 'edit-db' && (
+                <label className="rv-field">
+                  <span>
+                    {sidebarPromptModal.kind === 'create-db'
+                      ? '数据库名'
+                      : sidebarPromptModal.kind === 'new-conn-group' ||
+                          sidebarPromptModal.kind === 'new-obj-group'
+                        ? '分组名称'
+                        : sidebarPromptModal.danger
+                          ? '确认名称'
+                          : '新名称'}
+                  </span>
+                  <input
+                    className="rv-input mono"
+                    autoFocus
+                    value={sidebarPromptValue}
+                    onChange={(e) => setSidebarPromptValue(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleConfirmSidebarPrompt();
+                      }
+                    }}
+                    placeholder={
+                      sidebarPromptModal.kind === 'create-db'
+                        ? '例如: analytics_db'
+                        : sidebarPromptModal.kind === 'new-conn-group' ||
+                            sidebarPromptModal.kind === 'new-obj-group'
+                          ? '例如: 核心业务'
+                          : sidebarPromptModal.targetName || sidebarPromptModal.schema || ''
+                    }
+                  />
+                </label>
+              )}
+
+              {(sidebarPromptModal.kind === 'create-db' || sidebarPromptModal.kind === 'edit-db') &&
+                sidebarPromptModal.conn.engine !== 'sqlite' && (
+                  <>
+                    <label className="rv-field">
+                      <span>字符集 (Charset / Encoding)</span>
+                      <input
+                        className="rv-input mono"
+                        value={sidebarPromptExtra1}
+                        onChange={(e) => setSidebarPromptExtra1(e.target.value)}
+                        placeholder={sidebarPromptModal.conn.engine === 'postgres' ? 'UTF8' : 'utf8mb4'}
+                      />
+                    </label>
+                    {sidebarPromptModal.conn.engine === 'mysql' && (
+                      <label className="rv-field">
+                        <span>排序规则 (Collation)</span>
+                        <input
+                          className="rv-input mono"
+                          value={sidebarPromptExtra2}
+                          onChange={(e) => setSidebarPromptExtra2(e.target.value)}
+                          placeholder="utf8mb4_0900_ai_ci"
+                        />
+                      </label>
+                    )}
+                  </>
+                )}
+            </div>
+            <div className="rv-modal-footer">
+              <button
+                type="button"
+                className="btn"
+                disabled={sidebarPromptBusy}
+                onClick={() => setSidebarPromptModal(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className={`btn ${sidebarPromptModal.danger ? 'btn-danger' : 'btn-primary'}`}
+                disabled={sidebarPromptBusy}
+                onClick={() => void handleConfirmSidebarPrompt()}
+              >
+                {sidebarPromptBusy ? '执行中...' : sidebarPromptModal.danger ? '确认删除' : '确定'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Data Dictionary Preview & Export Modal */}
+      {dataDictModal && (
+        <div
+          className="rv-modal-backdrop"
+          onClick={() => setDataDictModal(null)}
+        >
+          <div
+            className="rv-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={dataDictModal.title}
+            style={{ maxWidth: 680, width: '92vw', maxHeight: '84vh' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="rv-modal-header">
+              <h3>{dataDictModal.title}</h3>
+              <button
+                type="button"
+                className="rv-icon-btn-xs"
+                onClick={() => setDataDictModal(null)}
+                aria-label="关闭"
+              >
+                <IconX size={14} />
+              </button>
+            </div>
+            <div className="rv-modal-body" style={{ overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+              <pre
+                className="mono"
+                style={{
+                  margin: 0,
+                  maxHeight: 'calc(84vh - 130px)',
+                  overflow: 'auto',
+                  padding: '10px 12px',
+                  fontSize: 12,
+                  lineHeight: 1.55,
+                  background: 'var(--bg-panel)',
+                  border: '1px solid var(--border-default)',
+                  borderRadius: 4,
+                  whiteSpace: 'pre-wrap',
+                }}
+              >
+                {dataDictModal.markdown}
+              </pre>
+            </div>
+            <div className="rv-modal-footer">
+              <button type="button" className="btn" onClick={() => setDataDictModal(null)}>
+                关闭
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.writeText(dataDictModal.markdown)
+                    .then(() => toast.success('已复制 Markdown 数据字典'));
+                }}
+              >
+                复制 Markdown
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  const blob = new Blob([dataDictModal.markdown], { type: 'text/markdown;charset=utf-8' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = dataDictModal.filename;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                  toast.success(`已导出 ${dataDictModal.filename}`);
+                }}
+              >
+                导出 .md 文件
               </button>
             </div>
           </div>
@@ -7572,8 +9501,8 @@ function App() {
                 options: {
                   literalNullAsSqlNull: opts.literalNullAsSqlNull,
                   nullTokens: opts.nullTokens,
-                  delimiter: 44,
-                  batchSize: 500,
+                  delimiter: opts.delimiter,
+                  batchSize: opts.batchSize,
                 },
                 writeCapability: activeCap?.token ?? '',
               })
@@ -7613,8 +9542,8 @@ function App() {
                 format: opts.format,
                 maskMode: opts.maskMode,
                 writeCapability: activeCap?.token ?? null,
-                includeUtf8Bom: opts.format === 'csv',
-                csvNullToken: '\\N',
+                includeUtf8Bom: opts.includeUtf8Bom,
+                csvNullToken: opts.csvNullToken,
               })
                 .then((res) => {
                   if (transferSessionIdRef.current !== reqSession) return;

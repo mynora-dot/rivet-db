@@ -28,7 +28,7 @@ import {
   IconX,
   IconZap,
 } from '../components/Icons';
-import { NvMiniDb } from '../components/NavicatIcons';
+import { NvMiniConn, NvMiniDb } from '../components/NavicatIcons';
 import { CustomSelect, type SelectOption } from '../components/Select';
 import { toast } from '../components/Toast';
 import {
@@ -344,7 +344,11 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
   const [pageState, setPageState] = useState(() => createInitialKeysetState(500));
   const [subTab, setSubTab] = useState<'messages' | 'summary' | 'results' | 'explain' | 'history'>('results');
   const [executionRun, setExecutionRun] = useState<SqlExecutionRun | null>(null);
-  const [editorHeight, setEditorHeight] = useState(268);
+  const [editorHeight, setEditorHeight] = useState<number>(() => {
+    if (typeof window === 'undefined') return 220;
+    const workspaceAvail = Math.max(360, window.innerHeight - 196);
+    return Math.round(Math.max(186, Math.min(246, workspaceAvail * 0.36)));
+  });
   const [resultPaneCollapsed, setResultPaneCollapsed] = useState(false);
   const [resultPaneMaximized, setResultPaneMaximized] = useState(false);
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
@@ -1905,7 +1909,8 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
     const startY = e.clientY;
     const startHeight = editorHeight;
     const onMove = (ev: MouseEvent) => {
-      const next = Math.min(480, Math.max(110, startHeight + (ev.clientY - startY)));
+      const maxH = typeof window !== 'undefined' ? Math.max(360, window.innerHeight - 260) : 520;
+      const next = Math.min(maxH, Math.max(100, startHeight + (ev.clientY - startY)));
       setEditorHeight(next);
     };
     const onUp = () => {
@@ -2671,212 +2676,7 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
 
   return (
     <div className="rv-sql-workspace">
-      {/* Navicat 17 Row 1: Primary Execution Controls + Connection/Database Context + Transaction Mode */}
-      <div className="rv-sql-toolbar rv-nv-bar-primary">
-        <div className="rv-nv-bar-group">
-          {/* Navicat Signature Emerald-Green Run Split Button */}
-          <div ref={runMenuRef} className={`rv-nv-run-split ${showRunMenu ? 'is-open' : ''}`}>
-            <button
-              type="button"
-              className="rv-nv-run-main"
-              disabled={isRunning || connectionState !== 'ready'}
-              title={
-                connectionState !== 'ready'
-                  ? '当前连接尚未打开，请先手动打开连接'
-                  : selectedSql
-                    ? '运行当前选中的 SQL (Ctrl+Enter)'
-                    : '运行 SQL；多条普通写入在同一事务中执行，出错回滚 (Ctrl+Enter)'
-              }
-              onClick={() => {
-                setShowRunMenu(false);
-                void executeQuery();
-              }}
-            >
-              <IconPlay size={11} filled />
-              <span>
-                {isRunning
-                  ? '运行中…'
-                  : selectedSql
-                    ? '运行选中'
-                    : analysis &&
-                        analysis.statements.length > 1 &&
-                        (analysis.canExecuteMultiReadonly || analysis.canExecuteMultiWrite)
-                      ? `运行 ${analysis.statements.length} 条`
-                      : '运行'}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={`rv-nv-run-caret ${showRunMenu ? 'is-open' : ''}`}
-              disabled={isRunning || connectionState !== 'ready'}
-              aria-haspopup="menu"
-              aria-expanded={showRunMenu}
-              onClick={() => {
-                setShowFormatMenu(false);
-                setShowTemplateMenu(false);
-                setShowRunMenu((v) => !v);
-              }}
-              title="选择运行方式（运行全部 / 当前语句 / 选中语句）"
-              aria-label="选择运行方式"
-            >
-              <IconChevronDown size={11} />
-            </button>
-            {showRunMenu && (
-              <div className="rv-sql-format-menu" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="rv-sql-format-menu-item"
-                  onClick={() => {
-                    setShowRunMenu(false);
-                    void executeQuery(undefined, 'results', 'all');
-                  }}
-                >
-                  <span>运行全部脚本</span>
-                  <span className="rv-menu-shortcut mono">Ctrl+Enter</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="rv-sql-format-menu-item"
-                  onClick={() => {
-                    setShowRunMenu(false);
-                    void executeQuery(undefined, 'results', 'current');
-                  }}
-                >
-                  <span>运行当前语句</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="rv-sql-format-menu-item"
-                  disabled={!selectedSql}
-                  onClick={() => {
-                    setShowRunMenu(false);
-                    void executeQuery(undefined, 'results', 'selection');
-                  }}
-                >
-                  <span>运行已选择的 SQL</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            className={`rv-sql-flat-btn rv-nv-stop-btn ${isRunning && !writingExec && !txBusy ? 'is-running' : ''}`}
-            disabled={!isRunning || writingExec || txBusy}
-            onClick={() => void cancelRunning()}
-            title="停止当前执行中的查询"
-          >
-            <IconSquare size={10} filled />
-            <span>停止</span>
-          </button>
-
-          <button
-            type="button"
-            className="rv-sql-flat-btn"
-            disabled={isRunning || connectionState !== 'ready'}
-            title={`执行 ${engine.toUpperCase()} 原生只读执行计划 (EXPLAIN)`}
-            onClick={handleRunExplain}
-          >
-            <IconCpu size={13} />
-            <span>解释</span>
-          </button>
-
-          {(connectionState === 'closed' || connectionState === 'degraded') && onConnectConnection && (
-            <button
-              type="button"
-              className="rv-sql-flat-btn rv-nv-connect-btn"
-              onClick={onConnectConnection}
-              title="手动打开当前数据库连接"
-            >
-              <IconPlay size={11} />
-              <span>打开连接</span>
-            </button>
-          )}
-
-          <span className="rv-sql-vsep" />
-
-          {/* Unified Seamless Navicat Connection / Database Context Switcher */}
-          <div className="rv-nv-ctx-group" title="切换当前查询使用的连接与数据库">
-            <CustomSelect
-              size="sm"
-              className="rv-nv-ctx-select is-conn mono"
-              menuMinWidth={248}
-              searchable
-              searchPlaceholder="筛选连接…"
-              ariaLabel="选择数据库连接"
-              title={`当前连接：${connName ?? tab.connId} (${engine.toUpperCase()})`}
-              leadingIcon={<NvMiniDb size={13} connected={connectionState === 'ready'} />}
-              value={tab.connId}
-              disabled={isRunning || txStatus.active || connections.length === 0}
-              options={connectionSelectOptions}
-              onChange={(nextId) => {
-                if (nextId && nextId !== tab.connId) {
-                  onSelectConnection?.(nextId);
-                }
-              }}
-            />
-
-            <span className="rv-nv-ctx-sep" aria-hidden="true">/</span>
-
-            <CustomSelect
-              size="sm"
-              className="rv-nv-ctx-select is-db mono"
-              menuMinWidth={216}
-              searchable
-              searchPlaceholder="筛选数据库…"
-              ariaLabel="选择数据库或 Schema"
-              title={
-                engine === 'postgres'
-                  ? '切换当前连接的 Schema (search_path)'
-                  : engine === 'mysql'
-                    ? '切换当前连接的数据库'
-                    : 'SQLite 当前数据库'
-              }
-              leadingIcon={
-                <span className={isCurrentDbSystem ? 'rv-db-sys-icon' : 'rv-db-green-icon'}>
-                  <IconDatabase size={12} />
-                </span>
-              }
-              value={currentDbSelectorValue}
-              disabled={
-                isRunning ||
-                txStatus.active ||
-                switchingCatalog ||
-                engine === 'sqlite' ||
-                dbSelectorChoices.length <= 1
-              }
-              options={dbSelectOptions}
-              onChange={(nextVal) => {
-                if (!nextVal || nextVal === currentDbSelectorValue || !onSwitchDatabaseOrSchema) return;
-                setSwitchingCatalog(true);
-                void onSwitchDatabaseOrSchema(nextVal).finally(() => setSwitchingCatalog(false));
-              }}
-            />
-          </div>
-        </div>
-
-        <div className="rv-nv-bar-right">
-          <button
-            type="button"
-            className={`rv-sql-tx-pill ${txStatus.active ? 'is-in-tx' : ''}`}
-            disabled={isRunning || connectionState !== 'ready'}
-            onClick={() => void handleToggleAutoCommit()}
-            title={
-              txStatus.active
-                ? '当前处于手动事务中；请在下方事务条提交或回滚'
-                : '当前为自动提交模式；点击立即开启手动事务 (BEGIN)'
-            }
-          >
-            <span className={`rv-sql-tx-dot ${txStatus.active ? 'is-tx' : 'is-auto'}`} />
-            <span>{txStatus.active || !autoCommit ? '手动事务' : '自动提交'}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Navicat 17 Row 2: Slim Secondary Authoring & Utility Strip (28px, cool subtle surface) */}
+      {/* Navicat 17 Row 1: Authoring & Utility Bar (保存 / 美化 SQL / 查找 / SQL 模板 / 代码段 / AI 续写) */}
       <div className="rv-sql-toolbar rv-nv-bar-secondary">
         <div className="rv-nv-bar-group">
           {onSaveQuery && (
@@ -3028,17 +2828,219 @@ export const SqlConsole: React.FC<SqlConsoleProps> = ({
         </div>
 
         <div className="rv-nv-bar-right">
-          {(errorCount > 0 || warningCount > 0) ? (
+          {(errorCount > 0 || warningCount > 0) && (
             <span className="rv-muted mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11 }}>
               {errorCount > 0 && <span className="rv-diag-pill is-err">{errorCount} 错误</span>}
               {warningCount > 0 && <span className="rv-diag-pill is-warn">{warningCount} 警告</span>}
             </span>
-          ) : (
-            <span className="rv-nv-shortcut-hint">
-              <kbd className="rv-nv-kbd mono">Ctrl+Enter</kbd>
-              <span>运行</span>
-            </span>
           )}
+        </div>
+      </div>
+
+      {/* Navicat 17 Row 2: Separate Connection & Database Dropdowns + Execution Controls (Directly Above SQL) */}
+      <div className="rv-sql-toolbar rv-nv-bar-primary">
+        <div className="rv-nv-bar-group">
+          <div className="rv-nv-ctx-pair" title="切换当前查询使用的连接与数据库">
+            <CustomSelect
+              size="sm"
+              className="rv-nv-ctx-select is-conn"
+              menuMinWidth={248}
+              searchable
+              searchPlaceholder="筛选连接…"
+              ariaLabel="选择数据库连接"
+              title={`当前连接：${connName ?? tab.connId} (${engine.toUpperCase()})`}
+              leadingIcon={
+                <NvMiniConn
+                  size={14}
+                  engine={engine}
+                  connected={connectionState === 'ready'}
+                />
+              }
+              value={tab.connId}
+              disabled={isRunning || txStatus.active || connections.length === 0}
+              options={connectionSelectOptions}
+              onChange={(nextId) => {
+                if (nextId && nextId !== tab.connId) {
+                  onSelectConnection?.(nextId);
+                }
+              }}
+            />
+
+            <CustomSelect
+              size="sm"
+              className="rv-nv-ctx-select is-db"
+              menuMinWidth={216}
+              searchable
+              searchPlaceholder="筛选数据库…"
+              ariaLabel="选择数据库或 Schema"
+              title={
+                engine === 'postgres'
+                  ? '切换当前连接的 Schema (search_path)'
+                  : engine === 'mysql'
+                    ? '切换当前连接的数据库'
+                    : 'SQLite 当前数据库'
+              }
+              leadingIcon={
+                <NvMiniDb
+                  size={14}
+                  connected={connectionState === 'ready' && !isCurrentDbSystem}
+                />
+              }
+              value={currentDbSelectorValue}
+              disabled={
+                isRunning ||
+                txStatus.active ||
+                switchingCatalog ||
+                engine === 'sqlite' ||
+                dbSelectorChoices.length <= 1
+              }
+              options={dbSelectOptions}
+              onChange={(nextVal) => {
+                if (!nextVal || nextVal === currentDbSelectorValue || !onSwitchDatabaseOrSchema) return;
+                setSwitchingCatalog(true);
+                void onSwitchDatabaseOrSchema(nextVal).finally(() => setSwitchingCatalog(false));
+              }}
+            />
+          </div>
+
+          {/* Navicat Run Split Button */}
+          <div ref={runMenuRef} className={`rv-nv-run-split ${showRunMenu ? 'is-open' : ''}`}>
+            <button
+              type="button"
+              className="rv-nv-run-main"
+              disabled={isRunning || connectionState !== 'ready'}
+              title={
+                connectionState !== 'ready'
+                  ? '当前连接尚未打开，请先手动打开连接'
+                  : selectedSql
+                    ? '运行当前选中的 SQL (Ctrl+Enter)'
+                    : '运行 SQL；多条普通写入在同一事务中执行，出错回滚 (Ctrl+Enter)'
+              }
+              onClick={() => {
+                setShowRunMenu(false);
+                void executeQuery();
+              }}
+            >
+              <IconPlay size={11} filled />
+              <span>
+                {isRunning
+                  ? '运行中…'
+                  : selectedSql
+                    ? '运行选中'
+                    : analysis &&
+                        analysis.statements.length > 1 &&
+                        (analysis.canExecuteMultiReadonly || analysis.canExecuteMultiWrite)
+                      ? `运行 ${analysis.statements.length} 条`
+                      : '运行'}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`rv-nv-run-caret ${showRunMenu ? 'is-open' : ''}`}
+              disabled={isRunning || connectionState !== 'ready'}
+              aria-haspopup="menu"
+              aria-expanded={showRunMenu}
+              onClick={() => {
+                setShowFormatMenu(false);
+                setShowTemplateMenu(false);
+                setShowRunMenu((v) => !v);
+              }}
+              title="选择运行方式（运行全部 / 当前语句 / 选中语句）"
+              aria-label="选择运行方式"
+            >
+              <IconChevronDown size={11} />
+            </button>
+            {showRunMenu && (
+              <div className="rv-sql-format-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-sql-format-menu-item"
+                  onClick={() => {
+                    setShowRunMenu(false);
+                    void executeQuery(undefined, 'results', 'all');
+                  }}
+                >
+                  <span>运行全部脚本</span>
+                  <span className="rv-menu-shortcut mono">Ctrl+Enter</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-sql-format-menu-item"
+                  onClick={() => {
+                    setShowRunMenu(false);
+                    void executeQuery(undefined, 'results', 'current');
+                  }}
+                >
+                  <span>运行当前语句</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rv-sql-format-menu-item"
+                  disabled={!selectedSql}
+                  onClick={() => {
+                    setShowRunMenu(false);
+                    void executeQuery(undefined, 'results', 'selection');
+                  }}
+                >
+                  <span>运行已选择的 SQL</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className={`rv-sql-flat-btn rv-nv-stop-btn ${isRunning && !writingExec && !txBusy ? 'is-running' : ''}`}
+            disabled={!isRunning || writingExec || txBusy}
+            onClick={() => void cancelRunning()}
+            title="停止当前执行中的查询"
+          >
+            <IconSquare size={11} />
+            <span>停止</span>
+          </button>
+
+          <button
+            type="button"
+            className="rv-sql-flat-btn"
+            disabled={isRunning || connectionState !== 'ready'}
+            title={`执行 ${engine.toUpperCase()} 原生只读执行计划 (EXPLAIN)`}
+            onClick={handleRunExplain}
+          >
+            <IconCpu size={13} />
+            <span>解释</span>
+          </button>
+
+          {(connectionState === 'closed' || connectionState === 'degraded') && onConnectConnection && (
+            <button
+              type="button"
+              className="rv-sql-flat-btn rv-nv-connect-btn"
+              onClick={onConnectConnection}
+              title="手动打开当前数据库连接"
+            >
+              <IconPlay size={11} />
+              <span>打开连接</span>
+            </button>
+          )}
+        </div>
+
+        <div className="rv-nv-bar-right">
+          <button
+            type="button"
+            className={`rv-sql-tx-pill ${txStatus.active ? 'is-in-tx' : ''}`}
+            disabled={isRunning || connectionState !== 'ready'}
+            onClick={() => void handleToggleAutoCommit()}
+            title={
+              txStatus.active
+                ? '当前处于手动事务中；请在下方事务条提交或回滚'
+                : '当前为自动提交模式；点击立即开启手动事务 (BEGIN)'
+            }
+          >
+            <span className={`rv-sql-tx-dot ${txStatus.active ? 'is-tx' : 'is-auto'}`} />
+            <span>{txStatus.active || !autoCommit ? '手动事务' : '自动提交'}</span>
+          </button>
         </div>
       </div>
 

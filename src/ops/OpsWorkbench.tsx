@@ -38,8 +38,10 @@ import {
   IconActivity,
   IconAlertTriangle,
   IconCheck,
+  IconChevronDown,
   IconCopy,
   IconDatabase,
+  IconDownload,
   IconEye,
   IconFileCode,
   IconFolderOpen,
@@ -54,8 +56,10 @@ import {
   IconTransfer,
   IconTrash,
   IconUnlock,
+  IconX,
 } from '../components/Icons';
 import { NvMiniTable } from '../components/NavicatIcons';
+import { CustomSelect } from '../components/Select';
 import { toast } from '../components/Toast';
 import type { ConnectionView } from '../store/connection';
 import type { CapabilityView } from '../store/security';
@@ -93,6 +97,13 @@ function shortEnvelopeText(v: ValueEnvelopeV2 | undefined): string {
   return 'text' in v ? v.text : '';
 }
 
+function formatAuditCompactTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function makeBackupFilename(connName: string, database?: string | null, engine?: string): string {
   const cleanPart = (raw?: string | null): string =>
     (raw ?? '')
@@ -107,13 +118,13 @@ function makeBackupFilename(connName: string, database?: string | null, engine?:
   return `backups/${base}-${stamp}.sql`;
 }
 
-const PII_CLASS_OPTIONS: Array<{ value: PiiClassDto; label: string; desc: string }> = [
-  { value: 'email', label: 'Email · 邮箱脱敏', desc: '保留首字符与域名' },
-  { value: 'phone', label: 'Phone · 手机号脱敏', desc: '隐藏中间号段' },
-  { value: 'identity', label: 'Identity · 证件号脱敏', desc: '仅保留首尾位' },
-  { value: 'token', label: 'Token · 令牌遮蔽', desc: '替换为 [MASKED_SECRET]' },
-  { value: 'secret', label: 'Secret · 密钥遮蔽', desc: '替换为 [MASKED_SECRET]' },
-  { value: 'structuredJson', label: 'JSON · 递归脱敏', desc: '深度脱敏 JSON 敏感键' },
+const PII_CLASS_OPTIONS: Array<{ value: PiiClassDto; label: string; sample: string }> = [
+  { value: 'email', label: '邮箱 (Email)', sample: 'a***@x.com' },
+  { value: 'phone', label: '手机号 (Phone)', sample: '138****8001' },
+  { value: 'identity', label: '证件号 (Identity)', sample: '110***1234' },
+  { value: 'token', label: '令牌 (Token)', sample: '[MASKED]' },
+  { value: 'secret', label: '密钥 (Secret)', sample: '[MASKED]' },
+  { value: 'structuredJson', label: 'JSON 递归脱敏', sample: '{"key":"***"}' },
 ];
 
 const SYNC_MODE_OPTIONS: Array<{
@@ -224,11 +235,32 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   const [auditSearch, setAuditSearch] = useState('');
   const [selectedAuditDetail, setSelectedAuditDetail] = useState<AuditRecordDetailDto | null>(null);
   const [auditDetailLoading, setAuditDetailLoading] = useState(false);
+  const [auditDetailTab, setAuditDetailTab] = useState<'meta' | 'before' | 'after'>('meta');
+  const [auditExportOpen, setAuditExportOpen] = useState(false);
+  const auditExportRef = useRef<HTMLDivElement | null>(null);
   const [auditExportFormat, setAuditExportFormat] = useState<'json' | 'csv'>('json');
   const [auditExportVerifyAead, setAuditExportVerifyAead] = useState(true);
   const [auditExportIncludePreviews, setAuditExportIncludePreviews] = useState(true);
   const [auditExporting, setAuditExporting] = useState(false);
   const [auditExportResult, setAuditExportResult] = useState<AuditExportResultDto | null>(null);
+
+  useEffect(() => {
+    if (!auditExportOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (!auditExportRef.current?.contains(e.target as Node)) {
+        setAuditExportOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAuditExportOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [auditExportOpen]);
 
   // ==========================================================================
   // 4. PII Rules state
@@ -708,6 +740,7 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
   // ==========================================================================
   const handleInspectAudit = async (auditId: string) => {
     setAuditDetailLoading(true);
+    setAuditDetailTab('meta');
     try {
       const detail = await inspectAuditRecord(auditId);
       setSelectedAuditDetail(detail);
@@ -2080,7 +2113,682 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
         </div>
       )}
 
-      {(subView === 'activity' || subView === 'audit' || subView === 'pii') && (
+      {/* ==================================================================== */}
+      {/* Sub-view 4: AEAD Audit Log Viewer (Native Full-Height Desktop Sheet) */}
+      {/* ==================================================================== */}
+      {subView === 'audit' && (
+        <div className="rv-nv-ops-pane rv-nv-audit-pane">
+          {/* Compact Single-Row Filter & Export Toolbar */}
+          <div className="rv-nv-audit-bar">
+            <div className="rv-nv-audit-filters">
+              <CustomSelect
+                size="sm"
+                className="rv-nv-audit-select"
+                menuMinWidth={132}
+                ariaLabel="连接范围"
+                value={auditConnScope}
+                options={[
+                  { value: 'current', label: '当前连接' },
+                  { value: 'all', label: '全部连接' },
+                ]}
+                onChange={(v) => setAuditConnScope(v)}
+              />
+              <CustomSelect
+                size="sm"
+                className="rv-nv-audit-select"
+                menuMinWidth={136}
+                ariaLabel="动作类型"
+                value={auditActionFilter}
+                options={[
+                  { value: '', label: '全部动作' },
+                  { value: 'query', label: 'SQL 写/会话' },
+                  { value: 'grid_commit', label: '网格提交' },
+                  { value: 'ddl', label: 'DDL 迁移' },
+                  { value: 'import', label: '导入/恢复' },
+                  { value: 'export', label: '导出/备份' },
+                  { value: 'unlock', label: 'PROD 解锁' },
+                ]}
+                onChange={(v) => setAuditActionFilter(v)}
+              />
+              <CustomSelect
+                size="sm"
+                className="rv-nv-audit-select is-status"
+                menuMinWidth={124}
+                ariaLabel="执行状态"
+                value={auditStatusFilter}
+                options={[
+                  { value: '', label: '全部状态' },
+                  { value: 'committed', label: '已提交' },
+                  { value: 'failed', label: '失败/回滚' },
+                  { value: 'pending', label: '待确认' },
+                  { value: 'compensated', label: '已补偿' },
+                ]}
+                onChange={(v) => setAuditStatusFilter(v)}
+              />
+              <div className="rv-nv-audit-search">
+                <IconSearch size={12} />
+                <input
+                  type="text"
+                  value={auditSearch}
+                  onChange={(e) => setAuditSearch(e.target.value)}
+                  placeholder="搜索对象 / 审计 ID…"
+                  aria-label="搜索审计记录"
+                />
+                {auditSearch && (
+                  <button
+                    type="button"
+                    className="rv-nv-audit-clear"
+                    aria-label="清空搜索"
+                    onClick={() => setAuditSearch('')}
+                  >
+                    <IconX size={11} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="rv-nv-audit-actions">
+              <button
+                type="button"
+                className="btn rv-nv-audit-btn"
+                disabled={auditLoading}
+                onClick={() => void loadAudit()}
+                title="刷新审计记录"
+              >
+                <IconRefresh size={12} />
+                <span>{auditLoading ? '刷新中' : '刷新'}</span>
+              </button>
+
+              <div ref={auditExportRef} className="rv-nv-audit-export-wrap">
+                <button
+                  type="button"
+                  className="btn btn-primary rv-nv-audit-btn"
+                  aria-haspopup="dialog"
+                  aria-expanded={auditExportOpen}
+                  onClick={() => setAuditExportOpen((v) => !v)}
+                >
+                  <IconDownload size={12} />
+                  <span>导出</span>
+                  <IconChevronDown size={11} />
+                </button>
+
+                {auditExportOpen && (
+                  <div className="rv-nv-audit-export-pop" role="dialog" aria-label="合规报告导出选项">
+                    <div className="rv-nv-audit-pop-row">
+                      <span>导出格式</span>
+                      <div className="rv-nv-ops-seg">
+                        {(['json', 'csv'] as const).map((fmt) => (
+                          <button
+                            key={fmt}
+                            type="button"
+                            className={`rv-nv-ops-seg-btn mono ${auditExportFormat === fmt ? 'is-active' : ''}`}
+                            onClick={() => setAuditExportFormat(fmt)}
+                          >
+                            {fmt.toUpperCase()}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rv-nv-audit-pop-row">
+                      <span>逐条 AEAD 验签</span>
+                      <label className="rv-toggle">
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-label="逐条 AEAD 验签"
+                          checked={auditExportVerifyAead}
+                          onChange={(e) => setAuditExportVerifyAead(e.target.checked)}
+                        />
+                        <span className="rv-toggle-track" aria-hidden="true">
+                          <span className="rv-toggle-thumb" />
+                        </span>
+                      </label>
+                    </div>
+
+                    <div className="rv-nv-audit-pop-row">
+                      <span>附带脱敏快照</span>
+                      <label className="rv-toggle">
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-label="附带脱敏快照"
+                          checked={auditExportIncludePreviews}
+                          onChange={(e) => setAuditExportIncludePreviews(e.target.checked)}
+                        />
+                        <span className="rv-toggle-track" aria-hidden="true">
+                          <span className="rv-toggle-thumb" />
+                        </span>
+                      </label>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="btn btn-primary rv-nv-audit-pop-submit"
+                      disabled={auditExporting}
+                      onClick={() => {
+                        setAuditExportOpen(false);
+                        void handleExportAuditReport();
+                      }}
+                    >
+                      <IconDownload size={12} />
+                      <span>{auditExporting ? '验签并导出中…' : '导出合规报告'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Workspace Body */}
+          <div className="rv-nv-ops-workspace rv-nv-audit-workspace">
+            {auditExportResult && (
+              <div
+                className={`rv-ops-banner mono ${
+                  auditExportResult.tamperedCount > 0 ? 'rv-ops-banner-warn' : 'rv-ops-banner-ok'
+                }`}
+              >
+                <div className="rv-ops-banner-row">
+                  <div className="rv-ops-banner-inline">
+                    {auditExportResult.tamperedCount > 0 ? (
+                      <IconAlertTriangle size={13} />
+                    ) : (
+                      <IconCheck size={13} />
+                    )}
+                    <span>
+                      已导出 {auditExportResult.recordsExported} 条 ({auditExportResult.format.toUpperCase()}) · 验签通过 {auditExportResult.verifiedCount}
+                      {auditExportResult.tamperedCount > 0
+                        ? ` / 异常 ${auditExportResult.tamperedCount}`
+                        : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="rv-icon-btn-xs"
+                    aria-label="关闭导出提示"
+                    onClick={() => setAuditExportResult(null)}
+                  >
+                    <IconX size={11} />
+                  </button>
+                </div>
+                <div className="rv-truncate" style={{ fontSize: 11 }} title={auditExportResult.destinationPath}>
+                  {auditExportResult.destinationPath}
+                </div>
+              </div>
+            )}
+
+            {auditError && <div className="rv-ops-banner rv-ops-banner-err">{auditError}</div>}
+
+            <div
+              className={`rv-nv-audit-split ${
+                selectedAuditDetail || auditDetailLoading ? 'has-detail' : ''
+              }`}
+            >
+              {/* Left / Top: Crisp Full-Width Audit Records Sheet */}
+              <section className="rv-nv-sheet-section rv-nv-audit-sheet">
+                <div className="rv-nv-sheet-head">
+                  <div className="rv-nv-sheet-head-left">
+                    <span className="rv-nv-sheet-title">加密审计记录</span>
+                    <span className="rv-nv-sheet-count mono">
+                      {auditPage?.records.length ?? 0} / {auditPage?.totalCount ?? 0}
+                    </span>
+                  </div>
+                  {auditPage && (
+                    <span
+                      className="rv-nv-audit-keyref mono rv-truncate"
+                      title={`KeyRef: ${auditPage.keyRef}`}
+                    >
+                      {auditPage.keyRef}
+                    </span>
+                  )}
+                </div>
+
+                <div className="rv-nv-sheet-scroll">
+                  {!auditPage || auditPage.records.length === 0 ? (
+                    <div className="rv-objects-empty">
+                      <IconShield size={22} />
+                      <div className="rv-objects-empty-title">暂无匹配的审计记录</div>
+                    </div>
+                  ) : (
+                    <table className="rv-nv-sheet-table rv-nv-audit-table">
+                      <colgroup>
+                        <col style={{ width: 150 }} />
+                        <col style={{ width: 84 }} />
+                        <col style={{ width: 82 }} />
+                        <col />
+                        <col style={{ width: 58 }} />
+                      </colgroup>
+                      <thead>
+                        <tr>
+                          <th>时间</th>
+                          <th>动作</th>
+                          <th>状态</th>
+                          <th>目标对象</th>
+                          <th style={{ textAlign: 'center' }}>快照</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {auditPage.records.map((rec) => {
+                          const active = selectedAuditDetail?.record.id === rec.id;
+                          return (
+                            <tr
+                              key={rec.id}
+                              className={active ? 'is-selected-audit' : ''}
+                              onClick={() => void handleInspectAudit(rec.id)}
+                            >
+                              <td className="mono rv-audit-time-cell" title={rec.createdAt}>
+                                {formatAuditCompactTime(rec.createdAt)}
+                              </td>
+                              <td className="rv-audit-nowrap">{formatAuditActionLabel(rec.action)}</td>
+                              <td className="rv-audit-nowrap">
+                                <span
+                                  className={`rv-nv-audit-status is-${
+                                    rec.status === 'committed'
+                                      ? 'ok'
+                                      : rec.status === 'failed'
+                                        ? 'err'
+                                        : 'warn'
+                                  }`}
+                                >
+                                  {formatAuditStatusLabel(rec.status)}
+                                </span>
+                              </td>
+                              <td className="mono rv-truncate" title={rec.targetObject ?? '—'}>
+                                {rec.targetObject ?? '—'}
+                              </td>
+                              <td style={{ textAlign: 'center' }}>
+                                <span className="rv-audit-snap-pair mono">
+                                  <span
+                                    className={`rv-audit-snap-chip ${rec.hasBeforePayload ? 'is-on' : ''}`}
+                                    title={rec.hasBeforePayload ? '含修改前快照' : '无修改前快照'}
+                                  >
+                                    B
+                                  </span>
+                                  <span
+                                    className={`rv-audit-snap-chip ${rec.hasAfterPayload ? 'is-on' : ''}`}
+                                    title={rec.hasAfterPayload ? '含修改后快照' : '无修改后快照'}
+                                  >
+                                    A
+                                  </span>
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </section>
+
+              {/* Right / Bottom: AEAD Integrity Verification & Detail Inspector */}
+              <section
+                className={`rv-nv-sheet-section rv-nv-audit-detail ${
+                  selectedAuditDetail || auditDetailLoading ? 'is-open' : 'is-idle'
+                }`}
+                aria-label="AEAD 验签与详情"
+              >
+                <div className="rv-nv-sheet-head">
+                  <div className="rv-nv-sheet-head-left">
+                    <span className="rv-nv-sheet-title">AEAD 验签详情</span>
+                    {selectedAuditDetail && (
+                      <span
+                        className={`rv-nv-audit-status ${
+                          selectedAuditDetail.integrityVerified ? 'is-ok' : 'is-err'
+                        }`}
+                      >
+                        {selectedAuditDetail.integrityVerified ? '验签通过' : '验签异常'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="rv-nv-sheet-actions">
+                    {selectedAuditDetail && (
+                      <button
+                        type="button"
+                        className="btn rv-nv-sheet-btn"
+                        onClick={() =>
+                          void navigator.clipboard
+                            ?.writeText(selectedAuditDetail.record.id)
+                            .then(() => toast.success('已复制审计 ID'))
+                        }
+                        title="复制审计 ID"
+                      >
+                        <IconCopy size={11} />
+                        <span>复制 ID</span>
+                      </button>
+                    )}
+                    {(selectedAuditDetail || auditDetailLoading) && (
+                      <button
+                        type="button"
+                        className="rv-icon-btn-xs"
+                        aria-label="收起详情"
+                        title="收起详情"
+                        onClick={() => setSelectedAuditDetail(null)}
+                      >
+                        <IconX size={12} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="rv-nv-audit-detail-body">
+                  {auditDetailLoading ? (
+                    <div className="rv-objects-empty">
+                      <IconShield size={20} />
+                      <div className="rv-objects-empty-title">校验 ChaCha20-Poly1305 标签…</div>
+                    </div>
+                  ) : !selectedAuditDetail ? (
+                    <div className="rv-objects-empty">
+                      <IconShield size={22} />
+                      <div className="rv-objects-empty-title">选择记录执行 AEAD 验签</div>
+                    </div>
+                  ) : (
+                    <>
+                      {!selectedAuditDetail.integrityVerified && (
+                        <div className="rv-ops-banner rv-ops-banner-err">
+                          <div className="rv-ops-banner-inline">
+                            <IconAlertTriangle size={13} />
+                            <span>
+                              {selectedAuditDetail.verificationError ?? '密文或 KeyRef AAD 校验异常'}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="rv-nv-audit-kv mono">
+                        <span className="rv-muted">审计 ID</span>
+                        <span className="rv-truncate" title={selectedAuditDetail.record.id}>
+                          {selectedAuditDetail.record.id}
+                        </span>
+                        <span className="rv-muted">连接</span>
+                        <span className="rv-truncate">
+                          {selectedAuditDetail.record.connId ?? '(non-relational)'} · Gen #
+                          {selectedAuditDetail.record.generation}
+                        </span>
+                        <span className="rv-muted">Owner</span>
+                        <span className="rv-truncate" title={selectedAuditDetail.record.ownerIdHash}>
+                          {selectedAuditDetail.record.ownerIdHash}
+                        </span>
+                        <span className="rv-muted">Request</span>
+                        <span className="rv-truncate" title={selectedAuditDetail.record.requestHash}>
+                          {selectedAuditDetail.record.requestHash}
+                        </span>
+                      </div>
+
+                      <div className="rv-nv-audit-payload-head">
+                        <div className="rv-nv-ops-seg">
+                          <button
+                            type="button"
+                            className={`rv-nv-ops-seg-btn ${auditDetailTab === 'meta' ? 'is-active' : ''}`}
+                            onClick={() => setAuditDetailTab('meta')}
+                          >
+                            Metadata
+                          </button>
+                          {selectedAuditDetail.beforePreview && (
+                            <button
+                              type="button"
+                              className={`rv-nv-ops-seg-btn ${auditDetailTab === 'before' ? 'is-active' : ''}`}
+                              onClick={() => setAuditDetailTab('before')}
+                            >
+                              Before 快照
+                            </button>
+                          )}
+                          {selectedAuditDetail.afterPreview && (
+                            <button
+                              type="button"
+                              className={`rv-nv-ops-seg-btn ${auditDetailTab === 'after' ? 'is-active' : ''}`}
+                              onClick={() => setAuditDetailTab('after')}
+                            >
+                              After 快照
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <pre className="rv-ops-sql-sample rv-nv-audit-pre mono">
+                        {auditDetailTab === 'before' && selectedAuditDetail.beforePreview
+                          ? selectedAuditDetail.beforePreview
+                          : auditDetailTab === 'after' && selectedAuditDetail.afterPreview
+                            ? selectedAuditDetail.afterPreview
+                            : selectedAuditDetail.record.metadataJson}
+                      </pre>
+                    </>
+                  )}
+                </div>
+              </section>
+            </div>
+          </div>
+
+          {!selectedAuditDetail && !auditDetailLoading && (
+            <div className="rv-nv-audit-hintbar">
+              <IconShield size={12} />
+              <span>点击任意审计记录执行 ChaCha20-Poly1305 AEAD 验签并查看脱敏快照</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* Sub-view 5: Custom PII Masking Rules (Full-Height Desktop Sheet)     */}
+      {/* ==================================================================== */}
+      {subView === 'pii' && (
+        <div className="rv-nv-ops-pane">
+          <div className="rv-nv-ops-workspace rv-nv-pii-workspace">
+            {/* Compact Full-Width Horizontal Rule Builder */}
+            <form
+              className="rv-nv-config-panel rv-nv-pii-builder"
+              onSubmit={(e) => void handleSavePiiRule(e)}
+            >
+              <div className="rv-nv-pii-row-top">
+                <div className="rv-nv-pii-field is-scope">
+                  <span className="rv-nv-pii-label">范围</span>
+                  <div className="rv-nv-ops-seg rv-nv-ops-seg-md">
+                    <button
+                      type="button"
+                      className={`rv-nv-ops-seg-btn ${!newRuleScopeGlobal ? 'is-active' : ''}`}
+                      onClick={() => setNewRuleScopeGlobal(false)}
+                      title={`仅作用于 ${conn.name}`}
+                    >
+                      当前连接
+                    </button>
+                    <button
+                      type="button"
+                      className={`rv-nv-ops-seg-btn ${newRuleScopeGlobal ? 'is-active' : ''}`}
+                      onClick={() => setNewRuleScopeGlobal(true)}
+                      title="作用于所有已注册连接"
+                    >
+                      全局
+                    </button>
+                  </div>
+                </div>
+
+                <label className="rv-nv-pii-field is-grow">
+                  <span className="rv-nv-pii-label">表名</span>
+                  <input
+                    type="text"
+                    className="rv-nv-sync-input mono"
+                    list="ops-pii-tables-list"
+                    value={newRuleTable}
+                    onChange={(e) => setNewRuleTable(e.target.value)}
+                    placeholder="表名或 *"
+                  />
+                  <datalist id="ops-pii-tables-list">
+                    <option value="*" />
+                    {availableTables.map((t) => (
+                      <option key={t} value={t} />
+                    ))}
+                  </datalist>
+                </label>
+
+                <label className="rv-nv-pii-field is-grow">
+                  <span className="rv-nv-pii-label">列名</span>
+                  <input
+                    type="text"
+                    className="rv-nv-sync-input mono"
+                    list="ops-pii-cols-list"
+                    value={newRuleColumn}
+                    onChange={(e) => setNewRuleColumn(e.target.value)}
+                    placeholder="列名，如 phone"
+                  />
+                  <datalist id="ops-pii-cols-list">
+                    {(
+                      availableTableMetas.find(
+                        (t) => t.name.toLowerCase() === newRuleTable.trim().toLowerCase(),
+                      )?.columns ?? []
+                    ).map((c) => (
+                      <option key={c.name} value={c.name} />
+                    ))}
+                  </datalist>
+                </label>
+              </div>
+
+              <div className="rv-nv-pii-row-bottom">
+                <div className="rv-nv-pii-field is-class">
+                  <span className="rv-nv-pii-label">类别</span>
+                  <CustomSelect
+                    size="sm"
+                    className="rv-nv-pii-select"
+                    menuMinWidth={248}
+                    ariaLabel="脱敏类别"
+                    value={newRuleClass}
+                    options={PII_CLASS_OPTIONS.map((opt) => ({
+                      value: opt.value,
+                      label: opt.label,
+                      badge: opt.sample,
+                    }))}
+                    onChange={(v) => setNewRuleClass(v)}
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className="btn btn-primary rv-nv-ctrl-btn"
+                  disabled={piiSaving}
+                >
+                  <IconPlus size={12} />
+                  <span>{piiSaving ? '保存中…' : '添加规则'}</span>
+                </button>
+              </div>
+            </form>
+
+            {piiError && <div className="rv-ops-banner rv-ops-banner-err">{piiError}</div>}
+
+            {/* Full-Width Bordered Rules Sheet */}
+            <section className="rv-nv-sheet-section">
+              <div className="rv-nv-sheet-head">
+                <div className="rv-nv-sheet-head-left">
+                  <span className="rv-nv-sheet-title">自定义脱敏规则</span>
+                  <span className="rv-nv-sheet-count mono">{piiRules.length}</span>
+                  <span
+                    className="rv-nv-pii-builtin-chip"
+                    title="内置高敏密钥保护始终优先，覆盖表格、查询、导出与备份"
+                  >
+                    <IconShield size={11} />
+                    <span>内置启发式保护已开启</span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn rv-nv-sheet-btn"
+                  disabled={piiLoading}
+                  onClick={() => void loadPiiRules()}
+                >
+                  <IconRefresh size={11} />
+                  <span>刷新</span>
+                </button>
+              </div>
+
+              <div className="rv-nv-sheet-scroll">
+                {piiRules.length === 0 ? (
+                  <div className="rv-objects-empty rv-nv-pii-empty">
+                    <IconShield size={22} />
+                    <div className="rv-objects-empty-title">暂无自定义列级规则</div>
+                    <div className="rv-nv-pii-empty-chips mono">
+                      <span>Email</span>
+                      <span>Phone</span>
+                      <span>Identity</span>
+                      <span>Token</span>
+                      <span>Secret</span>
+                      <span>JSON</span>
+                    </div>
+                  </div>
+                ) : (
+                  <table className="rv-nv-sheet-table rv-nv-pii-table">
+                    <colgroup>
+                      <col style={{ width: 88 }} />
+                      <col />
+                      <col style={{ width: 146 }} />
+                      <col style={{ width: 68 }} />
+                      <col style={{ width: 52 }} />
+                    </colgroup>
+                    <thead>
+                      <tr>
+                        <th>范围</th>
+                        <th>目标列</th>
+                        <th>脱敏类别</th>
+                        <th style={{ textAlign: 'center' }}>启用</th>
+                        <th style={{ textAlign: 'center' }}>删除</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {piiRules.map((rule) => {
+                        const clsMeta = PII_CLASS_OPTIONS.find((o) => o.value === rule.piiClass);
+                        return (
+                          <tr key={rule.id} className={rule.enabled ? '' : 'is-unchecked-row'}>
+                            <td className="rv-audit-nowrap">
+                              <span className="rv-ops-pill">
+                                {rule.connectionId ? '当前连接' : '全局'}
+                              </span>
+                            </td>
+                            <td
+                              className="mono rv-truncate"
+                              title={`${rule.tableName}.${rule.columnName}`}
+                            >
+                              {rule.tableName}.{rule.columnName}
+                            </td>
+                            <td className="rv-audit-nowrap">
+                              <span className="rv-badge mono">
+                                {clsMeta ? clsMeta.label : rule.piiClass}
+                              </span>
+                            </td>
+                            <td style={{ textAlign: 'center' }}>
+                              <label className="rv-toggle">
+                                <input
+                                  type="checkbox"
+                                  role="switch"
+                                  aria-label={`启用规则 ${rule.tableName}.${rule.columnName}`}
+                                  checked={rule.enabled}
+                                  onChange={() => void handleTogglePiiRule(rule)}
+                                />
+                                <span className="rv-toggle-track" aria-hidden="true">
+                                  <span className="rv-toggle-thumb" />
+                                </span>
+                              </label>
+                            </td>
+                            <td style={{ textAlign: 'center' }}>
+                              <button
+                                type="button"
+                                className="rv-icon-btn-xs"
+                                title="删除规则"
+                                aria-label={`删除规则 ${rule.tableName}.${rule.columnName}`}
+                                onClick={() => void handleDeletePiiRule(rule.id)}
+                              >
+                                <IconTrash size={12} />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </section>
+          </div>
+        </div>
+      )}
+
+      {subView === 'activity' && (
       <div className="rv-ops-content">
 
         {/* ==================================================================== */}
@@ -2337,477 +3045,6 @@ export const OpsWorkbench: React.FC<OpsWorkbenchProps> = ({
           </div>
         )}
 
-        {/* ==================================================================== */}
-        {/* Sub-view 4: AEAD Audit Log Viewer                                    */}
-        {/* ==================================================================== */}
-        {subView === 'audit' && (
-          <div className="rv-ops-stack">
-            <div className="rv-ops-toolbar-card is-column">
-              <div className="rv-ops-toolbar" style={{ width: '100%' }}>
-                <select
-                  className="rv-input"
-                  style={{ width: 126 }}
-                  value={auditConnScope}
-                  onChange={(e) => setAuditConnScope(e.target.value as 'current' | 'all')}
-                >
-                  <option value="current">仅当前连接</option>
-                  <option value="all">全部连接</option>
-                </select>
-                <select
-                  className="rv-input"
-                  style={{ width: 126 }}
-                  value={auditActionFilter}
-                  onChange={(e) => setAuditActionFilter(e.target.value)}
-                >
-                  <option value="">全部动作</option>
-                  <option value="query">SQL 写/会话</option>
-                  <option value="grid_commit">网格提交</option>
-                  <option value="ddl">DDL 迁移</option>
-                  <option value="import">导入/恢复</option>
-                  <option value="export">导出/备份</option>
-                  <option value="unlock">PROD 解锁</option>
-                </select>
-                <select
-                  className="rv-input"
-                  style={{ width: 114 }}
-                  value={auditStatusFilter}
-                  onChange={(e) => setAuditStatusFilter(e.target.value)}
-                >
-                  <option value="">全部状态</option>
-                  <option value="committed">已提交</option>
-                  <option value="failed">失败</option>
-                  <option value="pending">待确认</option>
-                  <option value="compensated">已回滚</option>
-                </select>
-                <div className="rv-ops-search-input">
-                  <IconSearch size={13} />
-                  <input
-                    type="text"
-                    className="rv-ops-input-bare"
-                    value={auditSearch}
-                    onChange={(e) => setAuditSearch(e.target.value)}
-                    placeholder="搜索目标对象 / 元数据 / 审计 ID..."
-                  />
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={auditLoading}
-                  onClick={() => void loadAudit()}
-                >
-                  <IconRefresh size={12} />
-                  <span>{auditLoading ? '查询中...' : '刷新'}</span>
-                </button>
-              </div>
-
-              <div className="rv-ops-export-strip">
-                <div className="rv-ops-toolbar">
-                  <span className="rv-muted" style={{ fontSize: 12, fontWeight: 500 }}>
-                    合规报告导出
-                  </span>
-                  <select
-                    className="rv-input mono"
-                    style={{ width: 84, height: 27 }}
-                    value={auditExportFormat}
-                    onChange={(e) => setAuditExportFormat(e.target.value as 'json' | 'csv')}
-                  >
-                    <option value="json">JSON</option>
-                    <option value="csv">CSV</option>
-                  </select>
-                  <label className="rv-check-inline">
-                    <input
-                      type="checkbox"
-                      checked={auditExportVerifyAead}
-                      onChange={(e) => setAuditExportVerifyAead(e.target.checked)}
-                    />
-                    <span>逐条 AEAD 防篡改验签</span>
-                  </label>
-                  <label className="rv-check-inline">
-                    <input
-                      type="checkbox"
-                      checked={auditExportIncludePreviews}
-                      onChange={(e) => setAuditExportIncludePreviews(e.target.checked)}
-                    />
-                    <span>附带脱敏前后快照</span>
-                  </label>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={auditExporting}
-                  onClick={() => void handleExportAuditReport()}
-                >
-                  {auditExporting ? '正在验签并导出...' : '导出合规报告'}
-                </button>
-              </div>
-            </div>
-
-            {auditExportResult && (
-              <div
-                className={`rv-ops-banner mono ${
-                  auditExportResult.tamperedCount > 0 ? 'rv-ops-banner-warn' : 'rv-ops-banner-ok'
-                }`}
-              >
-                <div>
-                  <strong>审计合规报告已导出</strong> · {auditExportResult.format.toUpperCase()} ·{' '}
-                  {auditExportResult.recordsExported} 条 · 验签通过{' '}
-                  {auditExportResult.verifiedCount} / 异常 {auditExportResult.tamperedCount} ·{' '}
-                  {(auditExportResult.bytesWritten / 1024).toFixed(1)} KiB
-                </div>
-                <div className="rv-truncate" title={auditExportResult.destinationPath}>
-                  文件：{auditExportResult.destinationPath}
-                </div>
-              </div>
-            )}
-
-            {auditError && <div className="rv-ops-banner rv-ops-banner-err">{auditError}</div>}
-
-            <div className="rv-ops-audit-split">
-              <div className="rv-ops-card">
-                <div className="rv-ops-card-head">
-                  <h3>
-                    加密审计记录（{auditPage?.records.length ?? 0} / {auditPage?.totalCount ?? 0}）
-                  </h3>
-                  {auditPage && (
-                    <span className="rv-muted mono" style={{ fontSize: 11 }}>
-                      KeyRef: {auditPage.keyRef}
-                    </span>
-                  )}
-                </div>
-                {!auditPage || auditPage.records.length === 0 ? (
-                  <div className="rv-ops-empty">
-                    <IconShield size={20} />
-                    <span>暂无匹配的审计记录</span>
-                  </div>
-                ) : (
-                  <div className="rv-ops-table-wrap" style={{ maxHeight: 460 }}>
-                    <table className="rv-ops-table mono">
-                      <thead>
-                        <tr>
-                          <th>时间</th>
-                          <th>动作</th>
-                          <th>状态</th>
-                          <th>目标对象</th>
-                          <th>快照</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {auditPage.records.map((rec) => {
-                          const active = selectedAuditDetail?.record.id === rec.id;
-                          return (
-                            <tr
-                              key={rec.id}
-                              className={`is-clickable ${active ? 'is-selected-row' : ''}`}
-                              onClick={() => void handleInspectAudit(rec.id)}
-                            >
-                              <td>{new Date(rec.createdAt).toLocaleString()}</td>
-                              <td>{formatAuditActionLabel(rec.action)}</td>
-                              <td>
-                                <span
-                                  className={`rv-status-pill rv-status-${
-                                    rec.status === 'committed'
-                                      ? 'completed'
-                                      : rec.status === 'failed'
-                                        ? 'failed'
-                                        : 'blocked'
-                                  }`}
-                                >
-                                  {formatAuditStatusLabel(rec.status)}
-                                </span>
-                              </td>
-                              <td className="rv-truncate" style={{ maxWidth: 180 }}>
-                                {rec.targetObject ?? '—'}
-                              </td>
-                              <td>
-                                {rec.hasBeforePayload ? 'B' : '-'} /{' '}
-                                {rec.hasAfterPayload ? 'A' : '-'}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-
-              <div className="rv-ops-card">
-                <div className="rv-ops-card-head">
-                  <h3>AEAD 完整性验签与详情</h3>
-                </div>
-                {auditDetailLoading ? (
-                  <div className="rv-ops-empty">
-                    <IconShield size={20} />
-                    <span>正在校验 ChaCha20-Poly1305 标签...</span>
-                  </div>
-                ) : !selectedAuditDetail ? (
-                  <div className="rv-ops-empty">
-                    <IconShield size={20} />
-                    <span>点击左侧任意审计记录，执行防篡改验签并查看脱敏快照</span>
-                  </div>
-                ) : (
-                  <div className="rv-ops-form mono" style={{ fontSize: 12 }}>
-                    <div
-                      className={`rv-ops-banner ${
-                        selectedAuditDetail.integrityVerified
-                          ? 'rv-ops-banner-ok'
-                          : 'rv-ops-banner-err'
-                      }`}
-                    >
-                      <div className="rv-ops-banner-inline">
-                        {selectedAuditDetail.integrityVerified ? (
-                          <IconCheck size={14} />
-                        ) : (
-                          <IconAlertTriangle size={14} />
-                        )}
-                        <span>
-                          {selectedAuditDetail.integrityVerified
-                            ? 'ChaCha20-Poly1305 AEAD 与 KeyRef AAD 验签通过'
-                            : `AEAD 验签失败：${selectedAuditDetail.verificationError ?? '密文或 AAD 异常'}`}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="rv-ops-kv-grid">
-                      <span>审计 ID</span>
-                      <span className="rv-truncate" title={selectedAuditDetail.record.id}>
-                        {selectedAuditDetail.record.id}
-                      </span>
-                      <span>来源连接</span>
-                      <span>
-                        {selectedAuditDetail.record.connId ?? '(non-relational)'} · Gen #
-                        {selectedAuditDetail.record.generation}
-                      </span>
-                      <span>Owner Hash</span>
-                      <span className="rv-truncate">{selectedAuditDetail.record.ownerIdHash}</span>
-                      <span>Request Hash</span>
-                      <span className="rv-truncate">{selectedAuditDetail.record.requestHash}</span>
-                    </div>
-                    <div className="rv-ops-field">
-                      <span>Metadata</span>
-                      <pre className="rv-ops-sql-sample">
-                        {selectedAuditDetail.record.metadataJson}
-                      </pre>
-                    </div>
-                    {selectedAuditDetail.beforePreview && (
-                      <div className="rv-ops-field">
-                        <span>Before Payload（脱敏预览）</span>
-                        <pre className="rv-ops-sql-sample">
-                          {selectedAuditDetail.beforePreview}
-                        </pre>
-                      </div>
-                    )}
-                    {selectedAuditDetail.afterPreview && (
-                      <div className="rv-ops-field">
-                        <span>After Payload（脱敏预览）</span>
-                        <pre className="rv-ops-sql-sample">
-                          {selectedAuditDetail.afterPreview}
-                        </pre>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* ==================================================================== */}
-        {/* Sub-view 5: Custom PII Masking Rules                                 */}
-        {/* ==================================================================== */}
-        {subView === 'pii' && (
-          <div className="rv-ops-grid-2 is-equal">
-            <section className="rv-ops-card">
-              <div className="rv-ops-card-head">
-                <div className="rv-ops-card-title-wrap">
-                  <span className="rv-ops-card-icon is-amber">
-                    <IconEye size={15} />
-                  </span>
-                  <div>
-                    <h3>新增 / 更新 PII 脱敏规则</h3>
-                    <p className="rv-ops-card-desc">
-                      保存后实时同步至后端脱敏引擎，覆盖表格、查询、导出与备份
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <form
-                className="rv-ops-form"
-                style={{ flex: 1 }}
-                onSubmit={(e) => void handleSavePiiRule(e)}
-              >
-                <div className="rv-ops-field">
-                  <div className="rv-ops-field-head">
-                    <span>生效范围</span>
-                  </div>
-                  <div className="rv-ops-radio-grid">
-                    <button
-                      type="button"
-                      className={`rv-ops-radio-card ${!newRuleScopeGlobal ? 'is-selected' : ''}`}
-                      onClick={() => setNewRuleScopeGlobal(false)}
-                    >
-                      <span className="rv-ops-radio-dot" />
-                      <div className="rv-ops-radio-body">
-                        <strong>仅当前连接</strong>
-                        <span className="mono rv-truncate">{conn.name}</span>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      className={`rv-ops-radio-card ${newRuleScopeGlobal ? 'is-selected' : ''}`}
-                      onClick={() => setNewRuleScopeGlobal(true)}
-                    >
-                      <span className="rv-ops-radio-dot" />
-                      <div className="rv-ops-radio-body">
-                        <strong>全局生效</strong>
-                        <span>作用于所有已注册连接</span>
-                      </div>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="rv-ops-grid-2">
-                  <label className="rv-ops-field">
-                    <span>表名（输入 * 匹配全部表）</span>
-                    <input
-                      type="text"
-                      className="rv-input mono"
-                      list="ops-pii-tables-list"
-                      value={newRuleTable}
-                      onChange={(e) => setNewRuleTable(e.target.value)}
-                      placeholder="例如 users 或 *"
-                    />
-                    <datalist id="ops-pii-tables-list">
-                      <option value="*" />
-                      {availableTables.map((t) => (
-                        <option key={t} value={t} />
-                      ))}
-                    </datalist>
-                  </label>
-
-                  <label className="rv-ops-field">
-                    <span>列名</span>
-                    <input
-                      type="text"
-                      className="rv-input mono"
-                      value={newRuleColumn}
-                      onChange={(e) => setNewRuleColumn(e.target.value)}
-                      placeholder="例如 phone / api_key"
-                    />
-                  </label>
-                </div>
-
-                <label className="rv-ops-field">
-                  <span>脱敏类别</span>
-                  <select
-                    className="rv-input"
-                    value={newRuleClass}
-                    onChange={(e) => setNewRuleClass(e.target.value as PiiClassDto)}
-                  >
-                    {PII_CLASS_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label} — {opt.desc}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <div className="rv-ops-banner rv-ops-banner-info">
-                  自定义规则与内置 Secret / Token 启发式检测协同生效；内置高敏密钥保护始终优先，不允许被降级绕过。
-                </div>
-
-                <div className="rv-ops-card-footer">
-                  <span className="rv-ops-footer-summary">规则写入后立即生效，无需重启连接</span>
-                  <button type="submit" className="btn btn-primary" disabled={piiSaving}>
-                    <IconCheck size={12} />
-                    <span>{piiSaving ? '保存中...' : '保存并立即生效'}</span>
-                  </button>
-                </div>
-              </form>
-            </section>
-
-            <section className="rv-ops-card">
-              <div className="rv-ops-card-head">
-                <div className="rv-ops-card-title-wrap">
-                  <span className="rv-ops-card-icon is-emerald">
-                    <IconShield size={15} />
-                  </span>
-                  <div>
-                    <h3>已生效的自定义规则（{piiRules.length}）</h3>
-                    <p className="rv-ops-card-desc">
-                      可按需启停或移除列级脱敏策略
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={piiLoading}
-                  onClick={() => void loadPiiRules()}
-                >
-                  <IconRefresh size={12} />
-                  <span>刷新</span>
-                </button>
-              </div>
-              {piiError && <div className="rv-ops-banner rv-ops-banner-err">{piiError}</div>}
-              {piiRules.length === 0 ? (
-                <div className="rv-ops-empty" style={{ flex: 1 }}>
-                  <IconShield size={22} />
-                  <strong>尚未配置自定义列级规则</strong>
-                  <span>
-                    内置 Email / Phone / Identity / Token / Secret / JSON 启发式脱敏仍默认开启
-                  </span>
-                </div>
-              ) : (
-                <div className="rv-ops-table-wrap">
-                  <table className="rv-ops-table mono">
-                    <thead>
-                      <tr>
-                        <th>范围</th>
-                        <th>表.列</th>
-                        <th>类别</th>
-                        <th style={{ width: 64 }}>启用</th>
-                        <th style={{ width: 56 }}>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {piiRules.map((rule) => (
-                        <tr key={rule.id}>
-                          <td>
-                            <span className="rv-ops-pill">
-                              {rule.connectionId ? '当前连接' : '全局'}
-                            </span>
-                          </td>
-                          <td>
-                            {rule.tableName}.{rule.columnName}
-                          </td>
-                          <td>{rule.piiClass}</td>
-                          <td>
-                            <input
-                              type="checkbox"
-                              checked={rule.enabled}
-                              onChange={() => void handleTogglePiiRule(rule)}
-                            />
-                          </td>
-                          <td>
-                            <button
-                              type="button"
-                              className="rv-icon-btn-xs"
-                              title="删除规则"
-                              onClick={() => void handleDeletePiiRule(rule.id)}
-                            >
-                              <IconTrash size={12} />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </div>
-        )}
       </div>
       )}
     </div>

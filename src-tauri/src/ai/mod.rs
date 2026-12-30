@@ -2239,6 +2239,10 @@ mod explain_ai_tests {
                 ],
                 foreign_keys: vec![],
                 row_count_estimate: Some(12000),
+                data_length_bytes: None,
+                engine: Some("InnoDB".to_string()),
+                update_time: None,
+                comment: None,
             }],
             views: vec![],
             indexes: vec![IndexMeta {

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   IconAlertTriangle,
   IconColumns,
@@ -33,6 +33,7 @@ export interface SchemaDesignerProps {
   generation: number;
   isProd: boolean;
   mode?: 'create' | 'alter';
+  initialSection?: DesignerSection;
   tableName: string;
   onChangeTableName?: (nextName: string) => void;
   columns: ColumnDraftDto[];
@@ -71,7 +72,7 @@ const COMMON_SQL_TYPES = [
 
 const FK_ACTIONS = ['NO ACTION', 'RESTRICT', 'CASCADE', 'SET NULL', 'SET DEFAULT'];
 
-type DesignerSection = 'columns' | 'indexes' | 'checks' | 'fks' | 'options';
+export type DesignerSection = 'columns' | 'indexes' | 'checks' | 'fks' | 'options';
 
 export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
   connId,
@@ -79,6 +80,7 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
   generation,
   isProd,
   mode = 'alter',
+  initialSection = 'columns',
   tableName,
   onChangeTableName,
   columns,
@@ -102,8 +104,12 @@ export const SchemaDesigner: React.FC<SchemaDesignerProps> = ({
   onRequestUnlockProd,
 }) => {
   const isCreate = mode === 'create';
-  const [section, setSection] = useState<DesignerSection>('columns');
+  const [section, setSection] = useState<DesignerSection>(initialSection);
   const [confirmedTableName, setConfirmedTableName] = useState('');
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
 
   const pkCols = useMemo(
     () => columns.filter((c) => c.isPrimaryKey).map((c) => c.name),

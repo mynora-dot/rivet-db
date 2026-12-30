@@ -14,14 +14,19 @@ import {
   IconEdit,
   IconExternalLink,
   IconInfo,
-  IconKey,
   IconPlay,
   IconRefresh,
   IconSearch,
   IconSparkles,
   IconX,
 } from './Icons';
-import { NvIconConnection, NvIconTable, NvMiniTable } from './NavicatIcons';
+import {
+  NvMiniConn,
+  NvMiniDb,
+  NvMiniPlug,
+  NvMiniPrimaryKey,
+  NvMiniTable,
+} from './NavicatIcons';
 import { CustomSelect } from './Select';
 import { toast } from './Toast';
 
@@ -271,6 +276,8 @@ export interface RightInspectorPanelProps {
   onClose: () => void;
   activeConn: ConnectionView | null;
   activeConnState?: ConnectionState;
+  activeSchema?: string | null;
+  objectsViewActive?: boolean;
   generation: number;
   activeWorkspaceTab: TabView | null;
   selectedObjectTableName?: string | null;
@@ -294,6 +301,8 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   onClose,
   activeConn,
   activeConnState = 'ready',
+  activeSchema = null,
+  objectsViewActive = false,
   generation,
   activeWorkspaceTab,
   selectedObjectTableName,
@@ -368,21 +377,61 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
     });
   }, [snippetSearchQuery, selectedTag]);
 
+  const scopedDatabaseName = useMemo(() => {
+    const raw = (
+      activeSchema ||
+      (activeConn?.engine === 'sqlite'
+        ? 'main'
+        : activeConn?.database || activeConn?.defaultSchema) ||
+      ''
+    ).trim();
+    return raw || null;
+  }, [activeConn?.database, activeConn?.defaultSchema, activeConn?.engine, activeSchema]);
+
+  const scopedTables = useMemo(() => {
+    if (!schemaSnapshot) return [];
+    if (!scopedDatabaseName) return schemaSnapshot.tables;
+    const lower = scopedDatabaseName.toLowerCase();
+    const matched = schemaSnapshot.tables.filter(
+      (t) => !t.schema || t.schema.toLowerCase() === lower,
+    );
+    return matched.length > 0 ? matched : schemaSnapshot.tables;
+  }, [schemaSnapshot, scopedDatabaseName]);
+
+  const scopedViewsCount = useMemo(() => {
+    if (!schemaSnapshot?.views) return 0;
+    if (!scopedDatabaseName) return schemaSnapshot.views.length;
+    const lower = scopedDatabaseName.toLowerCase();
+    return schemaSnapshot.views.filter((v) => !v.schema || v.schema.toLowerCase() === lower).length;
+  }, [schemaSnapshot, scopedDatabaseName]);
+
+  const scopedRoutinesCount = useMemo(() => {
+    if (!schemaSnapshot?.routines) return 0;
+    if (!scopedDatabaseName) return schemaSnapshot.routines.length;
+    const lower = scopedDatabaseName.toLowerCase();
+    return schemaSnapshot.routines.filter((r) => !r.schema || r.schema.toLowerCase() === lower).length;
+  }, [schemaSnapshot, scopedDatabaseName]);
+
   const focusedTable = useMemo(() => {
     if (!schemaSnapshot) return null;
     if (selectedObjectTableName) {
-      const matched = schemaSnapshot.tables.find((t) => t.name === selectedObjectTableName);
+      const matched =
+        scopedTables.find((t) => t.name === selectedObjectTableName) ??
+        schemaSnapshot.tables.find((t) => t.name === selectedObjectTableName);
       if (matched) return matched;
+    }
+    if (objectsViewActive) {
+      return null;
     }
     if (activeWorkspaceTab?.tableName) {
       return (
+        scopedTables.find((t) => t.name === activeWorkspaceTab.tableName) ??
         schemaSnapshot.tables.find((t) => t.name === activeWorkspaceTab.tableName) ??
-        schemaSnapshot.tables[0] ??
         null
       );
     }
-    return schemaSnapshot.tables[0] ?? null;
-  }, [activeWorkspaceTab?.tableName, schemaSnapshot, selectedObjectTableName]);
+    return null;
+  }, [activeWorkspaceTab?.tableName, objectsViewActive, schemaSnapshot, scopedTables, selectedObjectTableName]);
 
   const focusedTableFkMap = useMemo(() => {
     const map = new Map<string, ForeignKeyMetaDto[]>();
@@ -574,7 +623,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
         </>
       )}
 
-      {/* Tab 2: Object & Connection Info Inspector */}
+      {/* Tab 2: Object & Connection Info Inspector (1:1 Navicat Pure-White Calm) */}
       {activeTabKind === 'info' && (
         <div className="rv-inspector-scroll rv-inspector-info-body">
           {!activeConn ? (
@@ -583,18 +632,31 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             </div>
           ) : (
             <>
-              {/* Hero Object / Connection Identity */}
+              {/* Frameless 3D Navicat Hero (Table / Database / Connection) */}
               <div className="rv-nv-inspector-hero">
                 <span className="rv-nv-inspector-hero-icon">
-                  {focusedTable ? <NvIconTable size={22} /> : <NvIconConnection size={22} />}
+                  {focusedTable ? (
+                    <NvMiniTable size={34} />
+                  ) : scopedDatabaseName ? (
+                    <NvMiniDb size={34} connected={activeConnState === 'ready'} />
+                  ) : (
+                    <NvMiniConn
+                      size={32}
+                      engine={activeConn.engine}
+                      connected={activeConnState === 'ready'}
+                      prod={activeConn.environment === 'PROD'}
+                    />
+                  )}
                 </span>
                 <div className="rv-nv-inspector-hero-meta">
                   <div className="rv-nv-inspector-hero-title-row">
                     <span
-                      className="rv-nv-inspector-hero-title mono rv-truncate"
-                      title={focusedTable?.name ?? activeConn.name}
+                      className="rv-nv-inspector-hero-title rv-truncate"
+                      title={focusedTable?.name ?? scopedDatabaseName ?? activeConn.name}
                     >
-                      {focusedTable ? focusedTable.name : activeConn.name}
+                      {focusedTable
+                        ? focusedTable.name
+                        : scopedDatabaseName ?? activeConn.name}
                     </span>
                     {focusedTable && (
                       <button
@@ -618,45 +680,33 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                       </button>
                     )}
                   </div>
-                  <div
-                    className="rv-nv-inspector-hero-sub"
-                    title={
-                      focusedTable
-                        ? `${getEngineDisplayName(activeConn.engine)} · ${focusedTable.schema || activeConn.database || 'main'} · ${focusedTable.columns.length} 列${focusedTable.rowCountEstimate != null ? ` · 约 ${focusedTable.rowCountEstimate.toLocaleString()} 行` : ''}`
-                        : `${getEngineDisplayName(activeConn.engine)} · ${activeConn.environment} · #${generation}`
-                    }
-                  >
-                    <span className="rv-nv-engine-pill">
-                      {getEngineDisplayName(activeConn.engine)}
-                    </span>
-                    {focusedTable ? (
-                      <>
-                        <span className="rv-nv-hero-schema mono rv-truncate">
-                          {focusedTable.schema || activeConn.database || 'main'}
-                        </span>
-                        <span className="rv-nv-hero-sep" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className="rv-nv-hero-count mono">
-                          {focusedTable.columns.length} 列
-                        </span>
-                        {focusedTable.rowCountEstimate != null && (
-                          <>
-                            <span className="rv-nv-hero-sep" aria-hidden="true">
-                              ·
-                            </span>
-                            <span className="rv-nv-hero-count mono">
-                              {focusedTable.rowCountEstimate.toLocaleString()} 行
-                            </span>
-                          </>
-                        )}
-                      </>
-                    ) : (
-                      <span className="rv-nv-hero-schema mono rv-truncate">
-                        {activeConn.database || activeConn.environment} · #{generation}
-                      </span>
-                    )}
+                  <div className="rv-nv-inspector-hero-kind">
+                    {focusedTable
+                      ? `表 · ${focusedTable.columns.length} 列`
+                      : scopedDatabaseName
+                        ? '数据库'
+                        : getEngineDisplayName(activeConn.engine)}
                   </div>
+                  {focusedTable && (
+                    <div className="rv-nv-inspector-hero-links">
+                      <button
+                        type="button"
+                        className="rv-nv-inspector-link"
+                        onClick={() => onOpenTable(focusedTable.name)}
+                      >
+                        <IconPlay size={10} />
+                        <span>打开表</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="rv-nv-inspector-link"
+                        onClick={() => onOpenTableSchema(focusedTable.name)}
+                      >
+                        <IconEdit size={10} />
+                        <span>设计表</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -669,85 +719,75 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                 </button>
               </div>
 
-              {/* Quick Table Action Bar */}
-              {focusedTable && (
-                <div className="rv-nv-inspector-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => onOpenTable(focusedTable.name)}
-                  >
-                    <IconPlay size={11} />
-                    <span>打开表</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => onOpenTableSchema(focusedTable.name)}
-                  >
-                    <IconEdit size={11} />
-                    <span>设计表</span>
-                  </button>
+              {/* Navicat Pure-White Stacked Metadata (No Gray Bars / No Zebra Noise) */}
+              <div className="rv-nv-inspector-meta-block">
+                <div className="rv-nv-inspector-conn-line" title={activeConn.name}>
+                  <NvMiniPlug size={13} />
+                  <span className="rv-truncate">{activeConn.name}</span>
+                  {activeConn.environment === 'PROD' && (
+                    <span className={`rv-env-tag mono ${envClass}`}>PROD</span>
+                  )}
                 </div>
-              )}
 
-              {/* Section 1: Connection Overview */}
-              <div className="rv-nv-inspector-section">
-                <div className="rv-nv-inspector-sec-head">
-                  <button
-                    type="button"
-                    className="rv-nv-sec-toggle"
-                    aria-expanded={!collapsedInfoSec.overview}
-                    onClick={() => toggleInfoSec('overview')}
-                  >
-                    {collapsedInfoSec.overview ? (
-                      <IconChevronRight size={12} />
-                    ) : (
-                      <IconChevronDown size={12} />
-                    )}
-                    <span>连接概览</span>
-                  </button>
-                  <span className={`rv-env-tag mono ${envClass}`}>
-                    {activeConn.environment}
+                <div className="rv-nv-inspector-field">
+                  <span className="rv-nv-inspector-field-label">引擎</span>
+                  <span className="rv-nv-inspector-field-value">
+                    {focusedTable?.engine || getEngineDisplayName(activeConn.engine)}
                   </span>
                 </div>
-                {!collapsedInfoSec.overview && (
-                  <dl className="rv-nv-inspector-kv">
-                    <div className="rv-nv-inspector-kv-row">
-                      <dt>连接名称</dt>
-                      <dd className="rv-truncate" title={activeConn.name}>
-                        {activeConn.name}
-                      </dd>
-                    </div>
-                    <div className="rv-nv-inspector-kv-row">
-                      <dt>数据库</dt>
-                      <dd
-                        className="mono rv-truncate"
-                        title={activeConn.database || '实例级连接（未指定默认数据库）'}
-                      >
-                        {activeConn.database || '实例级（未选默认库）'}
-                      </dd>
-                    </div>
-                    {activeConn.defaultSchema && (
-                      <div className="rv-nv-inspector-kv-row">
-                        <dt>Schema</dt>
-                        <dd className="mono rv-truncate">{activeConn.defaultSchema}</dd>
-                      </div>
-                    )}
-                    {schemaSnapshot && (
-                      <div className="rv-nv-inspector-kv-row">
-                        <dt>对象统计</dt>
-                        <dd className="mono rv-nv-kv-stats rv-truncate">
-                          {schemaSnapshot.tables.length} 表 · {schemaSnapshot.views?.length ?? 0}{' '}
-                          视图 · {schemaSnapshot.indexes?.length ?? 0} 索引
-                        </dd>
-                      </div>
-                    )}
-                  </dl>
+
+                {(focusedTable?.schema || scopedDatabaseName) && (
+                  <div className="rv-nv-inspector-field">
+                    <span className="rv-nv-inspector-field-label">数据库</span>
+                    <span className="rv-nv-inspector-field-value rv-truncate">
+                      {focusedTable?.schema || scopedDatabaseName}
+                    </span>
+                  </div>
+                )}
+
+                {!focusedTable && schemaSnapshot && (
+                  <div className="rv-nv-inspector-field">
+                    <span className="rv-nv-inspector-field-label">对象</span>
+                    <span className="rv-nv-inspector-field-value">
+                      {scopedTables.length} 表 · {scopedViewsCount} 视图
+                      {activeConn.engine !== 'sqlite' ? ` · ${scopedRoutinesCount} 函数` : ''}
+                    </span>
+                  </div>
+                )}
+
+                {focusedTable && focusedTable.rowCountEstimate != null && (
+                  <div className="rv-nv-inspector-field">
+                    <span className="rv-nv-inspector-field-label">行</span>
+                    <span className="rv-nv-inspector-field-value">
+                      {focusedTable.rowCountEstimate.toLocaleString()}
+                    </span>
+                  </div>
+                )}
+
+                {focusedTable && focusedTable.dataLengthBytes != null && (
+                  <div className="rv-nv-inspector-field">
+                    <span className="rv-nv-inspector-field-label">数据长度</span>
+                    <span className="rv-nv-inspector-field-value">
+                      {focusedTable.dataLengthBytes < 1024
+                        ? `${focusedTable.dataLengthBytes} B`
+                        : focusedTable.dataLengthBytes < 1024 * 1024
+                          ? `${Math.round(focusedTable.dataLengthBytes / 1024)} KB`
+                          : `${(focusedTable.dataLengthBytes / (1024 * 1024)).toFixed(1)} MB`}
+                    </span>
+                  </div>
+                )}
+
+                {focusedTable?.comment && (
+                  <div className="rv-nv-inspector-field">
+                    <span className="rv-nv-inspector-field-label">注释</span>
+                    <span className="rv-nv-inspector-field-value" title={focusedTable.comment}>
+                      {focusedTable.comment}
+                    </span>
+                  </div>
                 )}
               </div>
 
-              {/* Section 2: Columns Breakdown (PK / FK / Click-to-Insert) */}
+              {/* Section 2: Pure-White Columns Breakdown */}
               {focusedTable && (
                 <div className="rv-nv-inspector-section">
                   <div className="rv-nv-inspector-sec-head">
@@ -758,20 +798,13 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                       onClick={() => toggleInfoSec('columns')}
                     >
                       {collapsedInfoSec.columns ? (
-                        <IconChevronRight size={12} />
+                        <IconChevronRight size={11} />
                       ) : (
-                        <IconChevronDown size={12} />
+                        <IconChevronDown size={11} />
                       )}
-                      <span>列结构</span>
-                      <span className="rv-nv-sec-count mono">
-                        {focusedTable.columns.length}
-                      </span>
+                      <span>字段</span>
+                      <span className="rv-nv-sec-count">{focusedTable.columns.length}</span>
                     </button>
-                    {focusedTable.foreignKeys && focusedTable.foreignKeys.length > 0 && (
-                      <span className="rv-nv-fk-summary mono">
-                        {focusedTable.foreignKeys.length} FK
-                      </span>
-                    )}
                   </div>
                   {!collapsedInfoSec.columns && (
                     <div className="rv-nv-inspector-cols">
@@ -788,10 +821,10 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                             title={`${c.name} · ${c.dataType}${c.nullable ? ' · NULL' : ' · NOT NULL'}${fkTargetTip} · 点击插入 SQL`}
                             onClick={() => onInsertSnippet(c.name, `列名 ${c.name}`)}
                           >
-                            <span className="rv-info-col-name rv-truncate mono">
+                            <span className="rv-info-col-name rv-truncate">
                               {c.isPrimaryKey && (
                                 <span className="rv-info-pk-icon" title="主键">
-                                  <IconKey size={11} />
+                                  <NvMiniPrimaryKey size={12} />
                                 </span>
                               )}
                               <span className="rv-truncate">{c.name}</span>
@@ -804,7 +837,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                                 </span>
                               )}
                             </span>
-                            <span className="rv-nv-inspector-type mono">{c.dataType}</span>
+                            <span className="rv-nv-inspector-type">{c.dataType}</span>
                           </button>
                         );
                       })}
@@ -813,7 +846,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                 </div>
               )}
 
-              {/* Section 3: Syntax-Highlighted Flex-Fill DDL Preview */}
+              {/* Section 3: Pure-White DDL Preview */}
               {focusedTable && focusedTableDdl && (
                 <div
                   className={`rv-nv-inspector-section is-ddl ${
@@ -828,11 +861,11 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                       onClick={() => toggleInfoSec('ddl')}
                     >
                       {collapsedInfoSec.ddl ? (
-                        <IconChevronRight size={12} />
+                        <IconChevronRight size={11} />
                       ) : (
-                        <IconChevronDown size={12} />
+                        <IconChevronDown size={11} />
                       )}
-                      <span>DDL 预览</span>
+                      <span>DDL</span>
                     </button>
                     <button
                       type="button"
@@ -984,7 +1017,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                             >
                               {c.isPrimaryKey && (
                                 <span className="rv-info-pk-icon">
-                                  <IconKey size={10} />
+                                  <NvMiniPrimaryKey size={11} />
                                 </span>
                               )}
                               <span>{renderHighlightedMatch(c.name, schemaSearchQuery)}</span>

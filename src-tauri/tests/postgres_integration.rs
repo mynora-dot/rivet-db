@@ -84,6 +84,10 @@ fn postgres_schema_hash_is_order_independent_and_lease_enforces_generation() {
         ],
         foreign_keys: vec![],
         row_count_estimate: None,
+        data_length_bytes: None,
+        engine: None,
+        update_time: None,
+        comment: None,
     };
     let t_users = TableMeta {
         schema: Some("public".into()),
@@ -96,6 +100,10 @@ fn postgres_schema_hash_is_order_independent_and_lease_enforces_generation() {
         }],
         foreign_keys: vec![],
         row_count_estimate: None,
+        data_length_bytes: None,
+        engine: None,
+        update_time: None,
+        comment: None,
     };
 
     let h1 = compute_stable_schema_hash(EngineKind::Postgres, &[t_orders.clone(), t_users.clone()]);

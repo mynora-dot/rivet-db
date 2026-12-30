@@ -29,37 +29,37 @@
 }
 
 .rv-conn-modal.is-step-picker {
-  width: min(640px, calc(100vw - 40px));
-  height: min(440px, calc(100vh - 64px));
+  width: min(680px, calc(100vw - 40px));
+  height: min(460px, calc(100vh - 64px));
+  border-radius: 6px;
 }
 
 .rv-conn-modal.is-step-config {
-  width: min(588px, calc(100vw - 40px));
-  height: auto;
-  max-height: min(610px, calc(100vh - 56px));
+  width: min(620px, calc(100vw - 40px));
+  height: min(478px, calc(100vh - 56px));
+  border-radius: 6px;
 }
 
-/* Native macOS Sheet Window Header */
+/* Native Sheet Window Header */
 .rv-conn-header {
-  height: 38px;
+  height: 34px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 14px;
-  background: var(--bg-chrome-grad);
+  padding: 0 10px 0 12px;
+  background: var(--bg-chrome);
   border-bottom: 1px solid var(--border-default);
-  box-shadow: var(--chrome-specular);
   user-select: none;
 }
 
 .rv-conn-header-title {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  font-weight: 600;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
   color: var(--text-primary);
 }
 
@@ -129,211 +129,686 @@
   color: var(--text-secondary);
 }
 
-/* ---- Step 1: Compact Navicat 17 Engine Picker ---- */
-.rv-conn-cat-nav {
-  width: 146px;
+/* ---- Step 1: Authentic Navicat 17 Connection Type Picker (Grid & List Views) ---- */
+.rv-conn-nv-filter {
+  width: 172px;
   flex-shrink: 0;
-  background: var(--bg-sidebar);
+  background: var(--bg-canvas);
   border-right: 1px solid var(--border-default);
-  padding: 10px 8px;
+  padding: 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.rv-conn-nv-filter-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  padding: 0 2px;
+}
+
+.rv-conn-nv-filter-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
-.rv-conn-cat-item {
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 5px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-primary);
-}
-
-.rv-conn-cat-item.is-empty-cat {
-  color: var(--text-muted);
-}
-
-.rv-conn-cat-item.is-active {
-  background: var(--nv-select-bg);
-  color: var(--nv-select-fg);
-  font-weight: 600;
-}
-
-.rv-conn-cat-item.is-active .rv-conn-cat-count {
-  color: var(--nv-select-fg-muted);
-  opacity: 1;
-}
-
-.rv-conn-picker-search-bar {
-  padding: 10px 16px;
-  background: var(--bg-panel);
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.rv-conn-search-input {
-  height: 27px;
-  padding-left: 28px;
-  padding-right: 26px;
-  font-size: 12px;
-}
-
-.rv-conn-engine-grid-wrap {
-  padding: 16px;
-  background: var(--bg-canvas);
-}
-
-.rv-conn-engine-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.rv-conn-engine-tile {
-  position: relative;
-  min-height: 122px;
-  padding: 16px 10px 13px;
-  border-radius: 8px;
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-sm);
-  gap: 8px;
-  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
-}
-
-.rv-conn-engine-tile:hover {
-  background: var(--bg-panel);
-  border-color: var(--border-strong);
-}
-
-.rv-conn-engine-tile.is-selected {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent), var(--shadow-sm);
-}
-
-.rv-conn-engine-check {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  width: 17px;
-  height: 17px;
-  border-radius: 999px;
-  background: var(--accent);
-  color: #FFFFFF;
-  display: inline-grid;
-  place-items: center;
-}
-
-.rv-conn-engine-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.rv-conn-engine-sub {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.rv-conn-picker-hint {
-  margin-top: 14px;
-  padding: 9px 12px;
-  border-radius: 6px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  font-size: 11.5px;
-  color: var(--text-secondary);
+.rv-conn-nv-filter-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 7px;
+  height: 25px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--dur-fast) ease;
 }
 
-/* ---- Step 2: Navicat 17 Native macOS Connection Properties ---- */
-.rv-conn-nv-topstrip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px var(--cm-pad-x);
-  background: var(--bg-panel);
-  border-bottom: 1px solid var(--border-default);
+.rv-conn-nv-filter-row:hover {
+  background: var(--bg-hover);
+}
+
+.rv-conn-nv-checkbox {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
   flex-shrink: 0;
 }
 
-.rv-conn-nv-brand-chip {
+.rv-conn-nv-filter-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.rv-conn-picker-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+}
+
+.rv-conn-nv-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px 8px;
+  background: var(--bg-canvas);
+  flex-shrink: 0;
+}
+
+.rv-conn-nv-prompt {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.rv-conn-nv-toolbar-right {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
 
-.rv-conn-nv-brand-text {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.rv-conn-nv-brand-name {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--text-primary);
-  line-height: 1.2;
-}
-
-.rv-conn-nv-brand-sub {
-  font-size: 10.5px;
-  color: var(--text-muted);
-  line-height: 1.2;
-}
-
-/* Single-Border Seamless Joined Tab Strip (常规 | SSL | SSH | 代理 — zero double ring) */
-.rv-conn-nv-seg-tabs {
-  display: inline-flex;
-  align-items: stretch;
-  padding: 0;
-  border-radius: 5px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  gap: 0;
-  overflow: hidden;
-}
-
-.rv-conn-nv-seg-tab {
+.rv-conn-view-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 25px;
-  padding: 0 11px;
-  border: 0;
-  border-right: 1px solid var(--border-subtle);
-  border-radius: 0;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.rv-conn-view-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 2px;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
+  display: inline-grid;
+  place-items: center;
   cursor: pointer;
-  white-space: nowrap;
-  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
 }
 
-.rv-conn-nv-seg-tab:last-child {
-  border-right: 0;
-}
-
-.rv-conn-nv-seg-tab:hover {
+.rv-conn-view-btn:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
 
-.rv-conn-nv-seg-tab.is-active {
+.rv-conn-view-btn.is-active {
+  background: #CCE8FF;
+  border-color: #2680EB;
+  color: #111827;
+}
+
+:root:not([data-theme='light']) .rv-conn-view-btn.is-active {
+  background: rgba(50, 130, 246, 0.24);
+  border-color: var(--accent);
+  color: #F1F5F9;
+}
+
+.rv-conn-nv-search {
+  position: relative;
+  width: 172px;
+  display: flex;
+  align-items: center;
+}
+
+.rv-conn-nv-search-input {
+  width: 100%;
+  height: 24px;
+  padding: 0 22px 0 8px;
+  border-radius: 2px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  transition: border-color var(--dur-fast) ease;
+}
+
+.rv-conn-nv-search-input:focus {
+  border-color: var(--accent);
+}
+
+.rv-conn-nv-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.rv-conn-nv-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--bg-canvas);
+}
+
+.rv-conn-nv-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rv-conn-nv-section-title {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-primary);
+}
+
+.rv-conn-nv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 84px);
+  gap: 8px 14px;
+}
+
+.rv-conn-nv-tile {
+  width: 84px;
+  min-height: 82px;
+  padding: 8px 6px 7px;
+  border-radius: 2px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-conn-nv-tile:hover {
+  background: #EDF6FF;
+  border-color: #C2E0FF;
+}
+
+.rv-conn-nv-tile.is-selected {
+  background: #BFE2FF;
+  border-color: #5CA9F8;
+}
+
+:root:not([data-theme='light']) .rv-conn-nv-tile:hover {
+  background: rgba(50, 130, 246, 0.14);
+  border-color: rgba(77, 155, 255, 0.35);
+}
+
+:root:not([data-theme='light']) .rv-conn-nv-tile.is-selected {
+  background: rgba(50, 130, 246, 0.26);
+  border-color: var(--accent);
+}
+
+.rv-conn-nv-item-label {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-primary);
+  line-height: 1.25;
+  text-align: center;
+}
+
+.rv-conn-nv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rv-conn-nv-list-row {
+  width: 100%;
+  height: 26px;
+  padding: 0 10px 0 22px;
+  border-radius: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-conn-nv-list-row:hover {
+  background: #EDF6FF;
+}
+
+.rv-conn-nv-list-row.is-selected {
+  background: #DDF0FF;
+  border-color: #2680EB;
+}
+
+:root:not([data-theme='light']) .rv-conn-nv-list-row:hover {
+  background: rgba(50, 130, 246, 0.14);
+}
+
+:root:not([data-theme='light']) .rv-conn-nv-list-row.is-selected {
+  background: rgba(50, 130, 246, 0.24);
+  border-color: var(--accent);
+}
+
+/* Native Navicat Footer Buttons (Step 1) */
+.rv-conn-footer.is-picker-footer {
+  height: 44px;
+  padding: 0 14px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border-default);
+}
+
+.rv-conn-nv-btn {
+  height: 26px;
+  min-width: 72px;
+  padding: 0 12px;
+  gap: 5px;
+  border-radius: 3px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-conn-nv-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.rv-conn-nv-btn.is-uri-btn {
+  min-width: 152px;
+}
+
+.rv-conn-nv-btn.is-uri-btn.is-active {
+  border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-text);
+}
+
+.rv-conn-nv-btn.is-next-btn {
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.rv-conn-nv-btn.is-next-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-hover);
+}
+
+/* ---- Step 2: Authentic Navicat 17 Connection Properties (Flat Tabs + Minimal Diagram + Centered Form) ---- */
+.rv-conn-nv-tabs {
+  height: 30px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 0 10px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-default);
+  user-select: none;
+}
+
+.rv-conn-nv-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 3px 3px 0 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.rv-conn-nv-tab:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--bg-canvas) 55%, transparent);
+}
+
+.rv-conn-nv-tab.is-active {
+  height: 27px;
+  margin-bottom: -1px;
+  padding-bottom: 1px;
+  background: var(--bg-canvas);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.rv-conn-form-body.is-nv-step2-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 24px 16px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+/* Signature Navicat Minimalist Topology Diagram (Rivet ────── 数据库) */
+.rv-conn-nv-diagram {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding-top: 2px;
+  color: var(--text-muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.rv-conn-nv-diagram.is-connected {
+  color: var(--ok);
+}
+
+.rv-conn-nv-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  min-width: 48px;
+}
+
+.rv-conn-nv-node-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.78;
+}
+
+.rv-conn-nv-diagram.is-connected .rv-conn-nv-node-icon {
+  opacity: 1;
+}
+
+.rv-conn-nv-node-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.rv-conn-nv-wire {
+  width: 72px;
+  height: 1px;
+  background: var(--border-strong);
+  margin-bottom: 18px;
+}
+
+.rv-conn-nv-diagram.is-connected .rv-conn-nv-wire {
+  background: var(--ok);
+}
+
+.rv-conn-nv-hop-badge {
+  font-size: 10px;
   font-weight: 600;
-  box-shadow: none;
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  margin-bottom: 18px;
+}
+
+/* Centered Navicat Core Fields (Unified Across 常规 / 高级 / SSL / SSH / 代理) */
+.rv-conn-nv-form {
+  width: 100%;
+  max-width: 488px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.rv-conn-nv-form.has-disabled-fields .rv-conn-nv-row .rv-conn-nv-label {
+  color: var(--text-muted);
+  opacity: 0.65;
+}
+
+.rv-conn-nv-form.has-disabled-fields .rv-conn-nv-row .rv-conn-nv-check {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.rv-conn-nv-row {
+  display: grid;
+  grid-template-columns: 108px minmax(0, 1fr);
+  align-items: center;
+  column-gap: 14px;
+}
+
+.rv-conn-nv-row.is-top-align {
+  align-items: start;
+}
+
+.rv-conn-nv-row.is-top-align .rv-conn-nv-label {
+  padding-top: 2px;
+}
+
+.rv-conn-nv-gap {
+  height: 6px;
+}
+
+.rv-conn-nv-label {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-primary);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.rv-conn-nv-ctrl {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.rv-conn-nv-ctrl.is-split {
+  gap: 6px;
+}
+
+.rv-conn-nv-input {
+  width: 100%;
+  height: 25px;
+  padding: 0 7px;
+  border-radius: 2px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  min-width: 0;
+  transition: border-color var(--dur-fast) ease;
+}
+
+.rv-conn-nv-input:focus {
+  border-color: var(--accent);
+}
+
+.rv-conn-nv-input:disabled {
+  background: var(--bg-panel);
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+  opacity: 0.68;
+  cursor: not-allowed;
+}
+
+.rv-conn-nv-input.is-short {
+  width: 76px;
+  flex: 0 0 auto;
+}
+
+.rv-conn-nv-input.is-medium {
+  width: 216px;
+  max-width: 100%;
+  flex: 0 0 auto;
+}
+
+.rv-conn-nv-pass-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.rv-conn-nv-pass-wrap.is-medium {
+  width: 216px;
+  max-width: 100%;
+}
+
+.rv-conn-nv-pass-wrap .rv-conn-nv-input {
+  padding-right: 26px;
+}
+
+/* Navicat Native Square "..." Ellipsis File-Picker Button */
+.rv-conn-nv-ellipsis-btn {
+  width: 26px;
+  height: 25px;
+  padding: 0;
+  border-radius: 2px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.rv-conn-nv-ellipsis-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.rv-conn-nv-ellipsis-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Navicat Native Checkboxes, Vertical Radio Stack & Bordered Fieldset ("验证") */
+.rv-conn-nv-check-row {
+  display: flex;
+  align-items: center;
+  min-height: 22px;
+}
+
+.rv-conn-nv-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.rv-conn-nv-check input[type='checkbox'] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.rv-conn-nv-radio-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rv-conn-nv-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.rv-conn-nv-radio input[type='radio'] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.rv-conn-nv-fieldset {
+  margin: 2px 0 0;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--border-default);
+  border-radius: 3px;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.rv-conn-nv-fieldset legend {
+  padding: 0 5px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-primary);
+}
+
+.rv-conn-nv-fieldset.is-disabled {
+  border-color: var(--border-subtle);
+}
+
+.rv-conn-nv-fieldset.is-disabled legend,
+.rv-conn-nv-fieldset.is-disabled .rv-conn-nv-label {
+  color: var(--text-muted);
+  opacity: 0.65;
+}
+
+.rv-conn-nv-btn.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 /* Compact Navicat Preferences Form Body */

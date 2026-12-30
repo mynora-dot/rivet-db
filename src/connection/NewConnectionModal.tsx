@@ -2,18 +2,12 @@ import React, { useMemo, useState } from 'react';
 import {
   IconAlertTriangle,
   IconCheck,
-  IconChevronLeft,
-  IconChevronRight,
   IconCopy,
-  IconEdit,
   IconEye,
   IconEyeOff,
-  IconFolder,
-  IconLink,
   IconLock,
-  IconPlug,
   IconRefresh,
-  IconSearch,
+  IconRivetMark,
   IconStar,
   IconX,
   IconZap,
@@ -22,7 +16,7 @@ import {
   NvBrandMysql,
   NvBrandPostgres,
   NvBrandSqlite,
-  NvIconConnection,
+  NvMiniPlug,
 } from '../components/NavicatIcons';
 import {
   createConnection,
@@ -46,12 +40,40 @@ import {
 } from '../store/connection';
 import {
   buildConnectionUri,
-  countEnginesInCategory,
-  ENGINE_CATEGORIES,
-  filterEngines,
+  DATABASE_ENGINES,
   getEngineSpec,
-  type EngineCategoryId,
 } from './engineRegistry';
+
+const RECENT_ENGINES_STORAGE_KEY = 'rivet.recentConnectionEngines.v1';
+const NAVICAT_ENGINE_ORDER: ReadonlyArray<EngineKind> = ['mysql', 'postgres', 'sqlite'];
+
+function loadRecentEngines(fallback: EngineKind): EngineKind[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_ENGINES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const valid = parsed.filter(
+          (v): v is EngineKind => v === 'mysql' || v === 'postgres' || v === 'sqlite',
+        );
+        if (valid.length > 0) return valid.slice(0, 3);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [fallback];
+}
+
+function recordRecentEngine(kind: EngineKind): void {
+  try {
+    const existing = loadRecentEngines(kind).filter((k) => k !== kind);
+    const next = [kind, ...existing].slice(0, 3);
+    window.localStorage.setItem(RECENT_ENGINES_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export interface NewConnectionModalProps {
   mode?: 'create' | 'edit' | 'duplicate';
@@ -63,7 +85,7 @@ export interface NewConnectionModalProps {
 }
 
 type WizardStep = 'select-engine' | 'config';
-type ConfigTab = 'general' | 'tls' | 'ssh' | 'proxy';
+type ConfigTab = 'general' | 'advanced' | 'tls' | 'ssh' | 'proxy';
 
 function renderBrandEmblem(kind: EngineKind, size: number) {
   if (kind === 'postgres') return <NvBrandPostgres size={size} />;
@@ -84,14 +106,19 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
   const isDefaultSqliteEdit = isEdit && initialConnection?.id === 'sqlite-default';
   const canChangeEngine = !isDefaultSqliteEdit;
 
-  const initialEngine: EngineKind = initialConnection?.engine ?? 'postgres';
+  const initialEngine: EngineKind = initialConnection?.engine ?? 'mysql';
   const initialEngineSpec = getEngineSpec(initialEngine);
 
   // Two-step wizard state: create starts at Step 1; edit/duplicate starts at Step 2
   const [step, setStep] = useState<WizardStep>(
     isEdit || isDuplicate ? 'config' : 'select-engine',
   );
-  const [selectedCategory, setSelectedCategory] = useState<EngineCategoryId>('all');
+  const [recentEngines, setRecentEngines] = useState<EngineKind[]>(() =>
+    loadRecentEngines(initialEngine),
+  );
+  const [checkedEngines, setCheckedEngines] = useState<EngineKind[]>([]);
+  const [pickerViewMode, setPickerViewMode] = useState<'grid' | 'list'>('grid');
+  const [selectedPickerSection, setSelectedPickerSection] = useState<'recent' | 'all'>('recent');
   const [engineSearch, setEngineSearch] = useState('');
 
   // Step 1 & Step 2 URI panel state
@@ -102,8 +129,9 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
   const [uriNotice, setUriNotice] = useState<string | null>(null);
   const [uriCopied, setUriCopied] = useState(false);
 
-  // Step 2 active tab
+  // Step 2 active tab & SQLite file mode
   const [activeTab, setActiveTab] = useState<ConfigTab>('general');
+  const [sqliteFileMode, setSqliteFileMode] = useState<'existing' | 'create'>('existing');
 
   // Core connection fields
   const [name, setName] = useState(
@@ -192,10 +220,40 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
 
   const engineSpec = useMemo(() => getEngineSpec(engine), [engine]);
 
-  const filteredEngines = useMemo(
-    () => filterEngines(selectedCategory, engineSearch),
-    [selectedCategory, engineSearch],
+  const orderedEngines = useMemo(
+    () =>
+      NAVICAT_ENGINE_ORDER.map((id) => DATABASE_ENGINES.find((item) => item.id === id)).filter(
+        (item): item is (typeof DATABASE_ENGINES)[number] => Boolean(item),
+      ),
+    [],
   );
+
+  const filteredEngines = useMemo(() => {
+    const kw = engineSearch.trim().toLowerCase();
+    return orderedEngines.filter((item) => {
+      if (checkedEngines.length > 0 && !checkedEngines.includes(item.id)) return false;
+      if (!kw) return true;
+      return (
+        item.name.toLowerCase().includes(kw) ||
+        item.id.toLowerCase().includes(kw) ||
+        item.keywords.some((k) => k.toLowerCase().includes(kw))
+      );
+    });
+  }, [orderedEngines, checkedEngines, engineSearch]);
+
+  const filteredRecentEngines = useMemo(() => {
+    const visibleIds = new Set(filteredEngines.map((e) => e.id));
+    return recentEngines
+      .filter((id) => visibleIds.has(id))
+      .map((id) => orderedEngines.find((e) => e.id === id))
+      .filter((item): item is (typeof DATABASE_ENGINES)[number] => Boolean(item));
+  }, [recentEngines, filteredEngines, orderedEngines]);
+
+  const toggleCheckedEngine = (id: EngineKind) => {
+    setCheckedEngines((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
 
   const uniqueGroups = useMemo(
     () => Array.from(new Set(existingGroups.map((g) => g.trim()).filter(Boolean))).sort(),
@@ -273,6 +331,8 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
       }
     }
     if (advanceToConfig) {
+      recordRecentEngine(next);
+      setRecentEngines(loadRecentEngines(next));
       setStep1UriOpen(false);
       setError(null);
       setStep('config');
@@ -484,12 +544,12 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
   };
 
   const modalTitle = isEdit
-    ? `连接属性 · ${initialConnection?.name ?? ''}`
+    ? `编辑连接 (${engineSpec.name})`
     : isDuplicate
-      ? '复制连接'
+      ? `复制连接 (${engineSpec.name})`
       : step === 'select-engine'
         ? '新建连接'
-        : `新建连接 · ${engineSpec.name}`;
+        : `新建连接 (${engineSpec.name})`;
 
   const hasDiagExtra = Boolean(
     testResult &&
@@ -511,125 +571,206 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
         {/* Top Window Header */}
         <div className="rv-conn-header">
           <div className="rv-conn-header-title">
-            {isEdit ? <IconEdit size={14} /> : <NvIconConnection size={18} />}
+            {step === 'select-engine' ? (
+              <NvMiniPlug size={14} />
+            ) : (
+              renderBrandEmblem(engine, 16)
+            )}
             <span>{modalTitle}</span>
           </div>
           <div className="rv-conn-header-right">
-            {!isEdit && !isDuplicate && (
-              <span className="rv-conn-step-indicator mono">
-                {step === 'select-engine' ? '1 / 2' : '2 / 2'}
-              </span>
-            )}
             <button type="button" className="rv-icon-btn-xs" onClick={onClose} aria-label="关闭">
               <IconX size={14} />
             </button>
           </div>
         </div>
 
-        {/* ===================== STEP 1: SELECT ENGINE ===================== */}
+        {/* ===================== STEP 1: SELECT ENGINE (1:1 Navicat 17) ===================== */}
         {step === 'select-engine' && (
           <>
             <div className="rv-conn-picker-layout">
-              {/* Left Category Sidebar */}
-              <nav className="rv-conn-cat-nav" aria-label="数据库引擎分类">
-                {ENGINE_CATEGORIES.map((cat) => {
-                  const count = countEnginesInCategory(cat.id);
-                  const active = selectedCategory === cat.id;
-                  return (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      className={`rv-conn-cat-item ${active ? 'is-active' : ''} ${count === 0 ? 'is-empty-cat' : ''}`}
-                      onClick={() => setSelectedCategory(cat.id)}
-                    >
-                      <span>{cat.label}</span>
-                      <span className="rv-conn-cat-count mono">{count}</span>
-                    </button>
-                  );
-                })}
-              </nav>
+              {/* Left Filter Sidebar ("连接筛选") */}
+              <aside className="rv-conn-nv-filter" aria-label="连接筛选">
+                <div className="rv-conn-nv-filter-title">连接筛选</div>
+                <div className="rv-conn-nv-filter-list">
+                  {orderedEngines.map((item) => {
+                    const checked = checkedEngines.includes(item.id);
+                    return (
+                      <label key={item.id} className="rv-conn-nv-filter-row">
+                        <input
+                          type="checkbox"
+                          className="rv-conn-nv-checkbox"
+                          checked={checked}
+                          onChange={() => toggleCheckedEngine(item.id)}
+                        />
+                        <span className="rv-conn-nv-filter-icon">
+                          {renderBrandEmblem(item.id, 16)}
+                        </span>
+                        <span className="rv-truncate">{item.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </aside>
 
-              {/* Right Search + 3-Col Engine Grid */}
+              {/* Right Main Pane ("选择一个连接类型:") */}
               <div className="rv-conn-picker-main">
-                <div className="rv-conn-picker-search-bar">
-                  <div className="rv-conn-search-wrap">
-                    <IconSearch size={13} />
-                    <input
-                      className="rv-conn-input rv-conn-search-input"
-                      placeholder="搜索数据库引擎、别名或默认端口..."
-                      value={engineSearch}
-                      onChange={(e) => setEngineSearch(e.target.value)}
-                    />
-                    {engineSearch && (
+                <div className="rv-conn-nv-toolbar">
+                  <span className="rv-conn-nv-prompt">选择一个连接类型:</span>
+                  <div className="rv-conn-nv-toolbar-right">
+                    <div className="rv-conn-view-toggle" role="group" aria-label="视图切换">
                       <button
                         type="button"
-                        className="rv-conn-search-clear"
-                        aria-label="清空搜索"
-                        onClick={() => setEngineSearch('')}
+                        className={`rv-conn-view-btn ${pickerViewMode === 'grid' ? 'is-active' : ''}`}
+                        title="图标视图"
+                        aria-label="图标视图"
+                        aria-pressed={pickerViewMode === 'grid'}
+                        onClick={() => setPickerViewMode('grid')}
                       >
-                        <IconX size={12} />
+                        <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                          <rect x="1.5" y="1.5" width="4.5" height="4.5" rx="0.7" stroke="currentColor" strokeWidth="1.2" />
+                          <rect x="8" y="1.5" width="4.5" height="4.5" rx="0.7" stroke="currentColor" strokeWidth="1.2" />
+                          <rect x="1.5" y="8" width="4.5" height="4.5" rx="0.7" stroke="currentColor" strokeWidth="1.2" />
+                          <rect x="8" y="8" width="4.5" height="4.5" rx="0.7" stroke="currentColor" strokeWidth="1.2" />
+                        </svg>
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        className={`rv-conn-view-btn ${pickerViewMode === 'list' ? 'is-active' : ''}`}
+                        title="列表视图"
+                        aria-label="列表视图"
+                        aria-pressed={pickerViewMode === 'list'}
+                        onClick={() => setPickerViewMode('list')}
+                      >
+                        <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                          <path d="M2 3.2h10M2 7h10M2 10.8h10" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                    </div>
+                    <div className="rv-conn-nv-search">
+                      <input
+                        className="rv-conn-nv-search-input"
+                        placeholder="搜索"
+                        aria-label="搜索连接类型"
+                        value={engineSearch}
+                        onChange={(e) => setEngineSearch(e.target.value)}
+                      />
+                      {engineSearch && (
+                        <button
+                          type="button"
+                          className="rv-conn-nv-search-clear"
+                          aria-label="清空搜索"
+                          onClick={() => setEngineSearch('')}
+                        >
+                          <IconX size={11} />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
 
-                <div className="rv-conn-engine-grid-wrap">
+                <div className="rv-conn-nv-body" role="listbox" aria-label="选择数据库引擎">
                   {filteredEngines.length > 0 ? (
                     <>
-                      <div className="rv-conn-engine-grid" role="listbox" aria-label="选择数据库引擎">
-                        {filteredEngines.map((item) => {
-                          const isSelected = engine === item.id;
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              role="option"
-                              aria-selected={isSelected}
-                              data-engine={item.id}
-                              className={`rv-conn-engine-tile ${isSelected ? 'is-selected' : ''}`}
-                              onClick={() => applyEngineSelection(item.id, false)}
-                              onDoubleClick={() => applyEngineSelection(item.id, true)}
-                            >
-                              {isSelected && (
-                                <span className="rv-conn-engine-check" aria-hidden="true">
-                                  <IconCheck size={10} />
-                                </span>
-                              )}
-                              {renderBrandEmblem(item.id, 44)}
-                              <span className="rv-conn-engine-name">{item.name}</span>
-                              <span className="rv-conn-engine-sub">{item.subtitle}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <div className="rv-conn-picker-hint">
-                        <span>双击数据库图标直接进入配置，或通过连接 URI 一键解析导入</span>
-                        <button
-                          type="button"
-                          className="rv-conn-btn rv-conn-btn-subtle"
-                          onClick={() => {
-                            setStep1UriOpen((open) => !open);
-                            setError(null);
-                          }}
+                      {filteredRecentEngines.length > 0 && (
+                        <section className="rv-conn-nv-section">
+                          <div className="rv-conn-nv-section-title">最近使用过的</div>
+                          <div
+                            className={
+                              pickerViewMode === 'grid'
+                                ? 'rv-conn-nv-grid'
+                                : 'rv-conn-nv-list'
+                            }
+                          >
+                            {filteredRecentEngines.map((item) => {
+                              const isSelected =
+                                engine === item.id && selectedPickerSection === 'recent';
+                              return (
+                                <button
+                                  key={`recent-${item.id}`}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  data-engine={item.id}
+                                  className={`${
+                                    pickerViewMode === 'grid'
+                                      ? 'rv-conn-nv-tile'
+                                      : 'rv-conn-nv-list-row'
+                                  } ${isSelected ? 'is-selected' : ''}`}
+                                  onClick={() => {
+                                    setSelectedPickerSection('recent');
+                                    applyEngineSelection(item.id, false);
+                                  }}
+                                  onDoubleClick={() => {
+                                    setSelectedPickerSection('recent');
+                                    applyEngineSelection(item.id, true);
+                                  }}
+                                >
+                                  {renderBrandEmblem(item.id, pickerViewMode === 'grid' ? 44 : 17)}
+                                  <span className="rv-conn-nv-item-label">{item.name}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </section>
+                      )}
+
+                      <section className="rv-conn-nv-section">
+                        <div className="rv-conn-nv-section-title">全部</div>
+                        <div
+                          className={
+                            pickerViewMode === 'grid'
+                              ? 'rv-conn-nv-grid'
+                              : 'rv-conn-nv-list'
+                          }
                         >
-                          <IconLink size={11} />
-                          <span>粘贴 URI</span>
-                        </button>
-                      </div>
+                          {filteredEngines.map((item) => {
+                            const isSelected =
+                              engine === item.id &&
+                              (selectedPickerSection === 'all' ||
+                                filteredRecentEngines.every((r) => r.id !== item.id));
+                            return (
+                              <button
+                                key={`all-${item.id}`}
+                                type="button"
+                                role="option"
+                                aria-selected={isSelected}
+                                data-engine={item.id}
+                                className={`${
+                                  pickerViewMode === 'grid'
+                                    ? 'rv-conn-nv-tile'
+                                    : 'rv-conn-nv-list-row'
+                                } ${isSelected ? 'is-selected' : ''}`}
+                                onClick={() => {
+                                  setSelectedPickerSection('all');
+                                  applyEngineSelection(item.id, false);
+                                }}
+                                onDoubleClick={() => {
+                                  setSelectedPickerSection('all');
+                                  applyEngineSelection(item.id, true);
+                                }}
+                              >
+                                {renderBrandEmblem(item.id, pickerViewMode === 'grid' ? 44 : 17)}
+                                <span className="rv-conn-nv-item-label">{item.name}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </section>
                     </>
                   ) : (
                     <div className="rv-conn-empty-state">
-                      <span>当前分类或搜索条件下暂无可用引擎</span>
-                      {(selectedCategory !== 'all' || engineSearch) && (
+                      <span>无匹配的连接类型</span>
+                      {(checkedEngines.length > 0 || engineSearch) && (
                         <button
                           type="button"
-                          className="rv-conn-btn"
+                          className="rv-conn-nv-btn"
                           onClick={() => {
-                            setSelectedCategory('all');
+                            setCheckedEngines([]);
                             setEngineSearch('');
                           }}
                         >
-                          查看全部引擎
+                          重置筛选
                         </button>
                       )}
                     </div>
@@ -646,7 +787,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                   <input
                     className="rv-conn-input mono"
                     style={{ flex: 1 }}
-                    placeholder="postgres://user@127.0.0.1:5432/db 或 mysql://... 或 sqlite:///path/to.db"
+                    placeholder="mysql://user@127.0.0.1:3306/db 或 postgres://... 或 sqlite:///path/to.db"
                     value={rawUri}
                     onChange={(e) => setRawUri(e.target.value)}
                     onKeyDown={(e) => {
@@ -682,69 +823,69 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
               </div>
             )}
 
-            {/* Step 1 Footer */}
-            <div className="rv-conn-footer">
+            {/* Step 1 Footer (Navicat Native Order: Left URI Button, Right [下一步] [取消]) */}
+            <div className="rv-conn-footer is-picker-footer">
               <div className="rv-conn-footer-left">
                 <button
                   type="button"
-                  className={`rv-conn-btn rv-conn-btn-ghost ${step1UriOpen ? 'is-active' : ''}`}
+                  className={`rv-conn-nv-btn is-uri-btn ${step1UriOpen ? 'is-active' : ''}`}
                   onClick={() => {
                     setStep1UriOpen((open) => !open);
                     setError(null);
                   }}
                 >
-                  <IconLink size={12} />
-                  <span>通过 URI 快速新建</span>
+                  通过 URI 新建连接...
                 </button>
               </div>
               <div className="rv-conn-footer-right">
-                <button type="button" className="rv-conn-btn" onClick={onClose}>
-                  取消
-                </button>
                 <button
                   type="button"
-                  className="rv-conn-btn rv-conn-btn-primary"
+                  className="rv-conn-nv-btn is-next-btn"
                   onClick={() => applyEngineSelection(engine, true)}
                 >
-                  <span>下一步</span>
-                  <IconChevronRight size={13} />
+                  下一步
+                </button>
+                <button type="button" className="rv-conn-nv-btn" onClick={onClose}>
+                  取消
                 </button>
               </div>
             </div>
           </>
         )}
 
-        {/* ===================== STEP 2: CONFIGURE CONNECTION ===================== */}
+        {/* ===================== STEP 2: CONFIGURE CONNECTION (1:1 Navicat 17) ===================== */}
         {step === 'config' && (
           <form className="rv-conn-config-shell" onSubmit={(e) => void handleSubmit(e)}>
-            {/* Unified Navicat 17 Top Strip: Brand Badge + macOS Segmented Tabs + Quick Actions */}
-            <div className="rv-conn-nv-topstrip">
-              <div className="rv-conn-nv-brand-chip">
-                {renderBrandEmblem(engine, 28)}
-                <div className="rv-conn-nv-brand-text">
-                  <span className="rv-conn-nv-brand-name">{engineSpec.name}</span>
-                  <span className="rv-conn-nv-brand-sub mono">
-                    {engineSpec.supportsNetwork ? `默认端口 ${engineSpec.defaultPort}` : '本地文件'}
-                  </span>
-                </div>
-              </div>
-
-              {engineSpec.supportsNetwork ? (
-                <div className="rv-conn-nv-seg-tabs" role="tablist" aria-label="连接配置分页">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'general'}
-                    className={`rv-conn-nv-seg-tab ${activeTab === 'general' ? 'is-active' : ''}`}
-                    onClick={() => setActiveTab('general')}
-                  >
-                    <span>常规</span>
-                  </button>
+            {/* Classic Navicat Flat Top Tab Strip */}
+            <div className="rv-conn-nv-tabs" role="tablist" aria-label="连接配置分页">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'general'}
+                className={`rv-conn-nv-tab ${activeTab === 'general' ? 'is-active' : ''}`}
+                onClick={() => setActiveTab('general')}
+              >
+                <span>常规</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'advanced'}
+                className={`rv-conn-nv-tab ${activeTab === 'advanced' ? 'is-active' : ''}`}
+                onClick={() => setActiveTab('advanced')}
+              >
+                <span>高级</span>
+                {(environment !== 'DEV' || Boolean(groupName.trim()) || readOnly || favorite) && (
+                  <span className="rv-tab-dot" />
+                )}
+              </button>
+              {engineSpec.supportsNetwork && (
+                <>
                   <button
                     type="button"
                     role="tab"
                     aria-selected={activeTab === 'tls'}
-                    className={`rv-conn-nv-seg-tab ${activeTab === 'tls' ? 'is-active' : ''}`}
+                    className={`rv-conn-nv-tab ${activeTab === 'tls' ? 'is-active' : ''}`}
                     onClick={() => setActiveTab('tls')}
                   >
                     <span>SSL</span>
@@ -754,7 +895,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                     type="button"
                     role="tab"
                     aria-selected={activeTab === 'ssh'}
-                    className={`rv-conn-nv-seg-tab ${activeTab === 'ssh' ? 'is-active' : ''}`}
+                    className={`rv-conn-nv-tab ${activeTab === 'ssh' ? 'is-active' : ''}`}
                     onClick={() => setActiveTab('ssh')}
                   >
                     <span>SSH</span>
@@ -764,45 +905,14 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                     type="button"
                     role="tab"
                     aria-selected={activeTab === 'proxy'}
-                    className={`rv-conn-nv-seg-tab ${activeTab === 'proxy' ? 'is-active' : ''}`}
+                    className={`rv-conn-nv-tab ${activeTab === 'proxy' ? 'is-active' : ''}`}
                     onClick={() => setActiveTab('proxy')}
                   >
                     <span>代理</span>
                     {proxyEnabled && <span className="rv-tab-dot" />}
                   </button>
-                </div>
-              ) : (
-                <span className="rv-conn-tabs-hint">本地文件引擎</span>
+                </>
               )}
-
-              <div className="rv-conn-engine-bar-actions">
-                <button
-                  type="button"
-                  className={`rv-conn-btn rv-conn-btn-subtle ${step2UriOpen ? 'is-active' : ''}`}
-                  onClick={() => {
-                    setStep2UriOpen((open) => !open);
-                    setUriNotice(null);
-                  }}
-                  title="查看、复制或粘贴连接 URI"
-                >
-                  <IconLink size={11} />
-                  <span>URI</span>
-                </button>
-                {canChangeEngine && (
-                  <button
-                    type="button"
-                    className="rv-conn-btn rv-conn-btn-subtle"
-                    onClick={() => {
-                      setStep2UriOpen(false);
-                      setError(null);
-                      setStep('select-engine');
-                    }}
-                  >
-                    <IconChevronLeft size={11} />
-                    <span>更换</span>
-                  </button>
-                )}
-              </div>
             </div>
 
             {/* Collapsible On-Demand URI Panel in Step 2 */}
@@ -815,18 +925,20 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                   </code>
                   <button
                     type="button"
-                    className="rv-conn-btn rv-conn-btn-field"
+                    className="rv-conn-nv-btn"
+                    style={{ height: 24, minWidth: 56, padding: '0 8px' }}
                     onClick={() => void handleCopyGeneratedUri()}
                   >
-                    {uriCopied ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                    <span>{uriCopied ? '已复制' : '复制'}</span>
+                    {uriCopied ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                    <span style={{ marginLeft: 4 }}>{uriCopied ? '已复制' : '复制'}</span>
                   </button>
                 </div>
                 <div className="rv-conn-uri-panel-row">
                   <span className="rv-conn-uri-panel-label">粘贴覆盖</span>
                   <input
-                    className="rv-conn-input mono"
-                    placeholder="粘贴 postgres:// / mysql:// / sqlite:/// URI 覆盖当前字段"
+                    className="rv-conn-nv-input mono"
+                    style={{ flex: 1 }}
+                    placeholder="mysql:// / postgres:// / sqlite:///"
                     value={rawUri}
                     onChange={(e) => setRawUri(e.target.value)}
                     onKeyDown={(e) => {
@@ -838,19 +950,58 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                   />
                   <button
                     type="button"
-                    className="rv-conn-btn rv-conn-btn-field"
+                    className="rv-conn-nv-btn"
+                    style={{ height: 24, minWidth: 56, padding: '0 8px' }}
                     disabled={uriParsing || !rawUri.trim()}
                     onClick={() => void handleParseUri(false)}
                   >
-                    <IconZap size={12} />
-                    <span>{uriParsing ? '解析中...' : '解析'}</span>
+                    <IconZap size={11} />
+                    <span style={{ marginLeft: 3 }}>{uriParsing ? '解析中' : '解析'}</span>
                   </button>
                 </div>
               </div>
             )}
 
-            {/* Compact Desktop Horizontal Form Body */}
-            <div className="rv-conn-form-body">
+            {/* Pure-White Navicat Step 2 Body (Persistent Topology Diagram + Unified Tab Forms) */}
+            <div className="rv-conn-form-body is-nv-step2-body">
+              {/* Persistent Navicat Minimalist Topology Diagram across ALL tabs */}
+              <div
+                className={`rv-conn-nv-diagram ${testResult?.ok ? 'is-connected' : ''}`}
+                aria-hidden="true"
+              >
+                <div className="rv-conn-nv-node">
+                  <span className="rv-conn-nv-node-icon">
+                    <IconRivetMark size={26} />
+                  </span>
+                  <span className="rv-conn-nv-node-label">Rivet</span>
+                </div>
+
+                <span className="rv-conn-nv-wire" />
+
+                {engineSpec.supportsNetwork && (sshEnabled || proxyEnabled) && (
+                  <>
+                    <div className="rv-conn-nv-node is-hop">
+                      <span className="rv-conn-nv-hop-badge mono">
+                        {sshEnabled && proxyEnabled ? 'SSH+代理' : sshEnabled ? 'SSH' : '代理'}
+                      </span>
+                    </div>
+                    <span className="rv-conn-nv-wire" />
+                  </>
+                )}
+
+                <div className="rv-conn-nv-node">
+                  <span className="rv-conn-nv-node-icon">
+                    <svg width="26" height="26" viewBox="0 0 28 28" fill="none">
+                      <ellipse cx="14" cy="7.2" rx="8.5" ry="3.2" stroke="currentColor" strokeWidth="1.5" />
+                      <path d="M5.5 7.2v13.6c0 1.77 3.8 3.2 8.5 3.2s8.5-1.43 8.5-3.2V7.2" stroke="currentColor" strokeWidth="1.5" />
+                      <path d="M5.5 11.8c0 1.7 3.8 3.1 8.5 3.1s8.5-1.4 8.5-3.1" stroke="currentColor" strokeWidth="1.3" />
+                      <path d="M5.5 16.4c0 1.7 3.8 3.1 8.5 3.1s8.5-1.4 8.5-3.1" stroke="currentColor" strokeWidth="1.3" />
+                    </svg>
+                  </span>
+                  <span className="rv-conn-nv-node-label">数据库</span>
+                </div>
+              </div>
+
               {uriNotice && (
                 <div className="rv-conn-notice">
                   <IconZap size={12} />
@@ -868,32 +1019,195 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
               )}
 
               {activeTab === 'general' && (
-                <div className="rv-conn-hform">
-                  {/* Connection Name */}
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-conn-name">
-                      连接名称
+                <div className="rv-conn-nv-form">
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-conn-name">
+                      连接名称:
                     </label>
-                    <div className="rv-hcontrol">
+                    <div className="rv-conn-nv-ctrl">
                       <input
                         id="rv-conn-name"
-                        className="rv-conn-input"
+                        className="rv-conn-nv-input"
                         placeholder={engineSpec.namePlaceholder}
                         value={name}
                         onChange={(e) => setName(e.target.value)}
+                        autoFocus
                       />
                     </div>
                   </div>
 
-                  {/* Group (Optional) */}
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-conn-group">
-                      所属分组
+                  <div className="rv-conn-nv-gap" />
+
+                  {engineSpec.supportsNetwork ? (
+                    <>
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-conn-host">
+                          主机:
+                        </label>
+                        <div className="rv-conn-nv-ctrl">
+                          <input
+                            id="rv-conn-host"
+                            className="rv-conn-nv-input"
+                            placeholder="localhost"
+                            value={host}
+                            onChange={(e) => setHost(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-conn-port">
+                          端口:
+                        </label>
+                        <div className="rv-conn-nv-ctrl">
+                          <input
+                            id="rv-conn-port"
+                            className="rv-conn-nv-input is-short"
+                            placeholder={engineSpec.defaultPort}
+                            value={port}
+                            onChange={(e) => setPort(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      {engine === 'postgres' && (
+                        <div className="rv-conn-nv-row">
+                          <label className="rv-conn-nv-label" htmlFor="rv-conn-database">
+                            初始数据库:
+                          </label>
+                          <div className="rv-conn-nv-ctrl">
+                            <input
+                              id="rv-conn-database"
+                              className="rv-conn-nv-input"
+                              list="rv-db-discovery-list"
+                              placeholder="postgres"
+                              value={database}
+                              onChange={(e) => setDatabase(e.target.value)}
+                            />
+                            <datalist id="rv-db-discovery-list">
+                              {discoveredDbs.map((db) => (
+                                <option key={db} value={db} />
+                              ))}
+                            </datalist>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-conn-user">
+                          用户名:
+                        </label>
+                        <div className="rv-conn-nv-ctrl">
+                          <input
+                            id="rv-conn-user"
+                            className="rv-conn-nv-input is-medium"
+                            placeholder={engineSpec.defaultUsername}
+                            value={username}
+                            onChange={(e) => setUsername(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-conn-pass">
+                          密码:
+                        </label>
+                        <div className="rv-conn-nv-ctrl">
+                          <div className="rv-conn-nv-pass-wrap is-medium">
+                            <input
+                              id="rv-conn-pass"
+                              className="rv-conn-nv-input"
+                              type={showPassword ? 'text' : 'password'}
+                              title="密码仅安全存储于系统 Keyring，不写入明文配置"
+                              placeholder={
+                                isEdit || isDuplicate ? '留空保留已保存密码' : ''
+                              }
+                              value={password}
+                              onChange={(e) => setPassword(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="rv-input-addon-btn"
+                              title={showPassword ? '隐藏密码' : '显示密码'}
+                              aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                              onClick={() => setShowPassword((s) => !s)}
+                            >
+                              {showPassword ? <IconEyeOff size={13} /> : <IconEye size={13} />}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="rv-conn-nv-row is-top-align">
+                        <span className="rv-conn-nv-label">类型:</span>
+                        <div className="rv-conn-nv-radio-stack" role="radiogroup" aria-label="SQLite 文件模式">
+                          <label className="rv-conn-nv-radio">
+                            <input
+                              type="radio"
+                              name="sqlite-file-mode"
+                              checked={sqliteFileMode === 'existing'}
+                              disabled={isDefaultSqliteEdit}
+                              onChange={() => setSqliteFileMode('existing')}
+                            />
+                            <span>现有的数据库文件</span>
+                          </label>
+                          <label className="rv-conn-nv-radio">
+                            <input
+                              type="radio"
+                              name="sqlite-file-mode"
+                              checked={sqliteFileMode === 'create'}
+                              disabled={isDefaultSqliteEdit}
+                              onChange={() => setSqliteFileMode('create')}
+                            />
+                            <span>新建 SQLite 3</span>
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-conn-database">
+                          数据库文件:
+                        </label>
+                        <div className="rv-conn-nv-ctrl is-split">
+                          <input
+                            id="rv-conn-database"
+                            className="rv-conn-nv-input"
+                            style={{ flex: 1 }}
+                            placeholder={engineSpec.databasePlaceholder}
+                            value={database}
+                            readOnly={isDefaultSqliteEdit}
+                            onChange={(e) => setDatabase(e.target.value)}
+                            required={engineSpec.databaseRequired}
+                          />
+                          <button
+                            type="button"
+                            className="rv-conn-nv-ellipsis-btn"
+                            title={sqliteFileMode === 'create' ? '选择新建文件路径' : '选择现有数据库文件'}
+                            aria-label="选择数据库文件"
+                            disabled={isDefaultSqliteEdit}
+                            onClick={() => void handlePickFile('sqliteDb', sqliteFileMode === 'create')}
+                          >
+                            ...
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {activeTab === 'advanced' && (
+                <div className="rv-conn-nv-form">
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-conn-group">
+                      所属分组:
                     </label>
-                    <div className="rv-hcontrol">
+                    <div className="rv-conn-nv-ctrl">
                       <input
                         id="rv-conn-group"
-                        className="rv-conn-input"
+                        className="rv-conn-nv-input"
                         list="rv-conn-group-options"
                         placeholder="可选，例如 核心业务 / 本地测试"
                         value={groupName}
@@ -907,10 +1221,9 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Environment Compact macOS Segmented Group */}
-                  <div className="rv-hrow">
-                    <span className="rv-hlabel">环境标签</span>
-                    <div className="rv-hcontrol">
+                  <div className="rv-conn-nv-row">
+                    <span className="rv-conn-nv-label">环境标签:</span>
+                    <div className="rv-conn-nv-ctrl">
                       <div className="rv-env-radio-group" role="radiogroup" aria-label="环境标签">
                         <div className="rv-env-seg-wrap">
                           {(['DEV', 'STAGING', 'PROD'] as const).map((env) => {
@@ -935,121 +1248,58 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                         {environment === 'PROD' && (
                           <span className="rv-conn-prod-hint">
                             <IconLock size={11} />
-                            <span>内核默认只读，写入需二次认证</span>
+                            <span>默认只读保护</span>
                           </span>
                         )}
                       </div>
                     </div>
                   </div>
 
-                  <div className="rv-conn-divider" />
-
-                  {/* Network Host + Port Row (aligned with Database + Discover trailing column) */}
-                  {engineSpec.supportsNetwork && (
-                    <div className="rv-hrow">
-                      <label className="rv-hlabel" htmlFor="rv-conn-host">
-                        主机
+                  {engine === 'mysql' && (
+                    <div className="rv-conn-nv-row">
+                      <label className="rv-conn-nv-label" htmlFor="rv-conn-database-adv">
+                        默认数据库:
                       </label>
-                      <div className="rv-hcontrol rv-hcontrol-trail">
+                      <div className="rv-conn-nv-ctrl is-split">
                         <input
-                          id="rv-conn-host"
-                          className="rv-conn-input mono"
-                          placeholder="127.0.0.1"
-                          value={host}
-                          onChange={(e) => setHost(e.target.value)}
+                          id="rv-conn-database-adv"
+                          className="rv-conn-nv-input"
+                          style={{ flex: 1 }}
+                          list="rv-db-discovery-list-adv"
+                          placeholder="留空连接整个实例"
+                          value={database}
+                          onChange={(e) => setDatabase(e.target.value)}
                         />
-                        <div className="rv-htrail-port">
-                          <label className="rv-hlabel-inline" htmlFor="rv-conn-port">
-                            端口
-                          </label>
-                          <input
-                            id="rv-conn-port"
-                            className="rv-conn-input mono"
-                            placeholder={engineSpec.defaultPort}
-                            value={port}
-                            onChange={(e) => setPort(e.target.value)}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Database Name or SQLite File Path */}
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-conn-database">
-                      {engineSpec.databaseLabel}
-                    </label>
-                    <div
-                      className={`rv-hcontrol ${
-                        engineSpec.supportsNetwork ? 'rv-hcontrol-trail' : 'rv-hcontrol-split'
-                      }`}
-                    >
-                      <input
-                        id="rv-conn-database"
-                        className="rv-conn-input mono"
-                        style={engineSpec.supportsNetwork ? undefined : { flex: 1 }}
-                        list={engineSpec.supportsNetwork ? 'rv-db-discovery-list' : undefined}
-                        placeholder={engineSpec.databasePlaceholder}
-                        value={database}
-                        readOnly={isDefaultSqliteEdit}
-                        onChange={(e) => setDatabase(e.target.value)}
-                        required={engineSpec.databaseRequired}
-                      />
-                      {engineSpec.supportsNetwork ? (
                         <button
                           type="button"
-                          className="rv-conn-btn rv-conn-btn-field rv-htrail-btn"
+                          className="rv-conn-nv-ellipsis-btn"
+                          title="测试并拉取数据库列表"
+                          aria-label="获取数据库列表"
                           disabled={testing || !host.trim()}
                           onClick={() => void handleTestConnection()}
-                          title="连接服务端并拉取数据库与 Schema 列表"
                         >
-                          <IconRefresh size={12} />
-                          <span>获取库/Schema</span>
+                          ...
                         </button>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className="rv-conn-btn rv-conn-btn-field"
-                            disabled={isDefaultSqliteEdit}
-                            onClick={() => void handlePickFile('sqliteDb', false)}
-                          >
-                            <IconFolder size={12} />
-                            <span>选择文件</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="rv-conn-btn rv-conn-btn-field"
-                            disabled={isDefaultSqliteEdit}
-                            onClick={() => void handlePickFile('sqliteDb', true)}
-                            title="通过系统对话框指定新文件路径"
-                          >
-                            <span>新建...</span>
-                          </button>
-                        </>
-                      )}
-                      {engineSpec.supportsNetwork && (
-                        <datalist id="rv-db-discovery-list">
+                        <datalist id="rv-db-discovery-list-adv">
                           {discoveredDbs.map((db) => (
                             <option key={db} value={db} />
                           ))}
                         </datalist>
-                      )}
+                      </div>
                     </div>
-                  </div>
+                  )}
 
-                  {/* PostgreSQL Default Schema */}
                   {engineSpec.supportsSchema && (
-                    <div className="rv-hrow">
-                      <label className="rv-hlabel" htmlFor="rv-conn-schema">
-                        默认 Schema
+                    <div className="rv-conn-nv-row">
+                      <label className="rv-conn-nv-label" htmlFor="rv-conn-schema">
+                        默认 Schema:
                       </label>
-                      <div className="rv-hcontrol">
+                      <div className="rv-conn-nv-ctrl">
                         <input
                           id="rv-conn-schema"
-                          className="rv-conn-input mono"
+                          className="rv-conn-nv-input"
                           list="rv-schema-discovery-list"
-                          placeholder="public（可选，PostgreSQL search_path）"
+                          placeholder="public"
                           value={defaultSchema}
                           onChange={(e) => setDefaultSchema(e.target.value)}
                         />
@@ -1062,401 +1312,348 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                     </div>
                   )}
 
-                  {/* Network Credentials */}
-                  {engineSpec.supportsNetwork && (
-                    <>
-                      <div className="rv-hrow">
-                        <label className="rv-hlabel" htmlFor="rv-conn-user">
-                          用户名
-                        </label>
-                        <div className="rv-hcontrol">
-                          <input
-                            id="rv-conn-user"
-                            className="rv-conn-input mono"
-                            placeholder={engineSpec.defaultUsername}
-                            value={username}
-                            onChange={(e) => setUsername(e.target.value)}
-                          />
-                        </div>
-                      </div>
+                  <div className="rv-conn-nv-check-row">
+                    <label className="rv-conn-nv-check">
+                      <input
+                        type="checkbox"
+                        checked={environment === 'PROD' ? true : readOnly}
+                        disabled={environment === 'PROD'}
+                        onChange={(e) => setReadOnly(e.target.checked)}
+                      />
+                      <span>启用只读安全模式</span>
+                    </label>
+                  </div>
 
-                      <div className="rv-hrow">
-                        <label className="rv-hlabel" htmlFor="rv-conn-pass">
-                          密码
-                        </label>
-                        <div className="rv-hcontrol rv-hcontrol-stack">
-                          <div className="rv-input-with-addon">
-                            <input
-                              id="rv-conn-pass"
-                              className="rv-conn-input mono"
-                              type={showPassword ? 'text' : 'password'}
-                              placeholder={
-                                isEdit || isDuplicate ? '留空保留原 Keyring 密码' : '••••••••'
-                              }
-                              value={password}
-                              onChange={(e) => setPassword(e.target.value)}
-                            />
-                            <button
-                              type="button"
-                              className="rv-input-addon-btn"
-                              title={showPassword ? '隐藏密码' : '显示密码'}
-                              aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                              onClick={() => setShowPassword((s) => !s)}
-                            >
-                              {showPassword ? <IconEyeOff size={14} /> : <IconEye size={14} />}
-                            </button>
-                          </div>
-                          <span className="rv-field-hint">
-                            仅安全存储于 OS Keyring，不写入明文配置
-                          </span>
-                        </div>
-                      </div>
-                    </>
-                  )}
-
-                  <div className="rv-conn-divider" />
-
-                  {/* Read-only & Favorite Options */}
-                  <div className="rv-hrow">
-                    <span className="rv-hlabel">连接选项</span>
-                    <div className="rv-hcontrol rv-hcontrol-checks">
-                      <label className="rv-inline-label">
-                        <input
-                          type="checkbox"
-                          checked={environment === 'PROD' ? true : readOnly}
-                          disabled={environment === 'PROD'}
-                          onChange={(e) => setReadOnly(e.target.checked)}
-                        />
-                        <span>启用只读安全模式</span>
-                      </label>
-                      <label className="rv-inline-label">
-                        <input
-                          type="checkbox"
-                          checked={favorite}
-                          onChange={(e) => setFavorite(e.target.checked)}
-                        />
-                        <IconStar size={12} filled={favorite} />
-                        <span>加入收藏</span>
-                      </label>
-                    </div>
+                  <div className="rv-conn-nv-check-row">
+                    <label className="rv-conn-nv-check">
+                      <input
+                        type="checkbox"
+                        checked={favorite}
+                        onChange={(e) => setFavorite(e.target.checked)}
+                      />
+                      <IconStar size={12} filled={favorite} />
+                      <span>加入收藏</span>
+                    </label>
                   </div>
                 </div>
               )}
 
-              {activeTab === 'tls' && engineSpec.supportsNetwork && (
-                <div className="rv-conn-hform">
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-tls-mode">
-                      TLS / SSL 模式
-                    </label>
-                    <div className="rv-hcontrol">
-                      <select
-                        id="rv-tls-mode"
-                        className="rv-conn-input"
-                        value={tlsMode}
-                        onChange={(e) => setTlsMode(e.target.value as TlsModeDto)}
-                      >
-                        <option value="disable">Disable（不启用 TLS）</option>
-                        <option value="prefer">Prefer（优先尝试 TLS）</option>
-                        <option value="require">Require（强制加密传输）</option>
-                        <option value="verifyCa">VerifyCa（校验 CA 根证书）</option>
-                        <option value="verifyFull">VerifyFull（校验 CA 与主机名）</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-tls-ca">
-                      CA 根证书
-                    </label>
-                    <div className="rv-hcontrol rv-hcontrol-file">
-                      <input
-                        id="rv-tls-ca"
-                        className="rv-conn-input mono"
-                        placeholder="PEM / CRT 文件路径（可选）"
-                        value={caCertPath}
-                        onChange={(e) => setCaCertPath(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="rv-conn-btn rv-conn-btn-field rv-hfile-btn"
-                        onClick={() => void handlePickFile('tlsCaCert')}
-                      >
-                        <IconFolder size={12} />
-                        <span>选择</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-tls-cert">
-                      客户端证书
-                    </label>
-                    <div className="rv-hcontrol rv-hcontrol-file">
-                      <input
-                        id="rv-tls-cert"
-                        className="rv-conn-input mono"
-                        placeholder="client-cert.pem（mTLS，可选）"
-                        value={clientCertPath}
-                        onChange={(e) => setClientCertPath(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="rv-conn-btn rv-conn-btn-field rv-hfile-btn"
-                        onClick={() => void handlePickFile('tlsClientCert')}
-                      >
-                        <IconFolder size={12} />
-                        <span>选择</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-tls-key">
-                      客户端私钥
-                    </label>
-                    <div className="rv-hcontrol rv-hcontrol-stack">
-                      <div className="rv-hcontrol-file">
+              {activeTab === 'tls' && engineSpec.supportsNetwork && (() => {
+                const sslOn = tlsMode !== 'disable';
+                return (
+                  <div className="rv-conn-nv-form">
+                    <div className="rv-conn-nv-check-row">
+                      <label className="rv-conn-nv-check">
                         <input
-                          id="rv-tls-key"
-                          className="rv-conn-input mono"
-                          placeholder={
-                            hasSavedTlsKeyRef
-                              ? '已导入 OS Keyring（留空保留）'
-                              : 'client-key.pem（mTLS，可选）'
+                          type="checkbox"
+                          checked={sslOn}
+                          onChange={(e) =>
+                            setTlsMode(e.target.checked ? 'require' : 'disable')
                           }
-                          value={clientKeyPath}
-                          onChange={(e) => setClientKeyPath(e.target.value)}
                         />
-                        <button
-                          type="button"
-                          className="rv-conn-btn rv-conn-btn-field rv-hfile-btn"
-                          onClick={() => void handlePickFile('tlsClientKey')}
-                        >
-                          <IconFolder size={12} />
-                          <span>选择</span>
-                        </button>
-                      </div>
-                      {hasSavedTlsKeyRef && (
-                        <span className="rv-field-hint ok">Keyring 已保存私钥引用</span>
-                      )}
-                      {clientKeyPath.trim() && (
-                        <label className="rv-inline-label" style={{ marginTop: 2 }}>
-                          <input
-                            type="checkbox"
-                            checked={importTlsKeyToKeyring}
-                            onChange={(e) => setImportTlsKeyToKeyring(e.target.checked)}
-                          />
-                          <span>保存时导入私钥至 OS Keyring（元数据库不留文件路径）</span>
-                        </label>
-                      )}
+                        <span>使用 SSL</span>
+                      </label>
                     </div>
+
+                    <fieldset className={`rv-conn-nv-fieldset ${!sslOn ? 'is-disabled' : ''}`}>
+                      <legend>验证</legend>
+
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-tls-mode">
+                          验证模式:
+                        </label>
+                        <div className="rv-conn-nv-ctrl">
+                          <select
+                            id="rv-tls-mode"
+                            className="rv-conn-nv-input is-medium"
+                            disabled={!sslOn}
+                            value={sslOn ? tlsMode : 'require'}
+                            onChange={(e) => setTlsMode(e.target.value as TlsModeDto)}
+                          >
+                            <option value="prefer">优先加密 (Prefer)</option>
+                            <option value="require">强制加密 (Require)</option>
+                            <option value="verifyCa">验证 CA 证书 (Verify CA)</option>
+                            <option value="verifyFull">完全验证主机名 (Verify Full)</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-tls-key">
+                          客户端密钥:
+                        </label>
+                        <div className="rv-conn-nv-ctrl is-split">
+                          <input
+                            id="rv-tls-key"
+                            className="rv-conn-nv-input"
+                            style={{ flex: 1 }}
+                            disabled={!sslOn}
+                            placeholder={hasSavedTlsKeyRef ? '已保存至系统 Keyring' : ''}
+                            value={clientKeyPath}
+                            onChange={(e) => setClientKeyPath(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="rv-conn-nv-ellipsis-btn"
+                            disabled={!sslOn}
+                            aria-label="选择客户端密钥"
+                            onClick={() => void handlePickFile('tlsClientKey')}
+                          >
+                            ...
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-tls-cert">
+                          客户端证书:
+                        </label>
+                        <div className="rv-conn-nv-ctrl is-split">
+                          <input
+                            id="rv-tls-cert"
+                            className="rv-conn-nv-input"
+                            style={{ flex: 1 }}
+                            disabled={!sslOn}
+                            value={clientCertPath}
+                            onChange={(e) => setClientCertPath(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="rv-conn-nv-ellipsis-btn"
+                            disabled={!sslOn}
+                            aria-label="选择客户端证书"
+                            onClick={() => void handlePickFile('tlsClientCert')}
+                          >
+                            ...
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-tls-ca">
+                          CA 证书:
+                        </label>
+                        <div className="rv-conn-nv-ctrl is-split">
+                          <input
+                            id="rv-tls-ca"
+                            className="rv-conn-nv-input"
+                            style={{ flex: 1 }}
+                            disabled={!sslOn}
+                            value={caCertPath}
+                            onChange={(e) => setCaCertPath(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="rv-conn-nv-ellipsis-btn"
+                            disabled={!sslOn}
+                            aria-label="选择 CA 证书"
+                            onClick={() => void handlePickFile('tlsCaCert')}
+                          >
+                            ...
+                          </button>
+                        </div>
+                      </div>
+
+                      {sslOn && clientKeyPath.trim() && (
+                        <div className="rv-conn-nv-row">
+                          <span className="rv-conn-nv-label" />
+                          <div className="rv-conn-nv-ctrl">
+                            <label className="rv-conn-nv-check">
+                              <input
+                                type="checkbox"
+                                checked={importTlsKeyToKeyring}
+                                onChange={(e) => setImportTlsKeyToKeyring(e.target.checked)}
+                              />
+                              <span>导入私钥至系统 Keyring</span>
+                            </label>
+                          </div>
+                        </div>
+                      )}
+                    </fieldset>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {activeTab === 'ssh' && engineSpec.supportsNetwork && (
-                <div className="rv-conn-hform">
-                  <div className="rv-hrow">
-                    <span className="rv-hlabel">SSH 隧道</span>
-                    <div className="rv-hcontrol">
-                      <label className="rv-inline-label">
-                        <input
-                          type="checkbox"
-                          checked={sshEnabled}
-                          onChange={(e) => setSshEnabled(e.target.checked)}
-                        />
-                        <span>启用 SSH Tunnel 隧道（使用系统 OpenSSH 客户端）</span>
-                      </label>
-                    </div>
+                <div className={`rv-conn-nv-form ${!sshEnabled ? 'has-disabled-fields' : ''}`}>
+                  <div className="rv-conn-nv-check-row">
+                    <label className="rv-conn-nv-check">
+                      <input
+                        type="checkbox"
+                        checked={sshEnabled}
+                        onChange={(e) => setSshEnabled(e.target.checked)}
+                      />
+                      <span>使用 SSH 隧道</span>
+                    </label>
                   </div>
 
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-ssh-host">
-                      跳板机
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-ssh-host">
+                      主机:
                     </label>
-                    <div className="rv-hcontrol rv-hcontrol-trail">
+                    <div className="rv-conn-nv-ctrl">
                       <input
                         id="rv-ssh-host"
-                        className="rv-conn-input mono"
+                        className="rv-conn-nv-input"
                         disabled={!sshEnabled}
-                        placeholder="bastion.example.com"
                         value={sshHost}
                         onChange={(e) => setSshHost(e.target.value)}
                       />
-                      <div className="rv-htrail-port">
-                        <label className="rv-hlabel-inline" htmlFor="rv-ssh-port">
-                          端口
-                        </label>
-                        <input
-                          id="rv-ssh-port"
-                          className="rv-conn-input mono"
-                          disabled={!sshEnabled}
-                          placeholder="22"
-                          value={sshPort}
-                          onChange={(e) => setSshPort(e.target.value)}
-                        />
-                      </div>
                     </div>
                   </div>
 
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-ssh-user">
-                      SSH 用户名
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-ssh-port">
+                      端口:
                     </label>
-                    <div className="rv-hcontrol">
+                    <div className="rv-conn-nv-ctrl">
+                      <input
+                        id="rv-ssh-port"
+                        className="rv-conn-nv-input is-short"
+                        disabled={!sshEnabled}
+                        value={sshPort}
+                        onChange={(e) => setSshPort(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-ssh-user">
+                      用户名:
+                    </label>
+                    <div className="rv-conn-nv-ctrl">
                       <input
                         id="rv-ssh-user"
-                        className="rv-conn-input mono"
+                        className="rv-conn-nv-input is-medium"
                         disabled={!sshEnabled}
-                        placeholder="ubuntu"
                         value={sshUsername}
                         onChange={(e) => setSshUsername(e.target.value)}
                       />
                     </div>
                   </div>
 
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-ssh-auth">
-                      认证方式
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-ssh-auth">
+                      验证方法:
                     </label>
-                    <div className="rv-hcontrol">
+                    <div className="rv-conn-nv-ctrl">
                       <select
                         id="rv-ssh-auth"
-                        className="rv-conn-input"
+                        className="rv-conn-nv-input is-medium"
                         disabled={!sshEnabled}
                         value={sshAuthMethod}
                         onChange={(e) => setSshAuthMethod(e.target.value as SshAuthMethodDto)}
                       >
-                        <option value="key_file">私钥文件 (Identity File)</option>
-                        <option value="keyring_pem">OS Keyring 私钥</option>
-                        <option value="user_pass">SSH 密码 (OS Keyring)</option>
+                        <option value="user_pass">密码</option>
+                        <option value="key_file">公钥 (私钥文件)</option>
+                        <option value="keyring_pem">Keyring 私钥</option>
                         <option value="agent">SSH Agent</option>
                       </select>
                     </div>
                   </div>
 
-                  {(sshAuthMethod === 'key_file' || sshAuthMethod === 'keyring_pem') && (
-                    <>
-                      <div className="rv-hrow">
-                        <label className="rv-hlabel" htmlFor="rv-ssh-keyfile">
-                          私钥路径
-                        </label>
-                        <div className="rv-hcontrol rv-hcontrol-stack">
-                          <div className="rv-hcontrol-file">
-                            <input
-                              id="rv-ssh-keyfile"
-                              className="rv-conn-input mono"
-                              disabled={!sshEnabled}
-                              placeholder={
-                                hasSavedSshKeyRef
-                                  ? '已导入 OS Keyring（留空保留）'
-                                  : '~/.ssh/id_ed25519'
-                              }
-                              value={sshKeyFilePath}
-                              onChange={(e) => setSshKeyFilePath(e.target.value)}
-                            />
-                            <button
-                              type="button"
-                              className="rv-conn-btn rv-conn-btn-field rv-hfile-btn"
-                              disabled={!sshEnabled}
-                              onClick={() => void handlePickFile('sshKeyFile')}
-                            >
-                              <IconFolder size={12} />
-                              <span>选择</span>
-                            </button>
-                          </div>
-                          {hasSavedSshKeyRef && (
-                            <span className="rv-field-hint ok">Keyring 已保存私钥引用</span>
-                          )}
-                          {sshKeyFilePath.trim() && (
-                            <label className="rv-inline-label" style={{ marginTop: 2 }}>
-                              <input
-                                type="checkbox"
-                                disabled={!sshEnabled}
-                                checked={importSshKeyToKeyring}
-                                onChange={(e) => setImportSshKeyToKeyring(e.target.checked)}
-                              />
-                              <span>将私钥内容安全导入 OS Keyring（不暴露给前端）</span>
-                            </label>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="rv-hrow">
-                        <label className="rv-hlabel" htmlFor="rv-ssh-passphrase">
-                          私钥口令
-                        </label>
-                        <div className="rv-hcontrol rv-hcontrol-stack">
-                          <input
-                            id="rv-ssh-passphrase"
-                            className="rv-conn-input mono"
-                            type="password"
-                            disabled={!sshEnabled}
-                            placeholder={
-                              hasSavedSshPassRef
-                                ? '留空保持已保存口令（仅存 OS Keyring）'
-                                : '无口令请留空（仅存 OS Keyring）'
-                            }
-                            value={sshPassphrase}
-                            onChange={(e) => setSshPassphrase(e.target.value)}
-                          />
-                          {hasSavedSshPassRef && (
-                            <span className="rv-field-hint ok">Keyring 已保存口令</span>
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  )}
-
                   {sshAuthMethod === 'user_pass' && (
-                    <div className="rv-hrow">
-                      <label className="rv-hlabel" htmlFor="rv-ssh-pass">
-                        SSH 密码
+                    <div className="rv-conn-nv-row">
+                      <label className="rv-conn-nv-label" htmlFor="rv-ssh-pass">
+                        密码:
                       </label>
-                      <div className="rv-hcontrol rv-hcontrol-stack">
+                      <div className="rv-conn-nv-ctrl">
                         <input
                           id="rv-ssh-pass"
-                          className="rv-conn-input mono"
+                          className="rv-conn-nv-input is-medium"
                           type="password"
                           disabled={!sshEnabled}
-                          placeholder={
-                            hasSavedSshSecretRef
-                              ? '留空保持已保存密码（仅存 OS Keyring）'
-                              : '••••••••（仅存 OS Keyring）'
-                          }
+                          placeholder={hasSavedSshSecretRef ? '留空保留已保存密码' : ''}
                           value={sshPassword}
                           onChange={(e) => setSshPassword(e.target.value)}
                         />
-                        {hasSavedSshSecretRef && (
-                          <span className="rv-field-hint ok">Keyring 已保存 SSH 密码</span>
-                        )}
                       </div>
                     </div>
                   )}
 
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-ssh-keepalive">
-                      Keepalive
+                  {(sshAuthMethod === 'key_file' || sshAuthMethod === 'keyring_pem') && (
+                    <>
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-ssh-keyfile">
+                          私钥:
+                        </label>
+                        <div className="rv-conn-nv-ctrl is-split">
+                          <input
+                            id="rv-ssh-keyfile"
+                            className="rv-conn-nv-input"
+                            style={{ flex: 1 }}
+                            disabled={!sshEnabled}
+                            placeholder={hasSavedSshKeyRef ? '已保存至系统 Keyring' : '~/.ssh/id_ed25519'}
+                            value={sshKeyFilePath}
+                            onChange={(e) => setSshKeyFilePath(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="rv-conn-nv-ellipsis-btn"
+                            disabled={!sshEnabled}
+                            aria-label="选择私钥文件"
+                            onClick={() => void handlePickFile('sshKeyFile')}
+                          >
+                            ...
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rv-conn-nv-row">
+                        <label className="rv-conn-nv-label" htmlFor="rv-ssh-passphrase">
+                          通行短语:
+                        </label>
+                        <div className="rv-conn-nv-ctrl">
+                          <input
+                            id="rv-ssh-passphrase"
+                            className="rv-conn-nv-input is-medium"
+                            type="password"
+                            disabled={!sshEnabled}
+                            placeholder={hasSavedSshPassRef ? '留空保留已保存口令' : ''}
+                            value={sshPassphrase}
+                            onChange={(e) => setSshPassphrase(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      {sshEnabled && sshKeyFilePath.trim() && (
+                        <div className="rv-conn-nv-row">
+                          <span className="rv-conn-nv-label" />
+                          <div className="rv-conn-nv-ctrl">
+                            <label className="rv-conn-nv-check">
+                              <input
+                                type="checkbox"
+                                checked={importSshKeyToKeyring}
+                                onChange={(e) => setImportSshKeyToKeyring(e.target.checked)}
+                              />
+                              <span>导入私钥至系统 Keyring</span>
+                            </label>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-ssh-keepalive">
+                      保持连接 (秒):
                     </label>
-                    <div className="rv-hcontrol rv-hcontrol-split">
+                    <div className="rv-conn-nv-ctrl is-split">
                       <input
                         id="rv-ssh-keepalive"
-                        className="rv-conn-input mono"
-                        style={{ width: 92 }}
+                        className="rv-conn-nv-input is-short"
                         disabled={!sshEnabled}
                         value={sshKeepaliveSecs}
                         onChange={(e) => setSshKeepaliveSecs(e.target.value)}
                       />
-                      <span className="rv-field-hint">秒</span>
-                      <label className="rv-inline-label" style={{ marginLeft: 14 }}>
+                      <label className="rv-conn-nv-check" style={{ marginLeft: 10 }}>
                         <input
                           type="checkbox"
                           disabled={!sshEnabled}
                           checked={sshStrictHostKey}
                           onChange={(e) => setSshStrictHostKey(e.target.checked)}
                         />
-                        <span>StrictHostKeyChecking</span>
+                        <span>校验主机密钥</span>
                       </label>
                     </div>
                   </div>
@@ -1464,29 +1661,26 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
               )}
 
               {activeTab === 'proxy' && engineSpec.supportsNetwork && (
-                <div className="rv-conn-hform">
-                  <div className="rv-hrow">
-                    <span className="rv-hlabel">网络代理</span>
-                    <div className="rv-hcontrol">
-                      <label className="rv-inline-label">
-                        <input
-                          type="checkbox"
-                          checked={proxyEnabled}
-                          onChange={(e) => setProxyEnabled(e.target.checked)}
-                        />
-                        <span>启用网络代理（支持 HTTP CONNECT / SOCKS5）</span>
-                      </label>
-                    </div>
+                <div className={`rv-conn-nv-form ${!proxyEnabled ? 'has-disabled-fields' : ''}`}>
+                  <div className="rv-conn-nv-check-row">
+                    <label className="rv-conn-nv-check">
+                      <input
+                        type="checkbox"
+                        checked={proxyEnabled}
+                        onChange={(e) => setProxyEnabled(e.target.checked)}
+                      />
+                      <span>使用网络代理</span>
+                    </label>
                   </div>
 
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-proxy-kind">
-                      代理协议
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-proxy-kind">
+                      代理类型:
                     </label>
-                    <div className="rv-hcontrol">
+                    <div className="rv-conn-nv-ctrl">
                       <select
                         id="rv-proxy-kind"
-                        className="rv-conn-input"
+                        className="rv-conn-nv-input is-medium"
                         disabled={!proxyEnabled}
                         value={proxyKind}
                         onChange={(e) => {
@@ -1502,72 +1696,67 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                     </div>
                   </div>
 
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-proxy-host">
-                      代理主机
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-proxy-host">
+                      主机:
                     </label>
-                    <div className="rv-hcontrol rv-hcontrol-trail">
+                    <div className="rv-conn-nv-ctrl">
                       <input
                         id="rv-proxy-host"
-                        className="rv-conn-input mono"
+                        className="rv-conn-nv-input"
                         disabled={!proxyEnabled}
                         placeholder="127.0.0.1"
                         value={proxyHost}
                         onChange={(e) => setProxyHost(e.target.value)}
                       />
-                      <div className="rv-htrail-port">
-                        <label className="rv-hlabel-inline" htmlFor="rv-proxy-port">
-                          端口
-                        </label>
-                        <input
-                          id="rv-proxy-port"
-                          className="rv-conn-input mono"
-                          disabled={!proxyEnabled}
-                          placeholder={proxyKind === 'http' ? '8080' : '1080'}
-                          value={proxyPort}
-                          onChange={(e) => setProxyPort(e.target.value)}
-                        />
-                      </div>
                     </div>
                   </div>
 
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-proxy-user">
-                      代理用户名
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-proxy-port">
+                      端口:
                     </label>
-                    <div className="rv-hcontrol">
+                    <div className="rv-conn-nv-ctrl">
+                      <input
+                        id="rv-proxy-port"
+                        className="rv-conn-nv-input is-short"
+                        disabled={!proxyEnabled}
+                        placeholder={proxyKind === 'http' ? '8080' : '1080'}
+                        value={proxyPort}
+                        onChange={(e) => setProxyPort(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-proxy-user">
+                      用户名:
+                    </label>
+                    <div className="rv-conn-nv-ctrl">
                       <input
                         id="rv-proxy-user"
-                        className="rv-conn-input mono"
+                        className="rv-conn-nv-input is-medium"
                         disabled={!proxyEnabled}
-                        placeholder="可选"
                         value={proxyUsername}
                         onChange={(e) => setProxyUsername(e.target.value)}
                       />
                     </div>
                   </div>
 
-                  <div className="rv-hrow">
-                    <label className="rv-hlabel" htmlFor="rv-proxy-pass">
-                      代理密码
+                  <div className="rv-conn-nv-row">
+                    <label className="rv-conn-nv-label" htmlFor="rv-proxy-pass">
+                      密码:
                     </label>
-                    <div className="rv-hcontrol rv-hcontrol-stack">
+                    <div className="rv-conn-nv-ctrl">
                       <input
                         id="rv-proxy-pass"
-                        className="rv-conn-input mono"
+                        className="rv-conn-nv-input is-medium"
                         type="password"
                         disabled={!proxyEnabled}
-                        placeholder={
-                          hasSavedProxyAuthRef
-                            ? '留空保持已保存密码（仅存 OS Keyring）'
-                            : '••••••••（仅存 OS Keyring）'
-                        }
+                        placeholder={hasSavedProxyAuthRef ? '留空保留已保存密码' : ''}
                         value={proxyPassword}
                         onChange={(e) => setProxyPassword(e.target.value)}
                       />
-                      {hasSavedProxyAuthRef && (
-                        <span className="rv-field-hint ok">Keyring 已保存代理密码</span>
-                      )}
                     </div>
                   </div>
                 </div>
@@ -1621,12 +1810,13 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
               {error && <div className="rv-conn-inline-error mono">{error}</div>}
             </div>
 
-            {/* Step 2 Footer with Inline Test Feedback */}
-            <div className="rv-conn-footer">
+            {/* Step 2 Footer (1:1 Navicat Layout: [测试连接] [URI...] ... [上一步] [确定] [取消]) */}
+            <div className="rv-conn-footer is-picker-footer">
               <div className="rv-conn-footer-left">
                 <button
                   type="button"
-                  className="rv-conn-btn"
+                  className="rv-conn-nv-btn"
+                  style={{ minWidth: 82 }}
                   disabled={
                     testing ||
                     submitting ||
@@ -1634,19 +1824,30 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                   }
                   onClick={() => void handleTestConnection()}
                 >
-                  <IconRefresh size={12} className={testing ? 'rv-spin' : undefined} />
+                  {testing && <IconRefresh size={11} className="rv-spin" />}
                   <span>{testing ? '测试中...' : '测试连接'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`rv-conn-nv-btn ${step2UriOpen ? 'is-active' : ''}`}
+                  style={{ minWidth: 64 }}
+                  onClick={() => {
+                    setStep2UriOpen((open) => !open);
+                    setUriNotice(null);
+                  }}
+                  title="查看、复制或粘贴连接 URI"
+                >
+                  URI...
                 </button>
 
                 {/* Inline Test Status */}
                 <div className="rv-conn-test-status" role="status" aria-live="polite">
-                  {testing && <span className="rv-conn-status-muted">正在检测连通性...</span>}
                   {!testing && testResult?.ok && (
                     <span className="rv-conn-status-ok">
                       <IconCheck size={12} />
                       <span className="rv-truncate">
-                        已连接 · {testResult.latencyMs}ms
-                        {testResult.serverVersion ? ` (${testResult.serverVersion})` : ''}
+                        成功 · {testResult.latencyMs}ms
                       </span>
                       {hasDiagExtra && (
                         <button
@@ -1690,7 +1891,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                 {canChangeEngine && !isEdit && (
                   <button
                     type="button"
-                    className="rv-conn-btn"
+                    className="rv-conn-nv-btn"
                     onClick={() => {
                       setStep2UriOpen(false);
                       setError(null);
@@ -1700,22 +1901,15 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                     上一步
                   </button>
                 )}
-                <button type="button" className="rv-conn-btn" onClick={onClose}>
-                  取消
-                </button>
                 <button
                   type="submit"
-                  className="rv-conn-btn rv-conn-btn-primary"
+                  className="rv-conn-nv-btn is-next-btn"
                   disabled={submitting}
                 >
-                  <IconPlug size={12} />
-                  <span>
-                    {submitting
-                      ? '校验保存中...'
-                      : isEdit
-                        ? '保存修改'
-                        : '好'}
-                  </span>
+                  {submitting ? '保存中...' : '确定'}
+                </button>
+                <button type="button" className="rv-conn-nv-btn" onClick={onClose}>
+                  取消
                 </button>
               </div>
             </div>

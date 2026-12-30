@@ -78,7 +78,7 @@ fn default_editor_font_size() -> u8 {
 }
 
 fn default_editor_line_height() -> f32 {
-    1.65
+    1.55
 }
 
 fn default_editor_tab_size() -> u8 {

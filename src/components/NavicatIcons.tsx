@@ -207,69 +207,248 @@ export const NvIconObjects: React.FC<NvIconProps> = ({ size = 14, className }) =
   </svg>
 );
 
-/* Mini Tree / List Duotone Icons (15px crisp Navicat explorer look) */
+/* Mini Tree / List Icons (Authentic Navicat 17 Soft 3D / Harmonious Blue-Green-Gray Palette) */
+export const NvMiniPlug: React.FC<NvIconProps> = ({ size = 14, className }) => (
+  <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
+    <path d="M12.2 3.2 14.8 5.8M10.4 5l2.6 2.6" stroke="#64748B" strokeWidth="1.45" strokeLinecap="round" />
+    <path
+      d="M8.6 5.2 12.8 9.4l-2.1 2.1a3 3 0 0 1-4.24 0l-.1-.1a3 3 0 0 1 0-4.24L8.6 5.2Z"
+      fill="#94A3B8"
+      stroke="#64748B"
+      strokeWidth="1.15"
+      strokeLinejoin="round"
+    />
+    <path d="M6.4 11.6 3.4 14.6" stroke="#64748B" strokeWidth="1.5" strokeLinecap="round" />
+  </svg>
+);
+
+export const NvMiniConn: React.FC<
+  NvIconProps & { engine?: 'mysql' | 'postgres' | 'sqlite'; connected?: boolean; prod?: boolean }
+> = ({ size = 15, className, engine = 'mysql', connected = true, prod = false }) => {
+  const bg = !connected
+    ? '#94A3B8'
+    : prod
+      ? '#E59516'
+      : engine === 'postgres'
+        ? '#3C8AF7'
+        : engine === 'sqlite'
+          ? '#5BD6C8'
+          : '#2FC841';
+
+  return (
+    <svg width={size} height={size} viewBox="0 0 48 48" fill="none" className={className} aria-hidden="true">
+      <rect x="3" y="3" width="42" height="42" rx="7" fill={bg} />
+      {engine === 'mysql' ? (
+        <>
+          <path
+            d="M10.2 9.8c2.2-.8 5.2-.1 7.6 1.5 1.8.3 3.7 1.1 5.4 2.5 4.4 3.6 7.4 9.2 9.3 15.2 2.4.7 4.7 2.2 6.4 4.2-1.8.6-3.7.7-5.5.4 2 2 3.9 4.3 5.2 6.8-3.5-.1-7.4-1.3-11.2-3.4-4-2.2-7.3-5.2-9.5-8.4-.4 1.9-1.1 3.7-2.2 5.1-1.7-1.6-2.4-4.2-1.8-7.4.3-1.6.9-3.1 1.6-4.5-1.1-2.9-2.3-5.6-4-7.8-1-1.2-2.2-2.4-2.4-3.3-.2-.5.3-.7 1.1-.9Z"
+            fill="#FFFFFF"
+          />
+          <circle cx="17.5" cy="15.8" r="1.8" fill={bg} />
+        </>
+      ) : engine === 'postgres' ? (
+        /* Classic PostgreSQL Slonik Elephant Head Silhouette */
+        <g transform="translate(8, 7.5) scale(0.074)">
+          <path
+            d="M312.8 47.6c-27.7-8.4-58.2-4.6-83.4 9.7-21.5-10.3-47.5-15.4-73.3-11.9-37.3 5-66.6 28.4-76.2 63.4-10.9 39.8-2.2 91.6 18.6 135.7 13.7 29.1 33.4 55.6 56.1 69.2 10.6 6.3 24.4 9.2 35.8 5.2 2.2 25.3-5.2 52.8-20.1 72.1-6.5 8.4-5.2 17.5 3.4 22.8 14.3 8.8 38.6 5.9 56.1-8.7 18.8-15.7 31.1-42.6 35.2-74.9 10.5 1.8 21.8 2.2 33.1 1.2 10.8 29.3 27.6 54.4 48.2 66.8 12.1 7.3 26.8 7.5 35.9.5 6.4-4.9 7.8-13.9 2.7-21.2-11.2-16-19.3-37.7-21.6-60.4 23.1-13.9 43.3-41.1 55.7-74.2 17.7-47.4 22.3-98.3 8.8-137.4-11.7-33.9-37.4-50.6-65-57.9Z"
+            fill="#FFFFFF"
+          />
+          <path
+            d="M174 114c-31 19-46 66-31 122 10 38 30 69 52 84"
+            stroke={bg}
+            strokeWidth="22"
+            strokeLinecap="round"
+            fill="none"
+          />
+          <path
+            d="M322 118c26 19 37 60 22 111-8 28-23 55-42 74"
+            stroke={bg}
+            strokeWidth="22"
+            strokeLinecap="round"
+            fill="none"
+          />
+          <path
+            d="M276 194c9 48 6 104-14 148"
+            stroke={bg}
+            strokeWidth="22"
+            strokeLinecap="round"
+            fill="none"
+          />
+          <circle cx="294" cy="158" r="19" fill={bg} />
+        </g>
+      ) : (
+        <>
+          <path
+            d="M34.2 8.2c-4.2.5-8.5 3.2-11.8 7.5-3.6 4.6-6.2 10.6-7.2 17.4l-.8 6.4c-.1 1.1-.1 2.2 0 3.2l2.7.5c.3-2.5.8-5.1 1.5-7.6 3.9-.3 7.8-2.3 10.9-5.8-1.8.2-3.5.1-5-.3 2.7-1.6 5.2-4 7-7-1.5.2-3 .1-4.3-.2 3.3-2.6 5.7-6.1 7-10.2.5-1.5.7-2.8.8-3.7l-.8-.2Z"
+            fill="#FFFFFF"
+          />
+          <path
+            d="M31.6 12.2c-6.2 6.6-11.4 15.5-14.6 27.6"
+            stroke={bg}
+            strokeWidth="2.2"
+            strokeLinecap="round"
+          />
+        </>
+      )}
+    </svg>
+  );
+};
+
 export const NvMiniDb: React.FC<NvIconProps & { connected?: boolean; prod?: boolean }> = ({
   size = 15,
   className,
   connected = true,
   prod = false,
 }) => {
-  const fill = !connected
-    ? 'var(--nv-duotone-neutral-fill)'
-    : prod
-      ? 'var(--nv-duotone-fn-fill)'
-      : 'var(--nv-duotone-conn-fill)';
-  const top = !connected
-    ? 'var(--bg-elevated)'
-    : prod
-      ? 'var(--nv-duotone-saved-fill)'
-      : 'var(--nv-duotone-conn-top)';
-  const stroke = !connected
-    ? 'var(--text-muted)'
-    : prod
-      ? 'var(--warn)'
-      : 'var(--nv-duotone-conn-stroke)';
+  const uid = `nvdb-${connected ? 'on' : 'off'}-${prod ? 'p' : 'd'}`;
+  const bodyTop = !connected ? '#A9B2BE' : prod ? '#FBBF24' : '#34D399';
+  const bodyBot = !connected ? '#6E7785' : prod ? '#D97706' : '#059669';
+  const capFill = !connected ? '#C4CBD6' : prod ? '#FDE68A' : '#6EE7B7';
+  const ring = !connected ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.42)';
 
   return (
     <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
-      <path d="M3 4.8C3 3.53 5.69 2.5 9 2.5s6 1.03 6 2.3v8.4c0 1.27-2.69 2.3-6 2.3s-6-1.03-6-2.3V4.8Z" fill={fill} stroke={stroke} strokeWidth="1.35" />
-      <ellipse cx="9" cy="4.8" rx="6" ry="2.1" fill={top} stroke={stroke} strokeWidth="1.35" />
-      <path d="M3 9.2c0 1.15 2.69 2.1 6 2.1s6-.95 6-2.1" stroke={stroke} strokeWidth="1.2" />
+      <defs>
+        <linearGradient id={uid} x1="3" y1="3" x2="15" y2="15" gradientUnits="userSpaceOnUse">
+          <stop stopColor={bodyTop} />
+          <stop offset="1" stopColor={bodyBot} />
+        </linearGradient>
+      </defs>
+      <path
+        d="M3.2 4.9C3.2 3.7 5.8 2.7 9 2.7s5.8 1 5.8 2.2v8.2c0 1.2-2.6 2.2-5.8 2.2s-5.8-1-5.8-2.2V4.9Z"
+        fill={`url(#${uid})`}
+      />
+      <ellipse cx="9" cy="4.9" rx="5.8" ry="2.05" fill={capFill} />
+      <path d="M3.3 8.9c0 1.05 2.55 1.9 5.7 1.9s5.7-.85 5.7-1.9" stroke={ring} strokeWidth="1.05" />
+      <path d="M3.3 11.7c0 1.05 2.55 1.9 5.7 1.9s5.7-.85 5.7-1.9" stroke={ring} strokeWidth="0.95" strokeOpacity="0.65" />
     </svg>
   );
 };
 
 export const NvMiniTable: React.FC<NvIconProps> = ({ size = 15, className }) => (
   <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
-    <rect x="2.2" y="2.8" width="13.6" height="12.4" rx="1.8" fill="var(--nv-duotone-table-fill)" stroke="var(--nv-duotone-table-stroke)" strokeWidth="1.3" />
-    <path d="M2.8 4.4A1.2 1.2 0 0 1 4 3.2h10a1.2 1.2 0 0 1 1.2 1.2V6.6H2.8V4.4Z" fill="var(--nv-duotone-table-header)" />
-    <path d="M2.5 6.6h13M2.5 10.8h13M6.8 6.6v8.2M11.3 6.6v8.2" stroke="var(--nv-duotone-table-stroke)" strokeWidth="1.1" strokeOpacity="0.7" />
+    <defs>
+      <linearGradient id="nvt-head" x1="2" y1="2.5" x2="16" y2="6.5" gradientUnits="userSpaceOnUse">
+        <stop stopColor="#3B9DF8" />
+        <stop offset="1" stopColor="#1E7AE0" />
+      </linearGradient>
+      <linearGradient id="nvt-body" x1="2" y1="6" x2="16" y2="15.5" gradientUnits="userSpaceOnUse">
+        <stop stopColor="#E0F2FE" />
+        <stop offset="1" stopColor="#BAE6FD" />
+      </linearGradient>
+    </defs>
+    <rect x="2.2" y="2.6" width="13.6" height="12.8" rx="2.1" fill="url(#nvt-body)" stroke="#60A5FA" strokeWidth="0.9" />
+    <path d="M2.2 4.7c0-1.16.94-2.1 2.1-2.1h9.4c1.16 0 2.1.94 2.1 2.1v1.8H2.2V4.7Z" fill="url(#nvt-head)" />
+    <path d="M2.6 9.5h12.8M2.6 12.4h12.8M6.8 6.5v8.5M11.2 6.5v8.5" stroke="#FFFFFF" strokeWidth="1" strokeOpacity="0.88" />
   </svg>
 );
 
 export const NvMiniView: React.FC<NvIconProps> = ({ size = 15, className }) => (
   <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
-    <rect x="2.2" y="2.8" width="13.6" height="12.4" rx="1.8" fill="var(--nv-duotone-view-fill)" stroke="var(--nv-duotone-view-stroke)" strokeWidth="1.3" />
-    <path d="M2.8 4.4A1.2 1.2 0 0 1 4 3.2h10a1.2 1.2 0 0 1 1.2 1.2V6H2.8V4.4Z" fill="var(--nv-duotone-view-header)" />
-    <path d="M5.2 10.6c1-1.5 2.2-2.2 3.8-2.2s2.8.7 3.8 2.2c-1 1.5-2.2 2.2-3.8 2.2s-2.8-.7-3.8-2.2Z" fill="var(--bg-surface)" stroke="var(--nv-duotone-view-stroke)" strokeWidth="1.15" />
-    <circle cx="9" cy="10.6" r="1.25" fill="var(--nv-duotone-view-header)" />
+    <defs>
+      <linearGradient id="nvv-body" x1="2" y1="3" x2="16" y2="15" gradientUnits="userSpaceOnUse">
+        <stop stopColor="#7DD3FC" />
+        <stop offset="1" stopColor="#38BDF8" />
+      </linearGradient>
+    </defs>
+    <rect x="2.2" y="3.2" width="13.6" height="10.4" rx="2.2" fill="url(#nvv-body)" />
+    <path d="M2.2 5.4c0-1.2.98-2.2 2.2-2.2h9.2c1.22 0 2.2 1 2.2 2.2v1H2.2v-1Z" fill="#0284C7" />
+    <circle cx="6.6" cy="12.6" r="2.5" fill="#E0F2FE" stroke="#0284C7" strokeWidth="1.25" />
+    <circle cx="11.4" cy="12.6" r="2.5" fill="#E0F2FE" stroke="#0284C7" strokeWidth="1.25" />
+    <circle cx="6.6" cy="12.6" r="0.95" fill="#0369A1" />
+    <circle cx="11.4" cy="12.6" r="0.95" fill="#0369A1" />
+  </svg>
+);
+
+export const NvMiniColumn: React.FC<NvIconProps> = ({ size = 15, className }) => (
+  <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
+    <defs>
+      <linearGradient id="nvcol-mid" x1="7" y1="2.5" x2="11" y2="15.5" gradientUnits="userSpaceOnUse">
+        <stop stopColor="#60B2FA" />
+        <stop offset="1" stopColor="#2580E6" />
+      </linearGradient>
+    </defs>
+    <rect x="2.4" y="2.6" width="13.2" height="12.8" rx="1.6" fill="#E2E8F0" />
+    <rect x="6.7" y="2.6" width="4.6" height="12.8" fill="url(#nvcol-mid)" />
+    <path d="M2.4 6.2h13.2M2.4 9.5h13.2M2.4 12.6h13.2M6.7 2.6v12.8M11.3 2.6v12.8" stroke="#FFFFFF" strokeWidth="0.9" strokeOpacity="0.82" />
+  </svg>
+);
+
+export const NvMiniPrimaryKey: React.FC<NvIconProps> = ({ size = 15, className }) => (
+  <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
+    <defs>
+      <linearGradient id="nvpk-gold" x1="3" y1="3" x2="15" y2="15" gradientUnits="userSpaceOnUse">
+        <stop stopColor="#FBBF24" />
+        <stop offset="1" stopColor="#D97706" />
+      </linearGradient>
+    </defs>
+    <circle cx="11.6" cy="6.4" r="3.4" fill="url(#nvpk-gold)" stroke="#B45309" strokeWidth="0.9" />
+    <circle cx="12.3" cy="5.7" r="1.15" fill="#FEF3C7" />
+    <path d="M9.1 8.9 3.6 14.4M5.4 12.6l1.7 1.7M7.1 10.9l1.5 1.5" stroke="#D97706" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 
 export const NvMiniIndex: React.FC<NvIconProps> = ({ size = 15, className }) => (
   <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
-    <circle cx="6.2" cy="11.6" r="3.2" fill="var(--nv-duotone-saved-fill)" stroke="var(--nv-duotone-saved-stroke)" strokeWidth="1.35" />
-    <path d="M8.7 9.2 14.8 3.2M12.5 5.5l2.2 2.2M14.2 3.8l1.6 1.6" stroke="var(--nv-duotone-saved-stroke)" strokeWidth="1.45" strokeLinecap="round" />
+    <text
+      x="9"
+      y="12.4"
+      textAnchor="middle"
+      fill="#1E88E5"
+      fontSize="8.8"
+      fontWeight="700"
+      fontFamily="system-ui, -apple-system, 'Segoe UI', sans-serif"
+      letterSpacing="-0.4"
+    >
+      A-Z
+    </text>
+  </svg>
+);
+
+export const NvMiniForeignKey: React.FC<NvIconProps> = ({ size = 15, className }) => (
+  <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M7.6 10.4 10.4 7.6M6.2 8.2 4.4 10a2.55 2.55 0 0 0 3.6 3.6l1.8-1.8M11.8 9.8l1.8-1.8a2.55 2.55 0 0 0-3.6-3.6L8.2 6.2"
+      stroke="#0284C7"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+export const NvMiniCheck: React.FC<NvIconProps> = ({ size = 15, className }) => (
+  <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
+    <defs>
+      <linearGradient id="nvchk-bg" x1="3" y1="3" x2="15" y2="15" gradientUnits="userSpaceOnUse">
+        <stop stopColor="#DBEAFE" />
+        <stop offset="1" stopColor="#93C5FD" />
+      </linearGradient>
+    </defs>
+    <circle cx="9" cy="9" r="6.4" fill="url(#nvchk-bg)" stroke="#60A5FA" strokeWidth="0.9" />
+    <path
+      d="M6.1 9.2 8.1 11.2 12.1 6.8"
+      stroke="#1D70D8"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
   </svg>
 );
 
 export const NvMiniTrigger: React.FC<NvIconProps> = ({ size = 15, className }) => (
   <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
+    <defs>
+      <linearGradient id="nvtrg-amber" x1="5" y1="2" x2="13" y2="16" gradientUnits="userSpaceOnUse">
+        <stop stopColor="#FBBF24" />
+        <stop offset="1" stopColor="#EA8C00" />
+      </linearGradient>
+    </defs>
     <path
-      d="M10.2 2.2 3.8 10h4.6l-.8 5.8L14.2 8H9.6l.6-5.8Z"
-      fill="var(--nv-duotone-fn-fill)"
-      stroke="var(--nv-duotone-fn-stroke)"
-      strokeWidth="1.35"
+      d="M10.4 2.1 4.2 9.8h4.2l-.9 6.1 6.3-7.7H9.6l.8-6.1Z"
+      fill="url(#nvtrg-amber)"
+      stroke="#D97706"
+      strokeWidth="0.9"
       strokeLinejoin="round"
     />
   </svg>
@@ -277,106 +456,118 @@ export const NvMiniTrigger: React.FC<NvIconProps> = ({ size = 15, className }) =
 
 export const NvMiniFunction: React.FC<NvIconProps> = ({ size = 15, className }) => (
   <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
-    <rect x="2.4" y="2.6" width="13.2" height="12.8" rx="2.8" fill="var(--nv-duotone-fn-fill)" stroke="var(--nv-duotone-fn-stroke)" strokeWidth="1.3" />
-    <path d="M7.9 6.2c-.6 0-1 .35-1.1 1l-.55 5.2M5.4 8.9h2.5M10 8.5l2.7 3.6M12.7 8.5l-2.7 3.6" stroke="var(--nv-duotone-fn-stroke)" strokeWidth="1.35" strokeLinecap="round" />
+    <path
+      d="M9.6 3.5c-1.15 0-1.75.62-1.95 1.85l-1.05 7.4c-.16 1.05-.68 1.65-1.65 1.65"
+      stroke="#1D8FE1"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+    />
+    <path d="M5.2 7.8h4.1" stroke="#1D8FE1" strokeWidth="1.55" strokeLinecap="round" />
+    <path d="M10.2 8.4l3.5 4.8M13.7 8.4l-3.5 4.8" stroke="#1D8FE1" strokeWidth="1.6" strokeLinecap="round" />
   </svg>
 );
 
 export const NvMiniQuery: React.FC<NvIconProps> = ({ size = 15, className }) => (
   <svg width={size} height={size} viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
-    <path d="M4 2.5h7l3 3v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1Z" fill="var(--nv-duotone-query-fill)" stroke="var(--nv-duotone-query-stroke)" strokeWidth="1.3" strokeLinejoin="round" />
-    <path d="M11 2.5V5.5h3M5.8 8.5h6.2M5.8 11.4h4.2" stroke="var(--nv-duotone-query-stroke)" strokeWidth="1.25" strokeLinecap="round" />
+    <rect x="6.2" y="2.6" width="8.6" height="8.2" rx="1.6" fill="#FDBA74" stroke="#EA580C" strokeWidth="0.95" />
+    <path d="M6.2 4.2c0-.88.72-1.6 1.6-1.6h5.4c.88 0 1.6.72 1.6 1.6v1H6.2v-1Z" fill="#EA580C" />
+    <rect x="3.2" y="7.2" width="8.8" height="8.2" rx="1.6" fill="#BAE6FD" stroke="#2563EB" strokeWidth="0.95" />
+    <path d="M3.2 8.8c0-.88.72-1.6 1.6-1.6h5.6c.88 0 1.6.72 1.6 1.6v1H3.2v-1Z" fill="#2563EB" />
   </svg>
 );
 
 /* ============================================================================
- * Rich Brand Database Emblems for Navicat 17 New Connection Dialog
+ * Authentic Navicat 17 Brand Database Emblems
+ * - MySQL: Flat #2FC841 green tile + diagonal leaping white dolphin (top-left snout -> bottom-right flukes)
+ * - PostgreSQL: Flat #3C8AF7 royal blue tile + filled white Slonik elephant head with crisp inner blue contours
+ * - SQLite: Flat #5BD6C8 turquoise tile + tall white notched feather quill reaching the bottom edge
  * ============================================================================ */
 
 export const NvBrandPostgres: React.FC<NvIconProps> = ({ size = 44, className }) => (
   <svg width={size} height={size} viewBox="0 0 48 48" fill="none" className={className} aria-hidden="true">
-    <rect x="3" y="3" width="42" height="42" rx="11" fill="url(#nv-pg-bg)" />
-    <rect x="3.5" y="3.5" width="41" height="41" rx="10.5" stroke="rgba(255,255,255,0.28)" />
+    <rect x="3" y="3" width="42" height="42" rx="6" fill="#3C8AF7" />
+    {/* Navicat Iconic White Slonik Elephant Head (Asymmetric Left Ear + Curved Trunk + Right Ear + Tusks) */}
     <path
-      d="M16.5 29.2c-3.8-.5-6.5-3.6-6.5-8.2 0-5.4 3.7-9.6 9.3-9.6 1.9 0 3.5.5 4.7 1.5 1.3-1 2.9-1.5 4.7-1.5 5.6 0 9.3 4.2 9.3 9.6 0 4.7-2.6 8.3-6.1 9"
-      stroke="#FFFFFF"
-      strokeWidth="2.4"
+      d="M19.8 8.6c2.7-.6 5.6-.4 8.2.9 2.4-1.3 5.2-1.6 7.7-.6 3.1 1.2 4.6 4.7 3.7 9.1-.8 3.8-2.6 7.7-4.8 10.6-.8 1.1-1.7 2-2.6 2.7-.1 2.5-.6 5-1.7 7-.8 1.5-2.1 2.4-3.4 2.1-1.4-.3-2.1-1.8-1.7-3.8.3-1.4.8-2.9 1.3-4.3-1.5.3-3 .4-4.5.1-.8 3-2.1 5.6-4.1 7.2-1.5 1.2-3.4 1.4-4.7.5-.7-.5-.7-1.4.1-2 1.5-1.1 2.5-3.1 2.8-5.7-2.6-.9-5-3.5-6.6-7.2-1.8-4.2-2.2-9.2-.7-12.5 1.4-3.1 4.4-4.5 7.7-4.2 1.1.1 2.2.4 3.3.9.2-.4.1-.6 0-.8Z"
+      fill="#FFFFFF"
+    />
+    {/* Crisp Blue Interior Slonik Linework */}
+    <path
+      d="M17.4 13.8c-3.1 2.1-4.1 7.2-2.4 12.6.9 2.8 2.4 5 4.2 6.2"
+      stroke="#3C8AF7"
+      strokeWidth="1.65"
       strokeLinecap="round"
-      strokeLinejoin="round"
     />
     <path
-      d="M19.8 21.8c0 4.9-.4 10 2.7 12.6 1.9 1.5 4.3 1.8 5.8.5 1.2-1 1.4-2.9 1.4-5.2v-7.9"
-      stroke="#FFFFFF"
-      strokeWidth="2.4"
+      d="M32.4 13.4c2.6 1.8 3.4 5.8 1.9 10.4-.8 2.3-2.1 4.4-3.6 5.9"
+      stroke="#3C8AF7"
+      strokeWidth="1.65"
       strokeLinecap="round"
-      strokeLinejoin="round"
     />
-    <path d="M29.7 31.3c0 3.4 1.4 6.2 3.9 6.2 1.8 0 3.2-1.3 3.2-3.4" stroke="#CFE5FF" strokeWidth="2.2" strokeLinecap="round" />
-    <circle cx="20" cy="20" r="1.6" fill="#FFFFFF" />
-    <circle cx="28" cy="20" r="1.6" fill="#FFFFFF" />
-    <defs>
-      <linearGradient id="nv-pg-bg" x1="6" y1="4" x2="42" y2="44" gradientUnits="userSpaceOnUse">
-        <stop stopColor="#4B86B8" />
-        <stop offset="1" stopColor="#2A547B" />
-      </linearGradient>
-    </defs>
+    <path
+      d="M27.6 19.6c.8 4.4.5 9.2-1.2 13.2"
+      stroke="#3C8AF7"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+    />
+    <path
+      d="M21.8 20.8c.7 3.8.6 7.7-.5 11.3"
+      stroke="#3C8AF7"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+    />
+    {/* White Right Tusk Accent */}
+    <path
+      d="M32.2 31.2c2.1.6 4 .5 5.4-.3"
+      stroke="#FFFFFF"
+      strokeWidth="2.1"
+      strokeLinecap="round"
+    />
+    {/* Eye */}
+    <circle cx="29.4" cy="16.8" r="1.4" fill="#3C8AF7" />
   </svg>
 );
 
 export const NvBrandMysql: React.FC<NvIconProps> = ({ size = 44, className }) => (
   <svg width={size} height={size} viewBox="0 0 48 48" fill="none" className={className} aria-hidden="true">
-    <rect x="3" y="3" width="42" height="42" rx="11" fill="url(#nv-my-bg)" />
-    <rect x="3.5" y="3.5" width="41" height="41" rx="10.5" stroke="rgba(255,255,255,0.28)" />
+    <rect x="3" y="3" width="42" height="42" rx="6" fill="#2FC841" />
+    {/* Navicat Iconic Diagonal White Dolphin (Snout Top-Left -> Forked Tail Bottom-Right) */}
     <path
-      d="M11 33.5c4.2-10.3 11.3-18.3 20.2-19.1 3-.3 5.5.8 7.2 3-1.5 1.5-3.6 2.3-6.1 2.5 1.8 2.7 2.5 6 2 9.5"
-      stroke="#FFFFFF"
-      strokeWidth="2.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
+      d="M9.8 9.6c2.1-.9 5-.2 7.5 1.4 2 .2 4.1 1.1 6 2.7 4.4 3.6 7.5 9.2 9.4 15.2 2.5.7 4.9 2.2 6.6 4.2-1.8.6-3.7.8-5.5.5 2 2 3.9 4.3 5.2 6.9-3.6-.1-7.6-1.3-11.4-3.5-4.1-2.3-7.4-5.3-9.6-8.6-.4 1.9-1.1 3.7-2.2 5.2-1.7-1.6-2.4-4.2-1.8-7.4.3-1.6.9-3.1 1.6-4.5-1.1-2.9-2.3-5.6-4-7.8-1-1.3-2.2-2.4-2.5-3.3-.2-.5.2-.8.7-1Z"
+      fill="#FFFFFF"
     />
+    {/* Subtle Eye Mark near Upper-Left Head */}
     <path
-      d="M16.8 24.8c3.6-1.3 7.6-.8 10.6 1.8 1.8 1.6 3 4 3.5 6.9"
-      stroke="#FFE0B2"
-      strokeWidth="2.3"
+      d="M16.1 15.4c.8-.5 1.8-.4 2.5.2"
+      stroke="#2FC841"
+      strokeWidth="1.75"
       strokeLinecap="round"
     />
-    <path
-      d="M10.5 36.8c3.6-1.9 7.6-1.9 11.2 0 3.6 1.9 7.6 1.9 11.2 0 1.9-1 3.7-1.4 5.5-1.4"
-      stroke="#FFB74D"
-      strokeWidth="2.3"
-      strokeLinecap="round"
-    />
-    <circle cx="30.4" cy="18.3" r="1.7" fill="#FFFFFF" />
-    <defs>
-      <linearGradient id="nv-my-bg" x1="5" y1="4" x2="43" y2="44" gradientUnits="userSpaceOnUse">
-        <stop stopColor="#0E95B5" />
-        <stop offset="1" stopColor="#005F77" />
-      </linearGradient>
-    </defs>
   </svg>
 );
 
 export const NvBrandSqlite: React.FC<NvIconProps> = ({ size = 44, className }) => (
   <svg width={size} height={size} viewBox="0 0 48 48" fill="none" className={className} aria-hidden="true">
-    <rect x="3" y="3" width="42" height="42" rx="11" fill="url(#nv-sq-bg)" />
-    <rect x="3.5" y="3.5" width="41" height="41" rx="10.5" stroke="rgba(255,255,255,0.28)" />
+    <rect x="3" y="3" width="42" height="42" rx="6" fill="#5BD6C8" />
+    {/* Navicat Iconic Tall White Notched Feather Quill Reaching Bottom Edge */}
     <path
-      d="M15 11.5h12.5L35 19v17.5a2 2 0 0 1-2 2H15a2 2 0 0 1-2-2v-23a2 2 0 0 1 2-2Z"
-      fill="rgba(255,255,255,0.16)"
-      stroke="#FFFFFF"
-      strokeWidth="2.2"
-      strokeLinejoin="round"
+      d="M34.5 7.6c-4.3.5-8.7 3.2-12 7.5-3.7 4.7-6.3 10.8-7.3 17.7l-.9 7.2c-.1 1.5-.1 3 0 4.5l2.5.4c.3-3.1.8-6.2 1.6-9.2 4.1-.3 8.1-2.3 11.2-5.9-1.9.2-3.6.1-5.2-.3 2.8-1.6 5.4-4.1 7.2-7.1-1.6.2-3.1.1-4.4-.2 3.4-2.6 5.9-6.2 7.2-10.4.5-1.5.7-2.9.8-3.9l-.7-.3Z"
+      fill="#FFFFFF"
     />
-    <path d="M27.5 11.5V19H35" stroke="#FFFFFF" strokeWidth="2.1" strokeLinejoin="round" />
-    <ellipse cx="24" cy="24.5" rx="6.2" ry="2.2" fill="rgba(255,255,255,0.25)" stroke="#FFFFFF" strokeWidth="1.9" />
-    <path d="M17.8 24.5v7.4c0 1.2 2.8 2.2 6.2 2.2s6.2-1 6.2-2.2v-7.4" stroke="#FFFFFF" strokeWidth="1.9" />
-    <path d="M17.8 28.2c0 1.2 2.8 2.2 6.2 2.2s6.2-1 6.2-2.2" stroke="#D1FAE5" strokeWidth="1.7" />
-    <defs>
-      <linearGradient id="nv-sq-bg" x1="5" y1="4" x2="43" y2="44" gradientUnits="userSpaceOnUse">
-        <stop stopColor="#26B37A" />
-        <stop offset="1" stopColor="#0E7C5A" />
-      </linearGradient>
-    </defs>
+    {/* Clean Curved Central Feather Rachis */}
+    <path
+      d="M31.9 11.6c-6.3 6.7-11.6 15.8-14.9 28.4-.4 1.6-.7 3.2-.9 4.8"
+      stroke="#5BD6C8"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+    />
+    {/* Subtle Feather Barbs on Left Edge */}
+    <path
+      d="M17.2 26.8l2.6 1.5M19.8 21.8l2.5 1.4"
+      stroke="#5BD6C8"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+    />
   </svg>
 );
 

@@ -54,9 +54,10 @@ export interface CsvPreviewResult {
 export function previewCsvFourState(
   rawText: string,
   tableColumns: string[],
-  options: Pick<CsvImportOptions, 'literalNullAsSqlNull' | 'nullTokens'>,
+  options: Pick<CsvImportOptions, 'literalNullAsSqlNull' | 'nullTokens'> & { delimiter?: number },
   maxPreviewRows = 10,
 ): CsvPreviewResult {
+  const delimChar = String.fromCharCode(options.delimiter ?? 44);
   const text = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
   const records: { text: string; quoted: boolean }[][] = [];
   let i = 0;
@@ -92,7 +93,7 @@ export function previewCsvFourState(
           return { headers: [], rows: [], parseError: '存在未闭合的双引号字段 (RFC-4180)' };
         }
         fields.push({ text: val, quoted: true });
-        if (text[i] === ',') {
+        if (text[i] === delimChar) {
           i += 1;
           if (i >= len || text[i] === '\r' || text[i] === '\n') {
             fields.push({ text: '', quoted: false });
@@ -103,14 +104,14 @@ export function previewCsvFourState(
         break;
       } else {
         const start = i;
-        while (i < len && text[i] !== ',' && text[i] !== '\r' && text[i] !== '\n') {
+        while (i < len && text[i] !== delimChar && text[i] !== '\r' && text[i] !== '\n') {
           if (text[i] === '"') {
             return { headers: [], rows: [], parseError: '非引号字段中出现非法双引号' };
           }
           i += 1;
         }
         fields.push({ text: text.slice(start, i), quoted: false });
-        if (text[i] === ',') {
+        if (text[i] === delimChar) {
           i += 1;
           if (i >= len || text[i] === '\r' || text[i] === '\n') {
             fields.push({ text: '', quoted: false });

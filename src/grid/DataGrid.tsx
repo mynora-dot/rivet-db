@@ -14,7 +14,6 @@ import {
   IconEdit,
   IconEye,
   IconFilter,
-  IconKey,
   IconLink,
   IconPanelRight,
   IconPlus,
@@ -122,29 +121,10 @@ export interface DataGridProps {
   resultStatusBadge?: React.ReactNode;
 }
 
-const ROW_HEIGHT = 27;
-const COL_MIN_WIDTH = 104;
+const ROW_HEIGHT = 25;
+const COL_MIN_WIDTH = 96;
 const COL_MAX_AUTO_WIDTH = 320;
-const ROWNUM_WIDTH = 48;
-
-function compactTypeName(dataType: string): string {
-  const up = dataType.trim().toUpperCase();
-  if (!up) return '';
-  if (up === 'INTEGER' || up === 'INT') return 'INT';
-  if (up.startsWith('BIGINT')) return 'BIGINT';
-  if (up.startsWith('SMALLINT')) return 'SMALLINT';
-  if (up.startsWith('TINYINT')) return 'TINYINT';
-  if (up.startsWith('CHARACTER VARYING')) return 'VARCHAR';
-  if (up.startsWith('VARCHAR')) return 'VARCHAR';
-  if (up.startsWith('TIMESTAMP WITH TIME ZONE') || up.startsWith('TIMESTAMPTZ')) {
-    return 'TIMESTAMPTZ';
-  }
-  if (up.startsWith('TIMESTAMP')) return 'TIMESTAMP';
-  if (up.startsWith('DATETIME')) return 'DATETIME';
-  if (up.startsWith('NUMERIC')) return 'NUMERIC';
-  if (up.startsWith('DECIMAL')) return 'DECIMAL';
-  return up;
-}
+const ROWNUM_WIDTH = 20;
 
 function visualTextUnits(text: string): number {
   let units = 0;
@@ -154,29 +134,22 @@ function visualTextUnits(text: string): number {
   return units;
 }
 
-function estimateAutoColumnWidth(
-  colName: string,
-  meta: SchemaColumnDto | undefined,
-  sampleTexts: string[],
-  hasIcon: boolean,
-): number {
-  const nameUnits = visualTextUnits(colName) + (hasIcon ? 2.5 : 0);
-  const typeStr = meta?.dataType ? compactTypeName(meta.dataType) : '';
-  const typeUnits = Math.min(visualTextUnits(typeStr), 18);
+function estimateAutoColumnWidth(colName: string, sampleTexts: string[]): number {
+  const nameUnits = visualTextUnits(colName);
   let maxSampleUnits = 0;
   for (const s of sampleTexts) {
     const u = visualTextUnits(s);
     if (u > maxSampleUnits) maxSampleUnits = u;
   }
 
-  const headerPx = Math.ceil(Math.max(nameUnits * 8.2, typeUnits * 6.8) + 28);
-  const dataPx = maxSampleUnits > 0 ? Math.ceil(maxSampleUnits * 7.8 + 26) : 0;
+  const headerPx = Math.ceil(nameUnits * 8.2 + 24);
+  const dataPx = maxSampleUnits > 0 ? Math.ceil(maxSampleUnits * 7.8 + 24) : 0;
   const lower = colName.toLowerCase();
   const minForCol =
     lower === 'id' || lower === 'qty' || lower === 'version' || lower === 'stock'
-      ? 88
+      ? 80
       : lower.includes('created_at') || lower.includes('updated_at') || lower.includes('time')
-        ? 182
+        ? 176
         : COL_MIN_WIDTH;
 
   return Math.max(minForCol, Math.min(COL_MAX_AUTO_WIDTH, Math.max(headerPx, dataPx)));
@@ -373,36 +346,6 @@ export const DataGrid: React.FC<DataGridProps> = ({
     return set;
   }, [cellFormatOptions, columns, rows]);
 
-  // Detect numeric columns so column headers align cleanly with right-aligned numeric values.
-  const numericColumns = useMemo(() => {
-    const set = new Set<string>();
-    const sampleLimit = Math.min(rows.length, 30);
-    for (let c = 0; c < columns.length; c += 1) {
-      const colName = columns[c]!;
-      const meta = metaByName.get(colName);
-      if (meta?.dataType) {
-        const dt = meta.dataType.trim().toUpperCase();
-        if (
-          /(^|\b)(BIGINT|INT|INTEGER|SMALLINT|TINYINT|MEDIUMINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|SERIAL|BIGSERIAL|SMALLSERIAL|NUMBER|MONEY)\b/.test(
-            dt,
-          )
-        ) {
-          set.add(colName);
-          continue;
-        }
-      }
-      for (let r = 0; r < sampleLimit; r += 1) {
-        const cell = rows[r]?.[c];
-        if (!cell || cell.kind === 'null') continue;
-        if (formatEnvelopeForGrid(cell, cellFormatOptions).isNumeric) {
-          set.add(colName);
-        }
-        break;
-      }
-    }
-    return set;
-  }, [cellFormatOptions, columns, metaByName, rows]);
-
   // Visible ordered columns: pinned columns first, then unpinned columns in user order
   const orderedAllCols = useMemo(
     () => (colOrder.length > 0 ? colOrder.filter((c) => colIndexByName.has(c)) : columns),
@@ -416,7 +359,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     return [...pinned, ...rest];
   }, [hiddenCols, orderedAllCols, pinnedCols]);
 
-  // Auto-computed column widths from header name, type, and first 30 rows
+  // Auto-computed column widths from header name and first 30 rows
   const autoColWidths = useMemo(() => {
     const map: Record<string, number> = {};
     const sampleLimit = Math.min(rows.length, 30);
@@ -434,12 +377,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
           }
         }
       }
-      const meta = metaByName.get(colName);
-      const hasIcon = Boolean(meta?.isPrimaryKey || fkByColumn.has(colName));
-      map[colName] = estimateAutoColumnWidth(colName, meta, samples, hasIcon);
+      map[colName] = estimateAutoColumnWidth(colName, samples);
     }
     return map;
-  }, [cellFormatOptions, colIndexByName, fkByColumn, metaByName, rows, visibleCols]);
+  }, [cellFormatOptions, colIndexByName, rows, visibleCols]);
 
   // Sticky left offsets for pinned columns
   const stickyLeftByCol = useMemo(() => {
@@ -1101,19 +1042,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
           <div className="rv-grid-inner" style={{ minWidth: `${totalMinWidth}px` }}>
             <div className="rv-grid-header" style={{ gridTemplateColumns }} role="row">
             <div
-              className="rv-grid-th rv-grid-rownum mono is-sticky-col"
+              className="rv-grid-th rv-grid-rownum is-sticky-col"
               style={{ left: 0 }}
               role="columnheader"
-            >
-              <span>#</span>
-            </div>
+              aria-label="行指示器"
+            />
             {visibleCols.map((colName) => {
               const isSorted = pageState.sortColumn === colName;
               const meta = metaByName.get(colName);
               const fk = fkByColumn.get(colName);
-              const shortType = meta?.dataType ? compactTypeName(meta.dataType) : '';
               const stickyLeft = stickyLeftByCol[colName];
-              const isNumCol = numericColumns.has(colName);
               const isPiiCol = piiColumns.has(colName);
               return (
                 <div
@@ -1124,37 +1062,22 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 >
                   <button
                     type="button"
-                    className={`rv-grid-th-btn rv-grid-th-stacked ${isNumCol ? 'is-col-num' : ''}`}
+                    className="rv-grid-th-btn rv-grid-th-single"
                     onClick={() => handleHeaderClick(colName)}
                     title={`${colName}${meta?.dataType ? ` (${meta.dataType})` : ''}${meta?.isPrimaryKey ? ' · PRIMARY KEY' : ''}${fk ? ` · FK → ${fk.toTable}(${fk.toColumn})` : ''}${isPiiCol ? ' · 已按 PII 安全策略脱敏' : ''}`}
                   >
-                    <span className="rv-th-top-row">
-                      <span className="rv-th-left">
-                        {meta?.isPrimaryKey && <IconKey size={11} className="rv-th-pk-icon" />}
-                        {fk && <IconLink size={11} className="rv-th-fk-icon" />}
-                        <span className="rv-th-name rv-truncate">{colName}</span>
+                    <span className="rv-th-name rv-truncate">{colName}</span>
+                    {isPiiCol && (
+                      <span className="rv-th-pii-badge mono" title="已按 PII 安全策略脱敏">
+                        PII
                       </span>
-                      {isSorted && (
-                        <span className="rv-sort-indicator">
-                          {pageState.sortDirection === 'asc' ? (
-                            <IconArrowUp size={11} />
-                          ) : (
-                            <IconArrowDown size={11} />
-                          )}
-                        </span>
-                      )}
-                    </span>
-                    {(shortType || isPiiCol) && (
-                      <span className="rv-th-sub-row">
-                        {shortType && (
-                          <span className="rv-th-type-line mono rv-truncate" title={meta?.dataType}>
-                            {shortType}
-                          </span>
-                        )}
-                        {isPiiCol && (
-                          <span className="rv-th-pii-badge mono" title="已按 PII 安全策略脱敏">
-                            PII
-                          </span>
+                    )}
+                    {isSorted && (
+                      <span className="rv-sort-indicator">
+                        {pageState.sortDirection === 'asc' ? (
+                          <IconArrowUp size={11} />
+                        ) : (
+                          <IconArrowDown size={11} />
                         )}
                       </span>
                     )}
@@ -1184,8 +1107,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 className={`rv-grid-td rv-grid-rownum mono is-sticky-col ${onRemoveInsertRow ? 'has-action' : ''}`}
                 style={{ left: 0 }}
                 role="gridcell"
+                title={`新增行 #${dIdx + 1}`}
               >
-                <span className="rv-rownum-label ok">+{dIdx + 1}</span>
+                <span className="rv-rownum-label ok">+</span>
                 {onRemoveInsertRow && (
                   <button
                     type="button"
@@ -1193,7 +1117,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     title="移除该新增行"
                     onClick={() => onRemoveInsertRow(draftRow.tempId)}
                   >
-                    <IconX size={12} />
+                    <IconX size={11} />
                   </button>
                 )}
               </div>
@@ -1309,8 +1233,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       } ${isDeleted ? 'is-deleted' : ''}`}
                       style={{ left: 0 }}
                       role="gridcell"
+                      title={`第 ${origRowIdx + 1} 行`}
                     >
-                      <span className="rv-rownum-label">{origRowIdx + 1}</span>
+                      <span className="rv-rownum-label">{isDeleted ? '×' : ''}</span>
                       {editable && onToggleStageDelete && (
                         <button
                           type="button"
@@ -1321,7 +1246,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                             onToggleStageDelete(origRowIdx);
                           }}
                         >
-                          <IconTrash size={12} />
+                          <IconTrash size={11} />
                         </button>
                       )}
                     </div>

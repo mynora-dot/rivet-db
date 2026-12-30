@@ -829,6 +829,64 @@ async fn collect_mysql_tables(
             });
     }
 
+    #[derive(Default)]
+    struct MysqlTableStats {
+        row_count_estimate: Option<u64>,
+        data_length_bytes: Option<u64>,
+        engine: Option<String>,
+        update_time: Option<String>,
+        comment: Option<String>,
+    }
+
+    let mut stats_by_table: BTreeMap<(String, String), MysqlTableStats> = BTreeMap::new();
+    let table_stat_rows = sqlx::query(
+        "SELECT TABLE_SCHEMA,
+                TABLE_NAME,
+                CAST(TABLE_ROWS AS SIGNED) AS table_rows,
+                CAST(DATA_LENGTH AS SIGNED) AS data_length,
+                ENGINE,
+                DATE_FORMAT(UPDATE_TIME, '%Y-%m-%d %H:%i:%s') AS update_time,
+                TABLE_COMMENT
+         FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA = COALESCE(?, DATABASE())
+           AND TABLE_TYPE = 'BASE TABLE'",
+    )
+    .bind(schema)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for row in table_stat_rows {
+        let (Ok(s), Ok(t)) = (mysql_text(&row, 0), mysql_text(&row, 1)) else {
+            continue;
+        };
+        let row_count_estimate = row
+            .try_get::<Option<i64>, _>(2)
+            .ok()
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok())
+            .or_else(|| row.try_get::<Option<u64>, _>(2).ok().flatten());
+        let data_length_bytes = row
+            .try_get::<Option<i64>, _>(3)
+            .ok()
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok())
+            .or_else(|| row.try_get::<Option<u64>, _>(3).ok().flatten());
+        let engine = mysql_optional_text(&row, 4).filter(|v| !v.trim().is_empty());
+        let update_time = mysql_optional_text(&row, 5).filter(|v| !v.trim().is_empty());
+        let comment = mysql_optional_text(&row, 6).filter(|v| !v.trim().is_empty());
+        stats_by_table.insert(
+            (s, t),
+            MysqlTableStats {
+                row_count_estimate,
+                data_length_bytes,
+                engine,
+                update_time,
+                comment,
+            },
+        );
+    }
+
     let col_rows = sqlx::query(
         "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE, (c.IS_NULLABLE = 'YES') AS nullable
          FROM information_schema.COLUMNS c
@@ -869,12 +927,19 @@ async fn collect_mysql_tables(
             let fks = fks_by_table
                 .remove(&(schema.clone(), name.clone()))
                 .unwrap_or_default();
+            let stats = stats_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
             TableMeta {
                 schema: Some(schema),
                 name,
                 columns,
                 foreign_keys: fks,
-                row_count_estimate: None,
+                row_count_estimate: stats.row_count_estimate,
+                data_length_bytes: stats.data_length_bytes,
+                engine: stats.engine,
+                update_time: stats.update_time,
+                comment: stats.comment,
             }
         })
         .collect())

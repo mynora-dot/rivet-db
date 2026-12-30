@@ -62,25 +62,44 @@
 }
 
 .rv-grid-header {
-  background: var(--bg-header-grad);
+  background: var(--bg-canvas);
   border-bottom: 1px solid var(--border-default);
 }
 
 .rv-grid-th {
+  height: 25px;
+  min-height: 25px;
+  padding: 0;
   font-family: var(--font-sans);
-  border-right: 1px solid var(--border-default);
+  border-right: 1px solid var(--border-subtle);
 }
 
-.rv-grid-th.rv-grid-th-stacked,
-.rv-grid-th-wrap .rv-grid-th-btn.rv-grid-th-stacked {
-  min-height: 34px;
-  padding: 2px 9px;
-  gap: 1px;
+.rv-grid-th-wrap .rv-grid-th-btn.rv-grid-th-single {
+  height: 25px;
+  min-height: 25px;
+  padding: 0 9px;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.rv-grid-th-wrap .rv-grid-th-btn.rv-grid-th-single .rv-th-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .rv-grid-th.rv-grid-rownum {
-  min-height: 34px;
-  background: var(--bg-header-grad);
+  min-height: 25px;
+  height: 25px;
+  padding: 0;
+  background: var(--bg-canvas);
+  border-right: 1px solid var(--border-default);
+}
+
+.rv-grid-td.rv-grid-rownum {
+  padding: 0;
+  justify-content: center;
+  background: var(--bg-canvas);
   border-right: 1px solid var(--border-default);
 }
 
@@ -90,7 +109,7 @@
 }
 
 .rv-grid-row:nth-child(even) {
-  background: var(--bg-zebra);
+  background: var(--bg-canvas);
 }
 
 .rv-grid-row:hover {
@@ -98,13 +117,22 @@
 }
 
 .rv-grid-row.is-selected {
-  background: var(--bg-selected-row);
+  background: #F3F5F8;
+}
+
+:root:not([data-theme='light']) .rv-grid-row.is-selected {
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .rv-grid-row.is-selected .rv-grid-rownum {
-  background: var(--nv-select-bg);
-  color: var(--nv-select-fg);
-  font-weight: 700;
+  background: #E2E5EC;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+:root:not([data-theme='light']) .rv-grid-row.is-selected .rv-grid-rownum {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text-primary);
 }
 
 .rv-grid-td {
@@ -284,51 +312,61 @@
   cursor: not-allowed;
 }
 
-/* ---- SQL Console: Authentic Navicat 17 Two-Tier macOS Query Window ---- */
-.rv-nv-bar-primary {
-  background: var(--bg-header-grad);
-  border-bottom: 1px solid var(--border-subtle);
-  height: 36px;
-  min-height: 36px;
-  padding: 0 10px;
-}
-
+/* ---- SQL Console: Airy Pure-White Navicat 17 Query Window (Row 1 Utility -> Row 2 Context & Run) ---- */
 .rv-nv-bar-secondary {
-  background: var(--bg-panel);
-  border-bottom: 1px solid var(--border-default);
+  position: relative;
+  z-index: 12;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
   height: 28px;
   min-height: 28px;
   padding: 0 10px;
-  container-type: inline-size;
-  container-name: sql-secondary-bar;
 }
 
-/* Native macOS Navicat Run Split Button (Distinct Emerald Primary Action) */
+.rv-nv-bar-primary {
+  position: relative;
+  z-index: 10;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+}
+
+.rv-nv-bar-primary .rv-sql-flat-btn {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  font-weight: 400;
+}
+
+/* Flat Borderless Navicat Run Split Button (Clean White Rest + Subtle Emerald Hover) */
 .rv-nv-run-split {
-  height: 26px;
-  border-radius: 5px;
-  border: 1px solid var(--ok-border);
-  background: color-mix(in srgb, var(--ok) 9%, var(--bg-surface));
-  box-shadow: var(--shadow-sm);
-  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
 }
 
 .rv-nv-run-split:hover:not(:has(.rv-nv-run-main:disabled)),
 .rv-nv-run-split.is-open {
-  border-color: var(--ok);
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
 }
 
 .rv-nv-run-split:has(.rv-nv-run-main:disabled) {
-  border-color: var(--border-default);
-  background: var(--bg-surface);
+  border-color: transparent;
+  background: transparent;
   box-shadow: none;
 }
 
 .rv-nv-run-main {
-  color: var(--ok-text);
-  font-weight: 600;
-  padding: 0 9px 0 8px;
-  border-radius: 4px 0 0 4px;
+  color: var(--text-primary);
+  font-weight: 500;
+  padding: 0 6px 0 6px;
+  border-radius: 3px 0 0 3px;
 }
 
 .rv-nv-run-main svg {
@@ -336,134 +374,112 @@
 }
 
 .rv-nv-run-main:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--ok) 15%, var(--bg-surface));
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
   color: var(--ok-text);
 }
 
 .rv-nv-run-caret {
-  width: 20px;
-  border-left: 1px solid color-mix(in srgb, var(--ok) 26%, transparent);
+  width: 17px;
+  border-left: 1px solid transparent;
+  color: var(--text-muted);
+  border-radius: 0 3px 3px 0;
+}
+
+.rv-nv-run-split:hover:not(:has(.rv-nv-run-main:disabled)) .rv-nv-run-caret,
+.rv-nv-run-split.is-open .rv-nv-run-caret {
+  border-left-color: color-mix(in srgb, var(--ok) 22%, transparent);
   color: var(--ok-text);
-  border-radius: 0 4px 4px 0;
 }
 
 .rv-nv-run-caret:hover:not(:disabled),
 .rv-nv-run-caret.is-open {
-  background: color-mix(in srgb, var(--ok) 16%, var(--bg-surface));
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
   color: var(--ok-text);
 }
 
-/* Unified Seamless Joined Connection / Database Context Switcher */
-.rv-nv-ctx-group {
+/* Separate Crisp Navicat Connection & Database Dropdowns (Matches Navicat Row 2 Left) */
+.rv-nv-ctx-pair {
   display: inline-flex;
   align-items: center;
-  gap: 0;
-  height: 26px;
+  gap: 5px;
   min-width: 0;
-  padding: 0;
-  border-radius: 5px;
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-sm);
-  transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
-}
-
-.rv-nv-ctx-group:hover {
-  border-color: var(--border-strong);
-}
-
-.rv-nv-ctx-group:has(.rv-cselect.is-open) {
-  border-color: var(--accent-border);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
+  margin-right: 4px;
 }
 
 .rv-nv-ctx-select {
-  height: 100%;
+  height: 24px;
   min-width: 0;
-  max-width: 210px;
+  width: 176px;
+  max-width: 204px;
 }
 
 .rv-nv-ctx-select.is-db {
-  max-width: 168px;
+  width: 164px;
+  max-width: 192px;
 }
 
 .rv-nv-ctx-select .rv-cselect-trigger {
   height: 24px;
   min-width: 44px;
-  padding: 0 7px 0 8px;
-  border-radius: 4px 0 0 4px;
-  border: 0;
-  background: transparent;
+  padding: 0 6px 0 6px;
+  border-radius: 2px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
   box-shadow: none;
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 500;
-  gap: 5px;
-}
-
-.rv-nv-ctx-select.is-db .rv-cselect-trigger {
-  border-radius: 0 4px 4px 0;
-  padding: 0 7px 0 7px;
+  font-weight: 400;
+  gap: 6px;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
 }
 
 .rv-nv-ctx-select .rv-cselect-trigger:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: transparent;
+  background: var(--bg-input);
+  border-color: var(--border-strong);
 }
 
 .rv-nv-ctx-select.is-open .rv-cselect-trigger,
 .rv-nv-ctx-select.is-open .rv-cselect-trigger:hover:not(:disabled) {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  border-color: transparent;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border-color: var(--accent);
   box-shadow: none;
 }
 
 .rv-nv-ctx-select .rv-cselect-trigger:focus-visible {
-  box-shadow: inset 0 0 0 1.5px var(--accent);
+  border-color: var(--accent);
+  box-shadow: none;
 }
 
-.rv-nv-ctx-sep {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 12px;
-  height: 14px;
-  color: var(--border-strong);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1;
-  user-select: none;
-  flex-shrink: 0;
-}
-
-/* Uniform 26px Transaction Mode Toggle Pill */
+/* Flat Calm Transaction Mode Toggle (Borderless at Rest, Amber Pill Only When In-Tx) */
 .rv-sql-tx-pill {
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 5px;
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-sm);
-  color: var(--text-primary);
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-secondary);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 400;
 }
 
 .rv-sql-tx-pill:hover:not(:disabled) {
-  border-color: var(--border-strong);
+  border-color: var(--border-subtle);
   background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .rv-sql-tx-pill.is-in-tx {
   background: var(--warn-soft);
   border-color: var(--warn-border);
   color: var(--warn-text);
+  font-weight: 600;
   box-shadow: none;
 }
 
 .rv-sql-tx-dot.is-auto {
-  box-shadow: 0 0 0 2px var(--ok-soft);
+  box-shadow: none;
 }
 
 .rv-sql-tx-dot.is-tx {
@@ -473,14 +489,15 @@
 /* Cohesive Row-2 Utility Controls & Zero-Gap Split Format Button */
 .rv-nv-util-btn {
   height: 22px;
-  padding: 0 7px;
+  padding: 0 6px;
   gap: 4px;
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
+  font-weight: 400;
 }
 
 .rv-nv-util-btn svg {
-  opacity: 0.82;
+  opacity: 0.78;
   transition: opacity var(--dur-fast) ease, transform var(--dur-fast) ease;
 }
 
@@ -532,7 +549,7 @@
 
 .rv-nv-split-util-main:hover:not(:disabled) {
   border-color: transparent;
-  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  background: color-mix(in srgb, var(--text-primary) 4%, transparent);
 }
 
 .rv-nv-split-util-caret {
@@ -554,7 +571,7 @@
 .rv-nv-split-util-caret.is-active {
   border-color: transparent;
   border-left-color: var(--border-subtle);
-  background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
   color: var(--text-primary);
 }
 
@@ -566,7 +583,7 @@
   transition: transform var(--dur-fast) ease;
 }
 
-/* Refined Native Keycap Shortcut Hint on Row 2 Right */
+/* Whisper Shortcut Hint on Row 2 Right (De-boxed) */
 .rv-nv-shortcut-hint {
   display: inline-flex;
   align-items: center;
@@ -575,21 +592,22 @@
   color: var(--text-muted);
   white-space: nowrap;
   user-select: none;
+  opacity: 0.85;
 }
 
 .rv-nv-kbd {
   display: inline-flex;
   align-items: center;
-  height: 18px;
-  padding: 0 5px;
+  height: 17px;
+  padding: 0 4px;
   border-radius: var(--radius-xs);
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-muted);
   font-size: 10px;
-  font-weight: 500;
+  font-weight: 400;
   line-height: 1;
-  box-shadow: 0 1px 0 var(--border-subtle);
+  box-shadow: none;
 }
 
 @container sql-secondary-bar (max-width: 540px) {
@@ -624,25 +642,59 @@
   transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
 }
 
-/* Clean Navicat Result Tab Bar & Contextual Strip */
+/* Pure-White Flat Minimal Navicat Result Tab Bar (Eliminates Heavy Mid-Screen Gray Band) */
 .rv-sql-result-bar {
-  height: 31px;
-  min-height: 31px;
-  background: var(--bg-tabbar);
-  border-bottom: 1px solid var(--border-default);
+  height: 29px;
+  min-height: 29px;
+  background: var(--bg-canvas);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
   padding: 0 10px 0 8px;
 }
 
+.rv-result-tabs {
+  padding-top: 0;
+  align-items: stretch;
+  gap: 2px;
+}
+
 .rv-result-tab {
-  height: 27px;
+  height: 100%;
   padding: 0 10px;
-  font-size: 11.5px;
+  font-size: 12px;
+  font-weight: 400;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.rv-result-tab:hover {
+  background: transparent;
+  color: var(--text-primary);
 }
 
 .rv-result-tab.is-active {
-  height: 28px;
-  background: var(--bg-canvas);
-  border-color: var(--border-default);
+  height: 100%;
+  margin-bottom: 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid var(--accent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.rv-result-tab.is-active:hover {
+  background: transparent;
+}
+
+.rv-result-tab.is-active::after {
+  display: none;
+}
+
+.rv-result-tab.is-tab-error.is-active {
+  border-bottom-color: var(--danger);
 }
 
 .rv-result-tab-count {
@@ -650,8 +702,8 @@
   height: 15px;
   padding: 0 4px;
   border: 0;
-  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
-  color: var(--text-secondary);
+  background: var(--bg-panel);
+  color: var(--text-muted);
 }
 
 .rv-sql-result-context-strip {

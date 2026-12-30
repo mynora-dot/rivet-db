@@ -775,6 +775,10 @@ fn collect_sqlite_tables(conn: &Connection) -> Result<Vec<TableMeta>, DriverErro
             columns: cols,
             foreign_keys,
             row_count_estimate,
+            data_length_bytes: None,
+            engine: Some("SQLite".into()),
+            update_time: None,
+            comment: None,
         });
     }
     Ok(tables)

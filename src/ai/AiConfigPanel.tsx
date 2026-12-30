@@ -11,6 +11,7 @@ import {
   IconTrash,
   IconZap,
 } from '../components/Icons';
+import { CustomSelect } from '../components/Select';
 import { toast } from '../components/Toast';
 import {
   deleteAiProfile,
@@ -515,391 +516,391 @@ export const AiConfigPanel: React.FC<AiConfigPanelProps> = ({ onConfigSaved }) =
         </div>
       </div>
 
-      {/* Saved Profiles Selector */}
+      {/* Unified Model Profiles & Editor Card */}
       <div className="rv-settings-block">
         <div className="rv-settings-block-head">
           <div className="rv-settings-block-title">模型配置</div>
-          <button type="button" className="btn" onClick={handleStartNewProfile}>
-            <IconPlus size={12} />
-            <span>新建配置</span>
-          </button>
-        </div>
-
-        <div className="rv-ai-profile-list">
-          {config.profiles.map((p) => {
-            const isSelected = !isCreatingNew && p.id === editingProfileId;
-            const isActive = p.id === config.activeProfileId;
-            return (
-              <div
-                key={p.id}
-                className={`rv-ai-profile-chip ${isSelected ? 'is-active' : ''}`}
-                onClick={() => void handleSelectProfile(p.id)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    void handleSelectProfile(p.id);
-                  }
-                }}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <strong className="rv-truncate" style={{ fontSize: 12 }}>
-                      {p.name}
-                    </strong>
-                    {isActive && <span className="rv-badge mono">当前</span>}
-                  </div>
-                  <div className="rv-muted mono rv-truncate" style={{ fontSize: 10.5 }}>
-                    {p.provider === 'localOffline' ? '离线引擎' : p.model}
-                  </div>
-                </div>
-                {config.profiles.length > 1 && (
-                  <button
-                    type="button"
-                    className="rv-icon-btn-xs"
-                    title="删除此配置"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleDeleteProfile(p.id);
-                    }}
-                  >
-                    <IconTrash size={11} />
-                  </button>
-                )}
-              </div>
-            );
-          })}
-          {isCreatingNew && (
-            <div className="rv-ai-profile-chip is-active">
-              <div>
-                <strong style={{ fontSize: 12 }}>{profileName || '新模型配置'}</strong>
-                <div className="rv-muted mono" style={{ fontSize: 10.5 }}>
-                  待保存…
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Active Profile Editor Form */}
-      <form
-        className="rv-settings-group"
-        onSubmit={(e) => void handleSaveProfile(e)}
-        style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 8,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div className="rv-settings-group-title" style={{ marginBottom: 0 }}>
-            {isCreatingNew ? '新建配置' : currentProfileView?.name ?? profileName}
-          </div>
-          <div className="rv-ai-presets">
-            {PROVIDER_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                className="rv-preset-pill"
-                onClick={() => handleApplyPreset(preset)}
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="rv-form-row">
-          <label className="rv-field">
-            <span>配置名称</span>
-            <input
-              className="rv-input"
-              value={profileName}
-              onChange={(e) => setProfileName(e.target.value)}
-              placeholder="DeepSeek / Ollama / 自建网关"
-            />
-          </label>
-          <label className="rv-field">
-            <span>接口协议</span>
-            <select
-              className="rv-select"
-              value={provider}
-              onChange={(e) => {
-                const next = e.target.value as AiProviderDto;
-                setProvider(next);
-                if (next === 'ollama' && !endpointUrl.includes('11434')) {
-                  setEndpointUrl('http://127.0.0.1:11434');
-                } else if (next === 'openAiCompatible' && endpointUrl.includes('11434')) {
-                  setEndpointUrl('https://api.openai.com/v1');
-                }
+          <div className="rv-settings-head-actions">
+            <CustomSelect
+              size="xs"
+              className="rv-ai-preset-select"
+              menuMinWidth={196}
+              placeholder="套用预设"
+              ariaLabel="套用服务商预设"
+              value=""
+              options={PROVIDER_PRESETS.map((p) => ({
+                value: p.id,
+                label: p.label,
+                badge: p.provider === 'localOffline' ? '离线' : p.provider === 'ollama' ? 'Ollama' : 'OpenAI',
+              }))}
+              onChange={(presetId) => {
+                const target = PROVIDER_PRESETS.find((p) => p.id === presetId);
+                if (target) handleApplyPreset(target);
               }}
+            />
+            <button
+              type="button"
+              className="btn rv-settings-head-btn"
+              onClick={handleStartNewProfile}
             >
-              <option value="openAiCompatible">OpenAI 兼容 (/v1)</option>
-              <option value="ollama">Ollama (/api/chat)</option>
-              <option value="localOffline">离线 Schema 引擎</option>
-            </select>
-          </label>
-        </div>
-
-        {provider !== 'localOffline' && (
-          <>
-            <label className="rv-field">
-              <span>Endpoint URL</span>
-              <input
-                className="rv-input mono"
-                value={endpointUrl}
-                onChange={(e) => setEndpointUrl(e.target.value)}
-                placeholder={
-                  provider === 'ollama'
-                    ? 'http://127.0.0.1:11434'
-                    : 'https://api.openai.com/v1'
-                }
-              />
-            </label>
-
-            <div className="rv-field">
-              <span>模型名称</span>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <input
-                  className="rv-input mono"
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder="gpt-4.1-mini / deepseek-chat / qwen2.5-coder:7b"
-                  style={{ flex: 1 }}
-                />
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void handleFetchModels()}
-                  disabled={fetchingModels}
-                  title="从远端拉取可用模型"
-                >
-                  <IconRefresh size={12} />
-                  <span>{fetchingModels ? '拉取中…' : '拉取模型'}</span>
-                </button>
-              </div>
-
-              {fetchedModels.length > 0 && (
-                <div className="rv-ai-model-picker">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <input
-                      className="rv-input mono"
-                      style={{ height: 26, fontSize: 11.5, flex: 1 }}
-                      value={modelFilter}
-                      onChange={(e) => setModelFilter(e.target.value)}
-                      placeholder={`筛选 ${fetchedModels.length} 个模型…`}
-                    />
-                    <button
-                      type="button"
-                      className="rv-icon-btn-xs"
-                      onClick={() => setFetchedModels([])}
-                      title="收起列表"
-                    >
-                      收起
-                    </button>
-                  </div>
-                  <div className="rv-ai-model-chips">
-                    {filteredModels.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className={`rv-preset-pill mono ${model === m ? 'is-selected' : ''}`}
-                        onClick={() => setModel(m)}
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {provider === 'openAiCompatible' && (
-              <div className="rv-field">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <span>API Key</span>
-                  <span
-                    className={`rv-badge mono ${currentProfileView?.hasApiKey ? 'is-ok' : ''}`}
-                    title={currentProfileView?.credentialRef ?? undefined}
-                  >
-                    {currentProfileView?.hasApiKey ? 'Keyring 已托管' : '未配置'}
-                  </span>
-                </span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <input
-                    className="rv-input mono"
-                    type="password"
-                    value={apiKeyDraft}
-                    onChange={(e) => setApiKeyDraft(e.target.value)}
-                    placeholder={
-                      currentProfileView?.hasApiKey ? '留空保持已有密钥不变' : 'sk-...'
-                    }
-                    style={{ flex: 1 }}
-                  />
-                  {currentProfileView?.hasApiKey && !isCreatingNew && (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={() => void handleClearKey()}
-                      disabled={busy}
-                    >
-                      清除 Key
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Advanced / Self-hosted Gateway Options */}
-            <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
-              <button
-                type="button"
-                className="rv-settings-collapse-btn"
-                aria-expanded={showAdvanced}
-                onClick={() => setShowAdvanced((v) => !v)}
-              >
-                <span className="rv-settings-collapse-left">
-                  <IconChevronRight
-                    size={13}
-                    className={`rv-settings-chevron ${showAdvanced ? 'is-open' : ''}`}
-                  />
-                  <span>高级网络与采样参数</span>
-                </span>
-                <span className="rv-muted mono" style={{ fontSize: 11 }}>
-                  {timeoutSeconds}s · T={temperature}
-                </span>
-              </button>
-
-              {showAdvanced && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
-                  <div className="rv-settings-row" style={{ borderTop: 'none', paddingTop: 0 }}>
-                    <span
-                      className="rv-settings-label"
-                      title="适用于自建 HTTPS 网关，仅在信任目标服务器时开启"
-                    >
-                      允许自签 TLS 证书
-                    </span>
-                    <label className="rv-toggle">
-                      <input
-                        type="checkbox"
-                        role="switch"
-                        aria-label="允许自签 TLS 证书"
-                        checked={allowInsecureTls}
-                        onChange={(e) => setAllowInsecureTls(e.target.checked)}
-                      />
-                      <span className="rv-toggle-track" aria-hidden="true">
-                        <span className="rv-toggle-thumb" />
-                      </span>
-                    </label>
-                  </div>
-
-                  <div className="rv-settings-row">
-                    <span
-                      className="rv-settings-label"
-                      title="适用于局域网 Ollama / vLLM / OneAPI，云元数据地址仍会被拦截"
-                    >
-                      允许内网明文 HTTP
-                    </span>
-                    <label className="rv-toggle">
-                      <input
-                        type="checkbox"
-                        role="switch"
-                        aria-label="允许内网明文 HTTP"
-                        checked={allowPrivateHttp}
-                        onChange={(e) => setAllowPrivateHttp(e.target.checked)}
-                      />
-                      <span className="rv-toggle-track" aria-hidden="true">
-                        <span className="rv-toggle-thumb" />
-                      </span>
-                    </label>
-                  </div>
-
-                  <div className="rv-form-row">
-                    <label className="rv-field">
-                      <span>超时 (秒)</span>
-                      <input
-                        className="rv-input mono"
-                        type="number"
-                        min={5}
-                        max={180}
-                        value={timeoutSeconds}
-                        onChange={(e) => setTimeoutSeconds(Number(e.target.value) || 30)}
-                      />
-                    </label>
-                    <label className="rv-field">
-                      <span>温度 (0.0–1.5)</span>
-                      <input
-                        className="rv-input mono"
-                        type="number"
-                        min={0}
-                        max={1.5}
-                        step={0.05}
-                        value={temperature}
-                        onChange={(e) => setTemperature(Number(e.target.value))}
-                      />
-                    </label>
-                  </div>
-                </div>
-              )}
-            </div>
-          </>
-        )}
-
-        {error && (
-          <div className="rv-error-banner">
-            <IconAlertTriangle size={14} />
-            <span>{error}</span>
-          </div>
-        )}
-
-        {testResult && (
-          <div className={testResult.ok ? 'rv-ok-banner' : 'rv-error-banner'}>
-            {testResult.ok ? <IconCheck size={14} /> : <IconAlertTriangle size={14} />}
-            <span>
-              {testResult.message}（{testResult.endpointHost} · {testResult.latencyMs} ms）
-            </span>
-          </div>
-        )}
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void handleTestConnection()}
-            disabled={testingConn || busy}
-          >
-            <IconZap size={13} />
-            <span>{testingConn ? '探测连接中…' : '测试连接'}</span>
-          </button>
-
-          <div style={{ display: 'flex', gap: 8 }}>
-            {isCreatingNew && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  const active =
-                    config.profiles.find((p) => p.id === config.activeProfileId) ??
-                    config.profiles[0];
-                  if (active) loadDraftFromProfile(active);
-                }}
-              >
-                取消新建
-              </button>
-            )}
-            <button type="submit" className="btn btn-primary" disabled={busy}>
-              <IconSave size={13} />
-              <span>{busy ? '保存中…' : isCreatingNew ? '创建并启用' : '保存并启用'}</span>
+              <IconPlus size={11} />
+              <span>新建配置</span>
             </button>
           </div>
         </div>
-      </form>
+
+        <form
+          className="rv-settings-group rv-ai-card"
+          onSubmit={(e) => void handleSaveProfile(e)}
+        >
+          {/* Compact Profile Strip */}
+          <div className="rv-ai-profile-strip" role="tablist" aria-label="已保存模型配置">
+            {config.profiles.map((p) => {
+              const isSelected = !isCreatingNew && p.id === editingProfileId;
+              const isActive = p.id === config.activeProfileId;
+              return (
+                <div
+                  key={p.id}
+                  role="tab"
+                  aria-selected={isSelected}
+                  tabIndex={0}
+                  className={`rv-ai-profile-tab ${isSelected ? 'is-active' : ''}`}
+                  onClick={() => void handleSelectProfile(p.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void handleSelectProfile(p.id);
+                    }
+                  }}
+                >
+                  <span className={`rv-ai-profile-dot ${isActive ? 'is-live' : ''}`} />
+                  <span className="rv-ai-profile-tab-text">
+                    <span className="rv-ai-profile-tab-name rv-truncate">{p.name}</span>
+                    <span className="rv-ai-profile-tab-model mono rv-truncate">
+                      {p.provider === 'localOffline' ? '离线引擎' : p.model}
+                    </span>
+                  </span>
+                  {config.profiles.length > 1 && (
+                    <button
+                      type="button"
+                      className="rv-ai-profile-del"
+                      title="删除此配置"
+                      aria-label={`删除 ${p.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteProfile(p.id);
+                      }}
+                    >
+                      <IconTrash size={11} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            {isCreatingNew && (
+              <div role="tab" aria-selected className="rv-ai-profile-tab is-active">
+                <span className="rv-ai-profile-dot is-draft" />
+                <span className="rv-ai-profile-tab-text">
+                  <span className="rv-ai-profile-tab-name rv-truncate">
+                    {profileName || '新模型配置'}
+                  </span>
+                  <span className="rv-ai-profile-tab-model mono">待保存</span>
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Aligned Profile Fields */}
+          <div className="rv-ai-form-body">
+            <div className="rv-form-row">
+              <label className="rv-field">
+                <span>配置名称</span>
+                <input
+                  className="rv-input"
+                  value={profileName}
+                  onChange={(e) => setProfileName(e.target.value)}
+                  placeholder="DeepSeek / Ollama / 自建网关"
+                />
+              </label>
+              <div className="rv-field">
+                <span>接口协议</span>
+                <CustomSelect
+                  size="sm"
+                  className="rv-ai-proto-select"
+                  menuMinWidth={210}
+                  ariaLabel="接口协议"
+                  value={provider}
+                  options={[
+                    { value: 'openAiCompatible', label: 'OpenAI 兼容', badge: '/v1' },
+                    { value: 'ollama', label: 'Ollama', badge: '/api/chat' },
+                    { value: 'localOffline', label: '离线 Schema 引擎', badge: '本地' },
+                  ]}
+                  onChange={(next) => {
+                    setProvider(next);
+                    if (next === 'ollama' && !endpointUrl.includes('11434')) {
+                      setEndpointUrl('http://127.0.0.1:11434');
+                    } else if (next === 'openAiCompatible' && endpointUrl.includes('11434')) {
+                      setEndpointUrl('https://api.openai.com/v1');
+                    }
+                  }}
+                />
+              </div>
+            </div>
+
+            {provider !== 'localOffline' && (
+              <>
+                <label className="rv-field">
+                  <span>Endpoint URL</span>
+                  <input
+                    className="rv-input mono"
+                    value={endpointUrl}
+                    onChange={(e) => setEndpointUrl(e.target.value)}
+                    placeholder={
+                      provider === 'ollama'
+                        ? 'http://127.0.0.1:11434'
+                        : 'https://api.openai.com/v1'
+                    }
+                  />
+                </label>
+
+                <div className="rv-field">
+                  <span>模型名称</span>
+                  <div className="rv-ai-input-row">
+                    <input
+                      className="rv-input mono"
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                      placeholder="gpt-4.1-mini / deepseek-chat / qwen2.5-coder:7b"
+                    />
+                    <button
+                      type="button"
+                      className="btn rv-ai-inline-btn"
+                      onClick={() => void handleFetchModels()}
+                      disabled={fetchingModels}
+                      title="从远端拉取可用模型"
+                    >
+                      <IconRefresh size={12} />
+                      <span>{fetchingModels ? '拉取中…' : '拉取模型'}</span>
+                    </button>
+                  </div>
+
+                  {fetchedModels.length > 0 && (
+                    <div className="rv-ai-model-picker">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <input
+                          className="rv-input mono"
+                          style={{ height: 26, fontSize: 11.5, flex: 1 }}
+                          value={modelFilter}
+                          onChange={(e) => setModelFilter(e.target.value)}
+                          placeholder={`筛选 ${fetchedModels.length} 个模型…`}
+                        />
+                        <button
+                          type="button"
+                          className="rv-icon-btn-xs"
+                          onClick={() => setFetchedModels([])}
+                          title="收起列表"
+                        >
+                          收起
+                        </button>
+                      </div>
+                      <div className="rv-ai-model-chips">
+                        {filteredModels.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            className={`rv-preset-pill mono ${model === m ? 'is-selected' : ''}`}
+                            onClick={() => setModel(m)}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {provider === 'openAiCompatible' && (
+                  <div className="rv-field">
+                    <span className="rv-ai-field-head">
+                      <span>API Key</span>
+                      <span
+                        className={`rv-badge mono ${currentProfileView?.hasApiKey ? 'is-ok' : ''}`}
+                        title={currentProfileView?.credentialRef ?? undefined}
+                      >
+                        {currentProfileView?.hasApiKey ? 'Keyring 已托管' : '未配置'}
+                      </span>
+                    </span>
+                    <div className="rv-ai-input-row">
+                      <input
+                        className="rv-input mono"
+                        type="password"
+                        value={apiKeyDraft}
+                        onChange={(e) => setApiKeyDraft(e.target.value)}
+                        placeholder={
+                          currentProfileView?.hasApiKey ? '留空保持已有密钥不变' : 'sk-...'
+                        }
+                      />
+                      {currentProfileView?.hasApiKey && !isCreatingNew && (
+                        <button
+                          type="button"
+                          className="btn rv-ai-inline-btn rv-ai-danger-btn"
+                          onClick={() => void handleClearKey()}
+                          disabled={busy}
+                        >
+                          <IconTrash size={12} />
+                          <span>清除 Key</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Advanced / Self-hosted Gateway Options */}
+                <div className="rv-ai-advanced-wrap">
+                  <button
+                    type="button"
+                    className="rv-settings-collapse-btn"
+                    aria-expanded={showAdvanced}
+                    onClick={() => setShowAdvanced((v) => !v)}
+                  >
+                    <span className="rv-settings-collapse-left">
+                      <IconChevronRight
+                        size={13}
+                        className={`rv-settings-chevron ${showAdvanced ? 'is-open' : ''}`}
+                      />
+                      <span>高级网络与采样参数</span>
+                    </span>
+                    <span className="rv-muted mono" style={{ fontSize: 11 }}>
+                      {timeoutSeconds}s · T={temperature}
+                    </span>
+                  </button>
+
+                  {showAdvanced && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+                      <div className="rv-settings-row" style={{ borderTop: 'none', paddingTop: 0 }}>
+                        <span
+                          className="rv-settings-label"
+                          title="适用于自建 HTTPS 网关，仅在信任目标服务器时开启"
+                        >
+                          允许自签 TLS 证书
+                        </span>
+                        <label className="rv-toggle">
+                          <input
+                            type="checkbox"
+                            role="switch"
+                            aria-label="允许自签 TLS 证书"
+                            checked={allowInsecureTls}
+                            onChange={(e) => setAllowInsecureTls(e.target.checked)}
+                          />
+                          <span className="rv-toggle-track" aria-hidden="true">
+                            <span className="rv-toggle-thumb" />
+                          </span>
+                        </label>
+                      </div>
+
+                      <div className="rv-settings-row">
+                        <span
+                          className="rv-settings-label"
+                          title="适用于局域网 Ollama / vLLM / OneAPI，云元数据地址仍会被拦截"
+                        >
+                          允许内网明文 HTTP
+                        </span>
+                        <label className="rv-toggle">
+                          <input
+                            type="checkbox"
+                            role="switch"
+                            aria-label="允许内网明文 HTTP"
+                            checked={allowPrivateHttp}
+                            onChange={(e) => setAllowPrivateHttp(e.target.checked)}
+                          />
+                          <span className="rv-toggle-track" aria-hidden="true">
+                            <span className="rv-toggle-thumb" />
+                          </span>
+                        </label>
+                      </div>
+
+                      <div className="rv-form-row">
+                        <label className="rv-field">
+                          <span>超时 (秒)</span>
+                          <input
+                            className="rv-input mono"
+                            type="number"
+                            min={5}
+                            max={180}
+                            value={timeoutSeconds}
+                            onChange={(e) => setTimeoutSeconds(Number(e.target.value) || 30)}
+                          />
+                        </label>
+                        <label className="rv-field">
+                          <span>温度 (0.0–1.5)</span>
+                          <input
+                            className="rv-input mono"
+                            type="number"
+                            min={0}
+                            max={1.5}
+                            step={0.05}
+                            value={temperature}
+                            onChange={(e) => setTemperature(Number(e.target.value))}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {error && (
+              <div className="rv-error-banner rv-settings-banner">
+                <IconAlertTriangle size={14} />
+                <span>{error}</span>
+              </div>
+            )}
+
+            {testResult && (
+              <div className={`${testResult.ok ? 'rv-ok-banner' : 'rv-error-banner'} rv-settings-banner`}>
+                {testResult.ok ? <IconCheck size={14} /> : <IconAlertTriangle size={14} />}
+                <span>
+                  {testResult.message}（{testResult.endpointHost} · {testResult.latencyMs} ms）
+                </span>
+              </div>
+            )}
+
+            <div className="rv-ai-form-footer">
+              <button
+                type="button"
+                className="btn rv-ai-footer-btn"
+                onClick={() => void handleTestConnection()}
+                disabled={testingConn || busy}
+              >
+                <IconZap size={12} />
+                <span>{testingConn ? '探测中…' : '测试连接'}</span>
+              </button>
+
+              <div style={{ display: 'flex', gap: 6 }}>
+                {isCreatingNew && (
+                  <button
+                    type="button"
+                    className="btn rv-ai-footer-btn"
+                    onClick={() => {
+                      const active =
+                        config.profiles.find((p) => p.id === config.activeProfileId) ??
+                        config.profiles[0];
+                      if (active) loadDraftFromProfile(active);
+                    }}
+                  >
+                    取消
+                  </button>
+                )}
+                <button type="submit" className="btn btn-primary rv-ai-footer-btn" disabled={busy}>
+                  <IconSave size={12} />
+                  <span>{busy ? '保存中…' : isCreatingNew ? '创建并启用' : '保存并启用'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </form>
+      </div>
     </div>
   );
 };

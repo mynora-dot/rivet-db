@@ -87,7 +87,17 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
         onClose();
       }
     };
-    const onScroll = () => onClose();
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        ((menuRef.current && menuRef.current.contains(target)) ||
+          (subMenuRef.current && subMenuRef.current.contains(target)))
+      ) {
+        return;
+      }
+      onClose();
+    };
     window.addEventListener('mousedown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', onScroll, true);
@@ -107,8 +117,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
     : null;
 
   const renderIcon = (item: ContextMenuItem) => {
-    if (item.checked) return <IconCheck size={12} />;
     if (item.icon) return item.icon;
+    if (item.checked) return <IconCheck size={12} />;
     return null;
   };
 
@@ -202,6 +212,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
               >
                 <span className="rv-context-menu-icon">{childLeading}</span>
                 <span className="rv-context-menu-label">{child.label}</span>
+                {child.checked && child.icon && (
+                  <span className="rv-context-menu-arrow" style={{ color: 'var(--accent-text)' }}>
+                    <IconCheck size={11} />
+                  </span>
+                )}
                 {child.shortcut && <kbd className="rv-context-menu-kbd mono">{child.shortcut}</kbd>}
               </button>
             );

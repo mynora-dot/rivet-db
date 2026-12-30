@@ -64,8 +64,8 @@ const isTauriRuntime =
   typeof window !== 'undefined' &&
   '__TAURI_INTERNALS__' in (window as unknown as Record<string, unknown>);
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+function splitFormatBytes(bytes: number): { value: string; unit: string } {
+  if (!Number.isFinite(bytes) || bytes <= 0) return { value: '0', unit: 'B' };
   const units = ['B', 'KB', 'MB', 'GB'];
   let val = bytes;
   let idx = 0;
@@ -73,7 +73,15 @@ function formatBytes(bytes: number): string {
     val /= 1024;
     idx += 1;
   }
-  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+  return {
+    value: val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1),
+    unit: units[idx]!,
+  };
+}
+
+function formatBytes(bytes: number): string {
+  const { value, unit } = splitFormatBytes(bytes);
+  return `${value} ${unit}`;
 }
 
 function formatIsoTime(iso?: string | null): string {
@@ -83,30 +91,36 @@ function formatIsoTime(iso?: string | null): string {
   return d.toLocaleString('zh-CN', { hour12: false });
 }
 
+const isMacPlatform =
+  typeof navigator !== 'undefined' &&
+  /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+
+const MOD_KEY = isMacPlatform ? '⌘' : 'Ctrl';
+
 const SHORTCUT_GROUPS: Array<{
   group: string;
-  items: Array<{ keys: string; desc: string; scope: string }>;
+  items: Array<{ keys: string[]; desc: string; scope: string }>;
 }> = [
   {
     group: '全局与导航',
     items: [
-      { keys: 'Ctrl / ⌘ + K', desc: '打开 / 关闭命令面板', scope: '工作区' },
-      { keys: 'Ctrl / ⌘ + ,', desc: '打开 / 关闭应用设置', scope: '工作区' },
-      { keys: 'Ctrl / ⌘ + T', desc: '新建 SQL 查询标签页', scope: '工作区' },
-      { keys: 'Ctrl / ⌘ + W', desc: '取消当前任务并关闭活动标签页', scope: '工作区' },
-      { keys: 'Esc', desc: '关闭顶层弹窗或取消当前浮层', scope: '全局' },
+      { keys: [MOD_KEY, 'K'], desc: '打开 / 关闭命令面板', scope: '工作区' },
+      { keys: [MOD_KEY, ','], desc: '打开 / 关闭应用设置', scope: '工作区' },
+      { keys: [MOD_KEY, 'T'], desc: '新建 SQL 查询标签页', scope: '工作区' },
+      { keys: [MOD_KEY, 'W'], desc: '关闭活动标签页', scope: '工作区' },
+      { keys: ['Esc'], desc: '关闭顶层弹窗或浮层', scope: '全局' },
     ],
   },
   {
     group: 'SQL 编辑器与数据网格',
     items: [
-      { keys: 'Ctrl / ⌘ + Enter', desc: '执行当前 SQL 或选中语句', scope: 'SQL 标签页' },
-      { keys: 'Ctrl / ⌘ + S', desc: '保存 SQL 查询 / 提交表格暂存变更', scope: 'SQL / 表格' },
-      { keys: 'Ctrl / ⌘ + I', desc: '打开行内 AI SQL 助手（需启用 AI）', scope: 'SQL 标签页' },
-      { keys: 'Alt + \\', desc: '触发 AI 行内幽灵补全（Tab 采纳 / Esc 取消）', scope: 'SQL 编辑器' },
-      { keys: 'Ctrl / ⌘ + F', desc: '在 SQL 编辑器中查找 / 替换', scope: 'SQL 编辑器' },
-      { keys: 'Ctrl / ⌘ + /', desc: '切换 SQL 行注释', scope: 'SQL 编辑器' },
-      { keys: 'Ctrl / ⌘ + C', desc: '按默认复制格式复制所选单元格区域', scope: '数据网格' },
+      { keys: [MOD_KEY, 'Enter'], desc: '执行当前 SQL 或选中语句', scope: 'SQL 标签页' },
+      { keys: [MOD_KEY, 'S'], desc: '保存 SQL / 提交表格暂存变更', scope: 'SQL / 表格' },
+      { keys: [MOD_KEY, 'I'], desc: '打开 AI SQL 助手', scope: 'SQL 标签页' },
+      { keys: ['Alt', '\\'], desc: '触发 AI 行内幽灵补全', scope: 'SQL 编辑器' },
+      { keys: [MOD_KEY, 'F'], desc: '查找 / 替换', scope: 'SQL 编辑器' },
+      { keys: [MOD_KEY, '/'], desc: '切换 SQL 行注释', scope: 'SQL 编辑器' },
+      { keys: [MOD_KEY, 'C'], desc: '复制所选单元格区域', scope: '数据网格' },
     ],
   },
 ];
@@ -384,7 +398,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <IconSettings size={15} />
             <strong style={{ fontSize: 13 }}>应用设置</strong>
-            <kbd className="rv-nv-kbd mono">Ctrl+,</kbd>
+            <kbd className="rv-nv-kbd mono">{MOD_KEY}+,</kbd>
           </span>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             {saving && (
@@ -638,7 +652,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="rv-settings-group">
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">更新通道</span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform-sm">
                         {(['stable', 'beta'] as UpdateChannel[]).map((ch) => (
                           <button
                             key={ch}
@@ -770,21 +784,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className={`rv-theme-card ${settings.theme === opt.id ? 'is-active' : ''}`}
                         onClick={() => void patchSetting({ theme: opt.id })}
                       >
-                        <div className={`rv-theme-thumb is-${opt.id}`} aria-hidden="true">
-                          <div className="rv-theme-thumb-bar">
-                            <span />
-                            <span />
-                            <span />
-                          </div>
-                          <div className="rv-theme-thumb-body">
-                            <div className="rv-theme-thumb-side" />
-                            <div className="rv-theme-thumb-main">
-                              <span className="is-accent" />
-                              <span />
-                              <span className="is-short" />
+                        {opt.id === 'system' ? (
+                          <div className="rv-theme-thumb is-system" aria-hidden="true">
+                            <div className="rv-theme-thumb-layer is-light">
+                              <div className="rv-theme-thumb-bar">
+                                <span />
+                                <span />
+                                <span />
+                              </div>
+                              <div className="rv-theme-thumb-body">
+                                <div className="rv-theme-thumb-side" />
+                                <div className="rv-theme-thumb-main">
+                                  <span className="is-accent" />
+                                  <span />
+                                  <span className="is-short" />
+                                </div>
+                              </div>
+                            </div>
+                            <div className="rv-theme-thumb-layer is-dark is-split-right">
+                              <div className="rv-theme-thumb-bar">
+                                <span />
+                                <span />
+                                <span />
+                              </div>
+                              <div className="rv-theme-thumb-body">
+                                <div className="rv-theme-thumb-side" />
+                                <div className="rv-theme-thumb-main">
+                                  <span className="is-accent" />
+                                  <span />
+                                  <span className="is-short" />
+                                </div>
+                              </div>
                             </div>
                           </div>
-                        </div>
+                        ) : (
+                          <div className={`rv-theme-thumb is-${opt.id}`} aria-hidden="true">
+                            <div className="rv-theme-thumb-bar">
+                              <span />
+                              <span />
+                              <span />
+                            </div>
+                            <div className="rv-theme-thumb-body">
+                              <div className="rv-theme-thumb-side" />
+                              <div className="rv-theme-thumb-main">
+                                <span className="is-accent" />
+                                <span />
+                                <span className="is-short" />
+                              </div>
+                            </div>
+                          </div>
+                        )}
                         <span className="rv-theme-card-label">
                           <strong>{opt.label}</strong>
                           {settings.theme === opt.id && (
@@ -801,7 +850,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="rv-settings-group">
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">界面密度</span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform-sm">
                         {(
                           [
                             { id: 'standard', label: '标准' },
@@ -848,7 +897,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="rv-settings-group">
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">字体大小</span>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                      <div className="rv-range-group">
                         <input
                           type="range"
                           className="rv-range"
@@ -860,7 +909,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             void patchSetting({ editorFontSize: Number(e.target.value) })
                           }
                         />
-                        <span className="rv-badge mono" style={{ minWidth: 46, justifyContent: 'center' }}>
+                        <span className="rv-badge mono rv-range-val">
                           {settings.editorFontSize} px
                         </span>
                       </div>
@@ -868,7 +917,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">行高</span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform-md">
                         {[1.4, 1.55, 1.65, 1.8].map((lh) => (
                           <button
                             key={lh}
@@ -884,7 +933,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">Tab 缩进</span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform-md">
                         {([2, 4] as const).map((ts) => (
                           <button
                             key={ts}
@@ -928,7 +977,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="rv-settings-group">
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">默认分页行数</span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform-md">
                         {([50, 100, 500, 1000] as const).map((ps) => (
                           <button
                             key={ps}
@@ -944,7 +993,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">默认复制格式 (Ctrl+C)</span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform-md">
                         {(
                           [
                             { id: 'tsv', label: 'TSV' },
@@ -968,7 +1017,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">NULL 占位符</span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform-md">
                         {(['NULL', '(null)', '∅'] as const).map((nd) => (
                           <button
                             key={nd}
@@ -989,7 +1038,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       >
                         时间戳显示
                       </span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform-md">
                         {(
                           [
                             { id: 'raw', label: '原始值' },
@@ -1036,7 +1085,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="rv-settings-group">
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">生产解锁默认时长</span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform">
                         {[
                           { sec: 300, label: '5 分钟' },
                           { sec: 600, label: '10 分钟' },
@@ -1058,7 +1107,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <div className="rv-settings-row">
                       <span className="rv-settings-label">审计日志保留期</span>
-                      <div className="rv-segmented">
+                      <div className="rv-segmented is-uniform">
                         {[7, 30, 90, 180, 365].map((days) => (
                           <button
                             key={days}
@@ -1071,7 +1120,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               )
                             }
                           >
-                            {days}天
+                            {days} 天
                           </button>
                         ))}
                       </div>
@@ -1084,15 +1133,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       >
                         SQL 写入确认阈值
                       </span>
-                      <div className="rv-segmented">
-                        {[1, 10, 100, 1000, 10000].map((rows) => (
+                      <div className="rv-segmented is-uniform">
+                        {[
+                          { rows: 1, label: '1 行' },
+                          { rows: 10, label: '10 行' },
+                          { rows: 100, label: '100 行' },
+                          { rows: 1000, label: '1k 行' },
+                          { rows: 10000, label: '10k 行' },
+                        ].map((opt) => (
                           <button
                             type="button"
-                            key={rows}
-                            className={`rv-seg-btn mono ${settings.sqlWriteConfirmRows === rows ? 'is-active' : ''}`}
-                            onClick={() => void patchSetting({ sqlWriteConfirmRows: rows })}
+                            key={opt.rows}
+                            className={`rv-seg-btn mono ${settings.sqlWriteConfirmRows === opt.rows ? 'is-active' : ''}`}
+                            onClick={() => void patchSetting({ sqlWriteConfirmRows: opt.rows })}
                           >
-                            {rows} 行
+                            {opt.label}
                           </button>
                         ))}
                       </div>
@@ -1113,34 +1168,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="rv-settings-block">
                   <div className="rv-settings-block-title">脱敏与记录</div>
-                  <div className="rv-settings-group">
-                    <div className="rv-settings-row">
-                      <span className="rv-settings-label">PII 脱敏规则与审计中心</span>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => {
-                            onOpenOpsSubView?.('pii');
-                            onClose();
-                          }}
-                        >
-                          <IconShield size={12} />
-                          <span>PII 规则</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => {
-                            onOpenOpsSubView?.('audit');
-                            onClose();
-                          }}
-                        >
-                          <IconActivity size={12} />
-                          <span>审计日志</span>
-                        </button>
-                      </div>
-                    </div>
+                  <div className="rv-settings-group rv-settings-nav-group">
+                    <button
+                      type="button"
+                      className="rv-settings-link-row"
+                      onClick={() => {
+                        onOpenOpsSubView?.('pii');
+                        onClose();
+                      }}
+                    >
+                      <span className="rv-settings-link-left">
+                        <IconShield size={14} />
+                        <span>PII 脱敏规则</span>
+                      </span>
+                      <IconChevronRight size={14} className="rv-settings-link-arrow" />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="rv-settings-link-row"
+                      onClick={() => {
+                        onOpenOpsSubView?.('audit');
+                        onClose();
+                      }}
+                    >
+                      <span className="rv-settings-link-left">
+                        <IconActivity size={14} />
+                        <span>AEAD 审计日志</span>
+                      </span>
+                      <IconChevronRight size={14} className="rv-settings-link-arrow" />
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1150,27 +1207,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {section === 'ai' && <AiConfigPanel />}
 
             {/* 6. STORAGE & DIAGNOSTICS */}
-            {section === 'storage' && (
+            {section === 'storage' && (() => {
+              const dbSize = splitFormatBytes(diag?.metaDbBytes ?? 0);
+              return (
               <div className="rv-settings-section">
                 <div className="rv-settings-block">
                   <div className="rv-settings-block-head">
                     <div className="rv-settings-block-title">本地统计</div>
-                    <div style={{ display: 'flex', gap: 6 }}>
+                    <div className="rv-settings-head-actions">
                       <button
                         type="button"
-                        className="btn"
+                        className="btn rv-settings-head-btn"
                         onClick={() => void loadDiagnostics()}
                         disabled={diagLoading}
                       >
-                        <IconRefresh size={12} />
+                        <IconRefresh size={11} />
                         <span>刷新</span>
                       </button>
                       <button
                         type="button"
-                        className="btn"
+                        className="btn rv-settings-head-btn"
                         onClick={() => void handleCopyDiagnostics()}
                       >
-                        <IconCopy size={12} />
+                        <IconCopy size={11} />
                         <span>复制诊断</span>
                       </button>
                     </div>
@@ -1178,28 +1237,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <div className="rv-diag-grid">
                     <div className="rv-diag-stat">
-                      <span className="rv-muted">已保存连接</span>
-                      <strong className="mono">{diag?.connectionCount ?? '—'}</strong>
+                      <span className="rv-diag-label">已保存连接</span>
+                      <span className="rv-diag-val mono">{diag?.connectionCount ?? '—'}</span>
                     </div>
                     <div className="rv-diag-stat">
-                      <span className="rv-muted">收藏查询</span>
-                      <strong className="mono">{diag?.savedQueryCount ?? '—'}</strong>
+                      <span className="rv-diag-label">收藏查询</span>
+                      <span className="rv-diag-val mono">{diag?.savedQueryCount ?? '—'}</span>
                     </div>
                     <div className="rv-diag-stat">
-                      <span className="rv-muted">查询历史</span>
-                      <strong className="mono">{diag?.queryHistoryCount ?? '—'}</strong>
+                      <span className="rv-diag-label">查询历史</span>
+                      <span className="rv-diag-val mono">{diag?.queryHistoryCount ?? '—'}</span>
                     </div>
                     <div className="rv-diag-stat">
-                      <span className="rv-muted">审计记录</span>
-                      <strong className="mono">{diag?.auditRecordCount ?? '—'}</strong>
+                      <span className="rv-diag-label">审计记录</span>
+                      <span className="rv-diag-val mono">{diag?.auditRecordCount ?? '—'}</span>
                     </div>
                     <div className="rv-diag-stat">
-                      <span className="rv-muted">Meta DB</span>
-                      <strong className="mono">{formatBytes(diag?.metaDbBytes ?? 0)}</strong>
+                      <span className="rv-diag-label">Meta DB</span>
+                      <span className="rv-diag-val mono">
+                        {dbSize.value}
+                        <span className="rv-diag-unit">{dbSize.unit}</span>
+                      </span>
                     </div>
                     <div className="rv-diag-stat">
-                      <span className="rv-muted">审计保留期</span>
-                      <strong className="mono">{diag?.auditRetentionDays ?? settings.auditRetentionDays} 天</strong>
+                      <span className="rv-diag-label">审计保留期</span>
+                      <span className="rv-diag-val mono">
+                        {diag?.auditRetentionDays ?? settings.auditRetentionDays}
+                        <span className="rv-diag-unit">天</span>
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -1223,11 +1288,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                         <button
                           type="button"
-                          className="btn"
+                          className="btn rv-settings-row-btn"
                           onClick={() => void handleOpenDir(row.key)}
                         >
                           <IconFolderOpen size={12} />
-                          <span>打开</span>
+                          <span>打开目录</span>
                         </button>
                       </div>
                     ))}
@@ -1264,7 +1329,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ) : (
                         <button
                           type="button"
-                          className="btn"
+                          className="btn rv-settings-row-btn"
                           onClick={() => setConfirmClearHistory(true)}
                         >
                           <IconTrash size={12} />
@@ -1277,7 +1342,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="rv-settings-label">界面布局缓存</span>
                       <button
                         type="button"
-                        className="btn"
+                        className="btn rv-settings-row-btn"
                         onClick={() => {
                           onResetUiLayout?.();
                           toast.success('已重置侧边栏宽度与界面布局');
@@ -1290,7 +1355,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* 7. SHORTCUTS */}
             {section === 'shortcuts' && (
@@ -1298,15 +1364,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {SHORTCUT_GROUPS.map((grp) => (
                   <div className="rv-settings-block" key={grp.group}>
                     <div className="rv-settings-block-title">{grp.group}</div>
-                    <div className="rv-settings-group">
+                    <div className="rv-settings-group rv-shortcut-group">
                       <div className="rv-shortcut-table">
                         {grp.items.map((item) => (
-                          <div className="rv-shortcut-row" key={item.keys}>
-                            <span className="rv-settings-label">{item.desc}</span>
-                            <span className="rv-muted" style={{ fontSize: 11 }}>
-                              {item.scope}
+                          <div className="rv-shortcut-row" key={item.keys.join('+')}>
+                            <span className="rv-settings-label rv-truncate">{item.desc}</span>
+                            <span className="rv-shortcut-scope">{item.scope}</span>
+                            <span className="rv-kbd-combo">
+                              {item.keys.map((k, idx) => (
+                                <React.Fragment key={`${k}-${idx}`}>
+                                  {idx > 0 && <span className="rv-kbd-plus">+</span>}
+                                  <kbd className="rv-kbd mono">{k}</kbd>
+                                </React.Fragment>
+                              ))}
                             </span>
-                            <kbd className="rv-kbd mono">{item.keys}</kbd>
                           </div>
                         ))}
                       </div>

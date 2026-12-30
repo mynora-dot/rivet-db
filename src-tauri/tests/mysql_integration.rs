@@ -79,6 +79,10 @@ fn mysql_driver_is_object_safe_supports_unsigned_int_and_stable_schema_hash() {
         }],
         foreign_keys: vec![],
         row_count_estimate: None,
+        data_length_bytes: None,
+        engine: None,
+        update_time: None,
+        comment: None,
     };
     let h = compute_stable_schema_hash(EngineKind::Mysql, &[t1]);
     assert!(h.starts_with("mysql-1t-"));

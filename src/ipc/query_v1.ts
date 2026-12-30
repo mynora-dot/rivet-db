@@ -613,6 +613,10 @@ export interface SchemaTableDto {
   columns: SchemaColumnDto[];
   foreignKeys?: ForeignKeyMetaDto[];
   rowCountEstimate?: number | null;
+  dataLengthBytes?: number | null;
+  engine?: string | null;
+  updateTime?: string | null;
+  comment?: string | null;
 }
 
 export type SchemaObjectKindDto =

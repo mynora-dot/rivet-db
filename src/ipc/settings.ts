@@ -42,7 +42,7 @@ export const DEFAULT_APP_SETTINGS: AppSettingsDto = {
   density: 'standard',
   restoreTabsOnStartup: true,
   editorFontSize: 13,
-  editorLineHeight: 1.65,
+  editorLineHeight: 1.55,
   editorTabSize: 2,
   editorWordWrap: false,
   editorAutocomplete: true,

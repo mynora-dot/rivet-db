@@ -128,32 +128,32 @@ const rivetEditorTheme = EditorView.theme({
   },
   '.cm-scroller': {
     overflow: 'auto',
-    lineHeight: '1.65',
+    lineHeight: '1.55',
     fontFamily: 'inherit',
   },
   '.cm-content': {
-    padding: '10px 0',
+    padding: '6px 0',
     caretColor: 'var(--accent)',
   },
   '.cm-line': {
-    padding: '0 14px 0 10px',
+    padding: '0 12px 0 8px',
   },
   '.cm-gutters': {
-    backgroundColor: 'var(--bg-panel)',
+    backgroundColor: 'var(--bg-canvas)',
     color: 'var(--text-muted)',
     borderRight: '1px solid var(--border-subtle)',
-    fontSize: '11.5px',
+    fontSize: '11px',
     paddingLeft: '2px',
   },
   '.cm-lineNumbers .cm-gutterElement': {
-    minWidth: '24px',
-    padding: '0 6px 0 4px',
+    minWidth: '20px',
+    padding: '0 4px 0 4px',
     textAlign: 'right',
-    opacity: '0.75',
+    opacity: '0.72',
   },
   '.cm-foldGutter .cm-gutterElement': {
-    width: '11px',
-    padding: '0 1px',
+    width: '9px',
+    padding: '0',
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -165,7 +165,7 @@ const rivetEditorTheme = EditorView.theme({
     color: 'var(--text-primary)',
   },
   '.cm-gutter-lint': {
-    width: '10px',
+    width: '6px',
   },
   '.cm-activeLine': {
     backgroundColor: 'rgba(27, 115, 232, 0.04)',

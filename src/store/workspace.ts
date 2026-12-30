@@ -112,6 +112,8 @@ export interface TabObjectMeta {
 
 export type SqlReview = 'incomplete' | 'history';
 
+export type SchemaDesignerSection = 'columns' | 'indexes' | 'checks' | 'fks' | 'options';
+
 export interface TabView {
   id: string;
   kind: TabKind;
@@ -119,6 +121,7 @@ export interface TabView {
   connId: string;
   tableName?: string;
   schemaMode?: 'create' | 'alter';
+  schemaSection?: SchemaDesignerSection;
   objectMeta?: TabObjectMeta;
   sqlText: string;
   sqlReview?: SqlReview;
@@ -178,6 +181,7 @@ export interface WorkspaceStore {
     connId: string;
     tableName?: string;
     schemaMode?: 'create' | 'alter';
+    schemaSection?: SchemaDesignerSection;
     objectMeta?: TabObjectMeta;
     sqlText?: string;
     sqlReview?: SqlReview;
@@ -396,6 +400,7 @@ export function createWorkspaceStore(
         connId: input.connId,
         tableName: input.tableName,
         schemaMode: input.schemaMode,
+        schemaSection: input.schemaSection,
         objectMeta: input.objectMeta,
         sqlText: input.sqlText ?? 'SELECT 1;',
         savedQueryId: input.savedQueryId,

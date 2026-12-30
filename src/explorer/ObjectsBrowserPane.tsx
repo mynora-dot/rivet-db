@@ -54,15 +54,32 @@ interface NormalizedObjectItem {
   typeLabel: string;
   detailPrimary: string;
   detailSecondary: string;
+  rowCountText?: string;
+  dataLengthText?: string;
+  engineText?: string;
+  updateTimeText?: string;
+  commentText?: string;
   tableName?: string | null;
   isMaterialized?: boolean;
   tableDto?: SchemaTableDto;
   savedQuery?: SavedQueryDto;
 }
 
+function formatDataLength(bytes?: number | null): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb >= 10 || Number.isInteger(kb) ? Math.round(kb) : kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
+  const gb = mb / 1024;
+  return `${gb.toFixed(2)} GB`;
+}
+
 export interface ObjectsBrowserPaneProps {
   activeConn: ConnectionView | null;
   connectionState: ConnectionState;
+  activeSchema?: string | null;
   schemaSnapshot: SchemaSnapshotDto | null;
   savedQueries: SavedQueryDto[];
   category: ObjectsCategory;
@@ -94,13 +111,22 @@ export interface ObjectsBrowserPaneProps {
   onOpenTransferModal: () => void;
 }
 
+const CATEGORY_LABELS: Record<ObjectsCategory, string> = {
+  tables: '表',
+  views: '视图',
+  functions: '函数',
+  indexes: '索引',
+  triggers: '触发器',
+  queries: '查询',
+};
+
 export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
   activeConn,
   connectionState,
+  activeSchema = null,
   schemaSnapshot,
   savedQueries,
   category,
-  onChangeCategory,
   selectedTableName,
   onSelectTable,
   onConnectConnection,
@@ -119,7 +145,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
   const [viewMode, setViewMode] = useState<ObjectsViewMode>('details');
   const [filterText, setFilterText] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(
-    selectedTableName ? `table:${selectedTableName}` : null,
+    selectedTableName ? `table:${activeSchema ?? 'main'}:${selectedTableName}` : null,
   );
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
 
@@ -128,89 +154,118 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
     return savedQueries.filter((q) => !q.connId || q.connId === activeConn.id);
   }, [activeConn, savedQueries]);
 
-  const counts = useMemo(
-    () => ({
-      tables: schemaSnapshot?.tables.length ?? 0,
-      views: schemaSnapshot?.views?.length ?? 0,
-      functions: schemaSnapshot?.routines?.length ?? 0,
-      indexes: schemaSnapshot?.indexes?.length ?? 0,
-      triggers: schemaSnapshot?.triggers?.length ?? 0,
-      queries: connSavedQueries.length,
-    }),
-    [connSavedQueries.length, schemaSnapshot],
-  );
+  const effectiveSchema = useMemo(() => {
+    const raw = (
+      activeSchema ||
+      (activeConn?.engine === 'sqlite'
+        ? 'main'
+        : activeConn?.database || activeConn?.defaultSchema) ||
+      ''
+    ).trim();
+    if (!raw || !schemaSnapshot) return null;
+    const lower = raw.toLowerCase();
+    const knownSchemas = new Set<string>();
+    for (const s of schemaSnapshot.schemas ?? []) knownSchemas.add(s.toLowerCase());
+    for (const t of schemaSnapshot.tables ?? []) if (t.schema) knownSchemas.add(t.schema.toLowerCase());
+    for (const v of schemaSnapshot.views ?? []) if (v.schema) knownSchemas.add(v.schema.toLowerCase());
+    for (const r of schemaSnapshot.routines ?? []) if (r.schema) knownSchemas.add(r.schema.toLowerCase());
+    return knownSchemas.has(lower) ? raw : null;
+  }, [activeConn?.database, activeConn?.defaultSchema, activeSchema, schemaSnapshot]);
+
+  const matchesActiveSchema = (itemSchema?: string | null): boolean => {
+    if (!effectiveSchema) return true;
+    const normalized = (itemSchema || '').trim();
+    if (!normalized) return true;
+    return normalized.toLowerCase() === effectiveSchema.toLowerCase();
+  };
 
   const items = useMemo<NormalizedObjectItem[]>(() => {
     const q = filterText.trim().toLowerCase();
     let list: NormalizedObjectItem[] = [];
 
     if (category === 'tables') {
-      list = (schemaSnapshot?.tables ?? []).map((t) => {
-        const pkCount = t.columns.filter((c) => c.isPrimaryKey).length;
-        const fkCount = t.foreignKeys?.length ?? 0;
-        const parts = [`${t.columns.length} 列`];
-        if (pkCount > 0) parts.push(`${pkCount} PK`);
-        if (fkCount > 0) parts.push(`${fkCount} FK`);
-        return {
-          id: `table:${t.schema ?? 'main'}:${t.name}`,
-          category: 'tables',
-          objectKind: 'table',
-          name: t.name,
-          schema: t.schema || activeConn?.defaultSchema || 'main',
-          typeLabel: '表',
-          detailPrimary: parts.join(' · '),
-          detailSecondary:
-            t.rowCountEstimate != null ? `${t.rowCountEstimate.toLocaleString()} 行` : '—',
-          tableDto: t,
-        };
-      });
+      list = (schemaSnapshot?.tables ?? [])
+        .filter((t) => matchesActiveSchema(t.schema))
+        .map((t) => {
+          const pkCount = t.columns.filter((c) => c.isPrimaryKey).length;
+          const fkCount = t.foreignKeys?.length ?? 0;
+          const parts = [`${t.columns.length} 列`];
+          if (pkCount > 0) parts.push(`${pkCount} PK`);
+          if (fkCount > 0) parts.push(`${fkCount} FK`);
+          return {
+            id: `table:${t.schema ?? 'main'}:${t.name}`,
+            category: 'tables',
+            objectKind: 'table',
+            name: t.name,
+            schema: t.schema || effectiveSchema || activeConn?.defaultSchema || 'main',
+            typeLabel: '表',
+            detailPrimary: parts.join(' · '),
+            detailSecondary:
+              t.rowCountEstimate != null ? t.rowCountEstimate.toLocaleString() : '',
+            rowCountText:
+              t.rowCountEstimate != null ? t.rowCountEstimate.toLocaleString() : '',
+            dataLengthText: formatDataLength(t.dataLengthBytes),
+            engineText: t.engine || (activeConn?.engine === 'sqlite' ? 'SQLite' : ''),
+            updateTimeText: t.updateTime || '',
+            commentText: t.comment || '',
+            tableDto: t,
+          };
+        });
     } else if (category === 'views') {
-      list = (schemaSnapshot?.views ?? []).map((v) => ({
-        id: `view:${v.schema ?? 'main'}:${v.name}`,
-        category: 'views',
-        objectKind: 'view',
-        name: v.name,
-        schema: v.schema || activeConn?.defaultSchema || 'main',
-        typeLabel: v.isMaterialized ? '物化视图' : '视图',
-        detailPrimary: `${v.columns.length} 列`,
-        detailSecondary: v.isMaterialized ? 'MATERIALIZED' : 'VIEW',
-        isMaterialized: v.isMaterialized,
-      }));
+      list = (schemaSnapshot?.views ?? [])
+        .filter((v) => matchesActiveSchema(v.schema))
+        .map((v) => ({
+          id: `view:${v.schema ?? 'main'}:${v.name}`,
+          category: 'views',
+          objectKind: 'view',
+          name: v.name,
+          schema: v.schema || effectiveSchema || activeConn?.defaultSchema || 'main',
+          typeLabel: v.isMaterialized ? '物化视图' : '视图',
+          detailPrimary: `${v.columns.length} 列`,
+          detailSecondary: v.isMaterialized ? 'MATERIALIZED' : 'VIEW',
+          isMaterialized: v.isMaterialized,
+        }));
     } else if (category === 'functions') {
-      list = (schemaSnapshot?.routines ?? []).map((r) => ({
-        id: `routine:${r.schema ?? 'main'}:${r.kind}:${r.name}`,
-        category: 'functions',
-        objectKind: r.kind,
-        name: r.name,
-        schema: r.schema || activeConn?.defaultSchema || 'main',
-        typeLabel: r.kind === 'procedure' ? '存储过程' : '函数',
-        detailPrimary: r.arguments ? `(${r.arguments})` : '()',
-        detailSecondary: r.returnType || r.language || '—',
-      }));
+      list = (schemaSnapshot?.routines ?? [])
+        .filter((r) => matchesActiveSchema(r.schema))
+        .map((r) => ({
+          id: `routine:${r.schema ?? 'main'}:${r.kind}:${r.name}`,
+          category: 'functions',
+          objectKind: r.kind,
+          name: r.name,
+          schema: r.schema || effectiveSchema || activeConn?.defaultSchema || 'main',
+          typeLabel: r.kind === 'procedure' ? 'PROCEDURE' : 'FUNCTION',
+          detailPrimary: r.arguments ? `(${r.arguments})` : '()',
+          detailSecondary: r.returnType || r.language || '—',
+        }));
     } else if (category === 'indexes') {
-      list = (schemaSnapshot?.indexes ?? []).map((idx) => ({
-        id: `index:${idx.schema ?? 'main'}:${idx.tableName}:${idx.name}`,
-        category: 'indexes',
-        objectKind: 'index',
-        name: idx.name,
-        schema: idx.schema || activeConn?.defaultSchema || 'main',
-        typeLabel: idx.isPrimary ? '主键索引' : idx.unique ? '唯一索引' : '普通索引',
-        detailPrimary: idx.columns.join(', ') || '—',
-        detailSecondary: idx.tableName,
-        tableName: idx.tableName,
-      }));
+      list = (schemaSnapshot?.indexes ?? [])
+        .filter((idx) => matchesActiveSchema(idx.schema))
+        .map((idx) => ({
+          id: `index:${idx.schema ?? 'main'}:${idx.tableName}:${idx.name}`,
+          category: 'indexes',
+          objectKind: 'index',
+          name: idx.name,
+          schema: idx.schema || effectiveSchema || activeConn?.defaultSchema || 'main',
+          typeLabel: idx.isPrimary ? '主键索引' : idx.unique ? '唯一索引' : '普通索引',
+          detailPrimary: idx.columns.join(', ') || '—',
+          detailSecondary: idx.tableName,
+          tableName: idx.tableName,
+        }));
     } else if (category === 'triggers') {
-      list = (schemaSnapshot?.triggers ?? []).map((trg) => ({
-        id: `trigger:${trg.schema ?? 'main'}:${trg.tableName}:${trg.name}`,
-        category: 'triggers',
-        objectKind: 'trigger',
-        name: trg.name,
-        schema: trg.schema || activeConn?.defaultSchema || 'main',
-        typeLabel: '触发器',
-        detailPrimary: [trg.timing, trg.events.join('/')].filter(Boolean).join(' ') || '—',
-        detailSecondary: trg.tableName,
-        tableName: trg.tableName,
-      }));
+      list = (schemaSnapshot?.triggers ?? [])
+        .filter((trg) => matchesActiveSchema(trg.schema))
+        .map((trg) => ({
+          id: `trigger:${trg.schema ?? 'main'}:${trg.tableName}:${trg.name}`,
+          category: 'triggers',
+          objectKind: 'trigger',
+          name: trg.name,
+          schema: trg.schema || effectiveSchema || activeConn?.defaultSchema || 'main',
+          typeLabel: '触发器',
+          detailPrimary: [trg.timing, trg.events.join('/')].filter(Boolean).join(' ') || '—',
+          detailSecondary: trg.tableName,
+          tableName: trg.tableName,
+        }));
     } else {
       list = connSavedQueries.map((sq) => ({
         id: `query:${sq.id}`,
@@ -230,9 +285,11 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
         item.name.toLowerCase().includes(q) ||
         item.schema.toLowerCase().includes(q) ||
         item.detailPrimary.toLowerCase().includes(q) ||
-        item.detailSecondary.toLowerCase().includes(q),
+        item.detailSecondary.toLowerCase().includes(q) ||
+        (item.engineText?.toLowerCase().includes(q) ?? false) ||
+        (item.commentText?.toLowerCase().includes(q) ?? false),
     );
-  }, [activeConn?.defaultSchema, category, connSavedQueries, filterText, schemaSnapshot]);
+  }, [activeConn?.defaultSchema, category, connSavedQueries, effectiveSchema, filterText, schemaSnapshot]);
 
   const selectedItem = useMemo(
     () => items.find((it) => it.id === selectedId) ?? null,
@@ -245,6 +302,8 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
       onSelectTable(item.name);
     } else if (item.tableName) {
       onSelectTable(item.tableName);
+    } else {
+      onSelectTable(null);
     }
   };
 
@@ -398,25 +457,17 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
     setCtxMenu({ x: e.clientX, y: e.clientY, items: menuItems });
   };
 
-  const categoryDefs: Array<{ key: ObjectsCategory; label: string; count: number }> = [
-    { key: 'tables', label: '表', count: counts.tables },
-    { key: 'views', label: '视图', count: counts.views },
-    { key: 'functions', label: '函数', count: counts.functions },
-    { key: 'indexes', label: '索引', count: counts.indexes },
-    { key: 'triggers', label: '触发器', count: counts.triggers },
-    { key: 'queries', label: '查询', count: counts.queries },
-  ];
-
   const isDisconnected = category !== 'queries' && connectionState !== 'ready';
+  const catLabel = CATEGORY_LABELS[category];
 
   return (
     <section className="rv-objects-pane" aria-label="对象浏览器">
-      {/* Navicat 17 Object Action Bar */}
+      {/* Single-Row Pure-White Navicat 17 Object Action Bar */}
       <div className="rv-objects-toolbar">
         <div className="rv-objects-tb-group">
           <button
             type="button"
-            className="rv-objects-act-btn is-primary"
+            className="rv-objects-act-btn"
             disabled={!selectedItem}
             onClick={() => selectedItem && handleOpenItem(selectedItem)}
             title={
@@ -433,7 +484,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
                 ? '打开表'
                 : category === 'queries'
                   ? '打开查询'
-                  : '打开对象'}
+                  : `打开${catLabel}`}
             </span>
           </button>
 
@@ -457,7 +508,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
               onClick={() => onNewQuery()}
               title="新建 SQL 查询 (Ctrl+T)"
             >
-              <IconPlus size={13} />
+              <IconPlus size={12} />
               <span>新建查询</span>
             </button>
           ) : (
@@ -468,7 +519,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
               onClick={onCreateTable}
               title="在当前数据库新建表"
             >
-              <IconPlus size={13} />
+              <IconPlus size={12} />
               <span>新建表</span>
             </button>
           )}
@@ -482,10 +533,8 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
             aria-label="删除选中的对象"
           >
             <IconTrash size={12} />
-            <span>删除</span>
+            <span>删除{category === 'tables' ? '表' : ''}</span>
           </button>
-
-          <span className="rv-nv-sep-sm" aria-hidden="true" />
 
           <button
             type="button"
@@ -516,7 +565,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
             <IconSearch size={12} />
             <input
               type="text"
-              placeholder="筛选对象..."
+              placeholder="筛选..."
               aria-label="筛选对象"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
@@ -532,80 +581,17 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
               </button>
             )}
           </div>
-
-          <div className="rv-objects-view-switch" role="group" aria-label="对象视图模式">
-            <button
-              type="button"
-              className={`rv-objects-view-btn ${viewMode === 'details' ? 'is-active' : ''}`}
-              onClick={() => setViewMode('details')}
-              title="详细信息视图"
-              aria-label="详细信息视图"
-              aria-pressed={viewMode === 'details'}
-            >
-              <IconColumns size={12} />
-            </button>
-            <button
-              type="button"
-              className={`rv-objects-view-btn ${viewMode === 'list' ? 'is-active' : ''}`}
-              onClick={() => setViewMode('list')}
-              title="紧凑列表视图"
-              aria-label="紧凑列表视图"
-              aria-pressed={viewMode === 'list'}
-            >
-              <IconList size={12} />
-            </button>
-            <button
-              type="button"
-              className={`rv-objects-view-btn ${viewMode === 'grid' ? 'is-active' : ''}`}
-              onClick={() => setViewMode('grid')}
-              title="大图标视图"
-              aria-label="大图标视图"
-              aria-pressed={viewMode === 'grid'}
-            >
-              <IconLayoutGrid size={12} />
-            </button>
-          </div>
         </div>
-      </div>
-
-      {/* Category Switcher Strip */}
-      <div className="rv-objects-catbar">
-        <div className="rv-objects-cats" role="tablist" aria-label="数据库对象分类">
-          {categoryDefs.map((cat) => (
-            <button
-              key={cat.key}
-              type="button"
-              role="tab"
-              aria-selected={category === cat.key}
-              className={`rv-objects-cat-pill ${category === cat.key ? 'is-active' : ''}`}
-              onClick={() => {
-                onChangeCategory(cat.key);
-                setSelectedId(null);
-              }}
-            >
-              {renderCategoryIcon(cat.key, 12)}
-              <span>{cat.label}</span>
-              <span className="rv-objects-cat-count mono">{cat.count}</span>
-            </button>
-          ))}
-        </div>
-
-        {activeConn && (
-          <div className="rv-objects-scope-meta mono">
-            <IconDatabase size={12} />
-            <span>{activeConn.name}</span>
-            {activeConn.database && (
-              <>
-                <span>/</span>
-                <span>{activeConn.database}</span>
-              </>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Main Content Area */}
-      <div className="rv-objects-body" onClick={() => setSelectedId(null)}>
+      <div
+        className="rv-objects-body"
+        onClick={() => {
+          setSelectedId(null);
+          onSelectTable(null);
+        }}
+      >
         {isDisconnected ? (
           <div className="rv-objects-empty">
             <IconDatabase size={28} />
@@ -613,9 +599,6 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
               {connectionState === 'connecting'
                 ? `正在连接「${activeConn?.name ?? ''}」...`
                 : `连接「${activeConn?.name ?? '未选择'}」尚未打开`}
-            </div>
-            <div className="rv-objects-empty-desc">
-              打开连接后即可浏览数据表、视图、索引、触发器与函数，并在右侧实时查看结构摘要。
             </div>
             {activeConn && (
               <button
@@ -636,16 +619,7 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
           <div className="rv-objects-empty">
             {renderCategoryIcon(category, 26)}
             <div className="rv-objects-empty-title">
-              {filterText.trim() ? '无匹配的数据库对象' : `当前没有${categoryDefs.find((c) => c.key === category)?.label ?? '对象'}`}
-            </div>
-            <div className="rv-objects-empty-desc">
-              {filterText.trim()
-                ? '尝试更换筛选关键词或切换到其他对象分类。'
-                : category === 'tables'
-                  ? '你可以直接新建数据表，或打开 SQL 控制台执行建表语句。'
-                  : category === 'queries'
-                    ? '在 SQL 控制台按 Ctrl+S 保存常用查询，即可在此统一管理。'
-                    : '刷新元数据或在 SQL 控制台创建该类对象后将自动显示。'}
+              {filterText.trim() ? '无匹配的数据库对象' : `当前没有${catLabel}`}
             </div>
             <div className="rv-objects-tb-group" style={{ marginTop: 4 }}>
               {category === 'tables' && (
@@ -670,99 +644,118 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
                 }}
               >
                 <IconTerminal size={12} />
-                <span>新建 SQL 查询</span>
+                <span>新建查询</span>
               </button>
             </div>
           </div>
         ) : viewMode === 'details' ? (
-          <table className="rv-objects-table">
-            <thead>
-              <tr>
-                <th style={{ width: '32%' }}>名称</th>
-                <th style={{ width: '12%' }}>类型</th>
-                <th style={{ width: '13%' }}>Schema</th>
-                <th style={{ width: '25%' }}>
-                  {category === 'queries' ? 'SQL 预览' : '结构摘要'}
-                </th>
-                <th className="is-num" style={{ width: '18%' }}>
-                  {category === 'tables'
-                    ? '估计行数'
-                    : category === 'indexes' || category === 'triggers'
+          category === 'tables' ? (
+            <table className="rv-objects-table">
+              <thead>
+                <tr>
+                  <th style={{ width: '24%' }}>名称</th>
+                  <th className="is-num" style={{ width: '9%' }}>行</th>
+                  <th className="is-num" style={{ width: '12%' }}>数据长度</th>
+                  <th style={{ width: '11%' }}>引擎</th>
+                  <th style={{ width: '19%' }}>修改日期</th>
+                  <th style={{ width: '25%' }}>注释</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((item) => {
+                  const isSelected = selectedId === item.id;
+                  return (
+                    <tr
+                      key={item.id}
+                      className={isSelected ? 'is-selected' : ''}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSelectItem(item);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenItem(item);
+                      }}
+                      onContextMenu={(e) => openContextMenuForItem(e, item)}
+                    >
+                      <td>
+                        <div className="rv-objects-name-cell">
+                          {renderCategoryIcon(item.category, 15)}
+                          <span className="rv-truncate" title={item.name}>
+                            {item.name}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="is-num">{item.rowCountText}</td>
+                      <td className="is-num">{item.dataLengthText}</td>
+                      <td>{item.engineText}</td>
+                      <td className="rv-muted">{item.updateTimeText}</td>
+                      <td title={item.commentText || undefined}>{item.commentText}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          ) : (
+            <table className="rv-objects-table">
+              <thead>
+                <tr>
+                  <th style={{ width: '36%' }}>名称</th>
+                  <th style={{ width: '16%' }}>
+                    {category === 'indexes' || category === 'triggers'
                       ? '所属表'
                       : category === 'queries'
                         ? '更新时间'
-                        : '详情'}
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((item) => {
-                const isSelected = selectedId === item.id;
-                return (
-                  <tr
-                    key={item.id}
-                    className={isSelected ? 'is-selected' : ''}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSelectItem(item);
-                    }}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      handleOpenItem(item);
-                    }}
-                    onContextMenu={(e) => openContextMenuForItem(e, item)}
-                  >
-                    <td>
-                      <div className="rv-objects-name-cell">
-                        {renderCategoryIcon(item.category, 14)}
-                        <span className="rv-truncate mono" title={item.name}>
-                          {item.name}
-                        </span>
-                      </div>
-                    </td>
-                    <td className="rv-muted">{item.typeLabel}</td>
-                    <td className="mono rv-muted">{item.schema}</td>
-                    <td className="mono rv-muted" title={item.detailPrimary}>
-                      {item.detailPrimary}
-                    </td>
-                    <td className="is-num mono">
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                        <span className="rv-muted">{item.detailSecondary}</span>
-                        <span className="rv-objects-row-actions">
-                          <button
-                            type="button"
-                            className="rv-icon-btn-xs"
-                            title="打开"
-                            aria-label={`打开 ${item.name}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleOpenItem(item);
-                            }}
-                          >
-                            <IconPlay size={11} />
-                          </button>
-                          {item.category === 'tables' && (
-                            <button
-                              type="button"
-                              className="rv-icon-btn-xs"
-                              title="设计表"
-                              aria-label={`设计 ${item.name}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onDesignTable(item.name);
-                              }}
-                            >
-                              <IconEdit size={11} />
-                            </button>
-                          )}
-                        </span>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                        : '类型'}
+                  </th>
+                  <th style={{ width: '32%' }}>
+                    {category === 'queries' ? 'SQL 预览' : '结构摘要'}
+                  </th>
+                  {!effectiveSchema && <th style={{ width: '16%' }}>数据库</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((item) => {
+                  const isSelected = selectedId === item.id;
+                  return (
+                    <tr
+                      key={item.id}
+                      className={isSelected ? 'is-selected' : ''}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSelectItem(item);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenItem(item);
+                      }}
+                      onContextMenu={(e) => openContextMenuForItem(e, item)}
+                    >
+                      <td>
+                        <div className="rv-objects-name-cell">
+                          {renderCategoryIcon(item.category, 15)}
+                          <span className="rv-truncate" title={item.name}>
+                            {item.name}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="rv-muted">
+                        {category === 'indexes' ||
+                        category === 'triggers' ||
+                        category === 'queries'
+                          ? item.detailSecondary
+                          : item.typeLabel}
+                      </td>
+                      <td className="rv-muted" title={item.detailPrimary}>
+                        {item.detailPrimary}
+                      </td>
+                      {!effectiveSchema && <td className="rv-muted">{item.schema}</td>}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )
         ) : viewMode === 'list' ? (
           <div className="rv-objects-list-grid">
             {items.map((item) => {
@@ -783,11 +776,8 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
                   onContextMenu={(e) => openContextMenuForItem(e, item)}
                 >
                   <span className="rv-objects-name-cell">
-                    {renderCategoryIcon(item.category, 14)}
-                    <span className="rv-truncate mono">{item.name}</span>
-                  </span>
-                  <span className="rv-muted mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
-                    {item.detailSecondary}
+                    {renderCategoryIcon(item.category, 15)}
+                    <span className="rv-truncate">{item.name}</span>
                   </span>
                 </button>
               );
@@ -813,12 +803,11 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
                   onContextMenu={(e) => openContextMenuForItem(e, item)}
                 >
                   <span className="rv-objects-tile-icon">
-                    {renderCategoryIcon(item.category, 26)}
+                    {renderCategoryIcon(item.category, 32)}
                   </span>
-                  <span className="rv-objects-tile-name mono" title={item.name}>
+                  <span className="rv-objects-tile-name" title={item.name}>
                     {item.name}
                   </span>
-                  <span className="rv-objects-tile-meta mono">{item.detailPrimary}</span>
                 </button>
               );
             })}
@@ -826,13 +815,44 @@ export const ObjectsBrowserPane: React.FC<ObjectsBrowserPaneProps> = ({
         )}
       </div>
 
-      {/* Bottom Summary Strip */}
-      <div className="rv-objects-footer mono">
+      {/* Navicat Bottom Strip: Quiet Count Left + Flat 3-Icon View Switcher Right */}
+      <div className="rv-objects-footer">
         <span>
-          {items.length} 个{categoryDefs.find((c) => c.key === category)?.label ?? '对象'}
-          {selectedItem ? ` · 已选 ${selectedItem.name}` : ' · 双击打开，右键查看更多操作'}
+          {items.length} {catLabel}
+          {effectiveSchema ? ` · ${effectiveSchema}` : ''}
         </span>
-        <span>{viewMode === 'details' ? '详细信息' : viewMode === 'list' ? '列表' : '图标'}</span>
+        <div className="rv-objects-view-switch" role="group" aria-label="对象视图模式">
+          <button
+            type="button"
+            className={`rv-objects-view-btn ${viewMode === 'grid' ? 'is-active' : ''}`}
+            onClick={() => setViewMode('grid')}
+            title="图标视图"
+            aria-label="图标视图"
+            aria-pressed={viewMode === 'grid'}
+          >
+            <IconLayoutGrid size={12} />
+          </button>
+          <button
+            type="button"
+            className={`rv-objects-view-btn ${viewMode === 'list' ? 'is-active' : ''}`}
+            onClick={() => setViewMode('list')}
+            title="列表视图"
+            aria-label="列表视图"
+            aria-pressed={viewMode === 'list'}
+          >
+            <IconList size={12} />
+          </button>
+          <button
+            type="button"
+            className={`rv-objects-view-btn ${viewMode === 'details' ? 'is-active' : ''}`}
+            onClick={() => setViewMode('details')}
+            title="详细信息视图"
+            aria-label="详细信息视图"
+            aria-pressed={viewMode === 'details'}
+          >
+            <IconColumns size={12} />
+          </button>
+        </div>
       </div>
 
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />

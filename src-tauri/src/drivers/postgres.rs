@@ -816,6 +816,70 @@ async fn collect_pg_tables(
             });
     }
 
+    #[derive(Default)]
+    struct PgTableStats {
+        row_count_estimate: Option<u64>,
+        data_length_bytes: Option<u64>,
+        engine: Option<String>,
+        comment: Option<String>,
+    }
+
+    let mut stats_by_table: BTreeMap<(String, String), PgTableStats> = BTreeMap::new();
+    let pg_stat_rows = sqlx::query(
+        "SELECT n.nspname::text,
+                c.relname::text,
+                COALESCE(s.n_live_tup, GREATEST(c.reltuples::bigint, 0)) AS est_rows,
+                pg_relation_size(c.oid) AS data_bytes,
+                am.amname::text AS access_method,
+                obj_description(c.oid, 'pg_class')::text AS table_comment
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+         LEFT JOIN pg_am am ON am.oid = c.relam
+         WHERE c.relkind IN ('r', 'p')
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND ($1::text IS NULL OR n.nspname = $1)",
+    )
+    .bind(filter_schema)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for row in pg_stat_rows {
+        let (Ok(s), Ok(t)) = (row.try_get::<String, _>(0), row.try_get::<String, _>(1)) else {
+            continue;
+        };
+        let row_count_estimate = row
+            .try_get::<Option<i64>, _>(2)
+            .ok()
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok());
+        let data_length_bytes = row
+            .try_get::<Option<i64>, _>(3)
+            .ok()
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok());
+        let engine = row
+            .try_get::<Option<String>, _>(4)
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty());
+        let comment = row
+            .try_get::<Option<String>, _>(5)
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty());
+        stats_by_table.insert(
+            (s, t),
+            PgTableStats {
+                row_count_estimate,
+                data_length_bytes,
+                engine,
+                comment,
+            },
+        );
+    }
+
     let col_rows = sqlx::query(
         "SELECT c.table_schema::text,
                 c.table_name::text,
@@ -872,12 +936,19 @@ async fn collect_pg_tables(
             let fks = fks_by_table
                 .remove(&(schema.clone(), name.clone()))
                 .unwrap_or_default();
+            let stats = stats_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
             TableMeta {
                 schema: Some(schema),
                 name,
                 columns,
                 foreign_keys: fks,
-                row_count_estimate: None,
+                row_count_estimate: stats.row_count_estimate,
+                data_length_bytes: stats.data_length_bytes,
+                engine: stats.engine,
+                update_time: None,
+                comment: stats.comment,
             }
         })
         .collect())

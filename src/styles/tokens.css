@@ -164,77 +164,77 @@
 :root[data-theme='light'] {
   color-scheme: light;
 
-  /* Light Theme: Navicat 17 Authentic macOS Native Depth */
+  /* Light Theme: Navicat 17 Airy Pure-White Calm & Whisper Hairlines */
   --bg-canvas: #FFFFFF;
   --bg-surface: #FFFFFF;
-  --bg-chrome: #ECEEF2;
-  --bg-chrome-grad: linear-gradient(180deg, #F9FAFC 0%, #E7EAF0 100%);
-  --bg-header-grad: linear-gradient(180deg, #F8F9FB 0%, #ECEFF4 100%);
-  --bg-sidebar: #EAECEF;
-  --bg-panel: #F3F5F8;
-  --bg-tabbar: #DCE0E8;
-  --bg-tab-hover: rgba(15, 23, 42, 0.065);
-  --bg-elevated: #ECEFF4;
-  --bg-hover: rgba(15, 23, 42, 0.06);
-  --bg-active: #D5E6FA;
+  --bg-chrome: #F4F5F7;
+  --bg-chrome-grad: linear-gradient(180deg, #F8F9FB 0%, #F1F3F6 100%);
+  --bg-header-grad: #FFFFFF;
+  --bg-sidebar: #FFFFFF;
+  --bg-panel: #F7F8FA;
+  --bg-tabbar: #F2F4F7;
+  --bg-tab-hover: rgba(15, 23, 42, 0.045);
+  --bg-elevated: #F2F4F7;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: #E6F0FD;
   --bg-input: #FFFFFF;
-  --bg-zebra: #F7F9FC;
-  --bg-selected-row: #DCEBFC;
-  --bg-floating: rgba(255, 255, 255, 0.97);
-  --bg-backdrop: rgba(15, 23, 42, 0.28);
+  --bg-zebra: #FAFBFC;
+  --bg-selected-row: #E6F0FD;
+  --bg-floating: rgba(255, 255, 255, 0.98);
+  --bg-backdrop: rgba(15, 23, 42, 0.24);
 
-  /* Navicat Iconic Solid macOS Blue Selection Bar (Tree & Objects) */
+  /* Navicat Selection Bar (Tree & Objects) */
   --nv-select-bg: #1B73E8;
   --nv-select-bg-hover: #1565D0;
   --nv-select-fg: #FFFFFF;
   --nv-select-fg-muted: rgba(255, 255, 255, 0.84);
 
-  /* Crisp Native Borders */
-  --border-subtle: #E2E5EC;
-  --border-default: #C9CFD9;
-  --border-strong: #AEB6C5;
-  --border-chrome-bottom: #BFC6D2;
-  --chrome-specular: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  /* Whisper Native Hairline Borders */
+  --border-subtle: #ECEEF2;
+  --border-default: #E2E5EC;
+  --border-strong: #CBD2DF;
+  --border-chrome-bottom: #E0E3EA;
+  --chrome-specular: inset 0 1px 0 rgba(255, 255, 255, 0.92);
 
-  /* Text Hierarchy (WCAG AA >= 4.5:1) */
-  --text-primary: #1A1D24;
-  --text-secondary: #485060;
-  --text-muted: #656E7F;
+  /* Text Hierarchy (WCAG AA >= 4.5:1 on #FFFFFF) */
+  --text-primary: #1F2329;
+  --text-secondary: #4E5969;
+  --text-muted: #6B7280;
 
   /* Navicat Accents */
   --accent: #1B73E8;
   --accent-primary: #1B73E8;
   --accent-hover: #1462CA;
-  --accent-soft: #E2EEFC;
-  --accent-border: #99C2F5;
-  --accent-text: #135EC2;
-  --focus-ring: 0 0 0 2px rgba(27, 115, 232, 0.28);
+  --accent-soft: #EBF3FE;
+  --accent-border: #B3D1FA;
+  --accent-text: #1560C4;
+  --focus-ring: 0 0 0 2px rgba(27, 115, 232, 0.24);
 
   /* Navicat Signature Emerald Green */
   --ok: #1D9B56;
-  --ok-soft: rgba(29, 155, 86, 0.11);
-  --ok-border: rgba(29, 155, 86, 0.36);
+  --ok-soft: rgba(29, 155, 86, 0.09);
+  --ok-border: rgba(29, 155, 86, 0.30);
   --ok-text: #157D43;
 
   /* Safety Amber */
   --warn: #D97706;
-  --warn-soft: rgba(217, 119, 6, 0.11);
-  --warn-border: rgba(217, 119, 6, 0.42);
+  --warn-soft: rgba(217, 119, 6, 0.09);
+  --warn-border: rgba(217, 119, 6, 0.36);
   --warn-text: #B45309;
 
-  --stage-edit-bg: rgba(217, 119, 6, 0.09);
-  --stage-edit-border: rgba(217, 119, 6, 0.62);
+  --stage-edit-bg: rgba(217, 119, 6, 0.08);
+  --stage-edit-border: rgba(217, 119, 6, 0.56);
 
   /* Destructive Red */
   --danger: #DC2626;
-  --danger-soft: rgba(220, 38, 38, 0.09);
-  --danger-border: rgba(220, 38, 38, 0.36);
+  --danger-soft: rgba(220, 38, 38, 0.08);
+  --danger-border: rgba(220, 38, 38, 0.32);
   --danger-text: #C51C1C;
 
   /* Info */
   --info: #1B73E8;
-  --info-soft: #E2EEFC;
-  --info-text: #135EC2;
+  --info-soft: #EBF3FE;
+  --info-text: #1560C4;
 
   /* Navicat Duotone Icon Palette (Light — Rich, Vibrant, Tactile) */
   --nv-duotone-conn-fill: #D5F3E3;

@@ -299,9 +299,21 @@ pub struct TableMeta {
     pub columns: Vec<ColumnMeta>,
     #[serde(default)]
     pub foreign_keys: Vec<ForeignKeyMeta>,
-    /// Approximate or exact row count for sidebar display (never included in `schema_hash`).
+    /// Approximate or exact row count for sidebar / Objects display (never included in `schema_hash`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_count_estimate: Option<u64>,
+    /// Data length in bytes (e.g., MySQL DATA_LENGTH / PG pg_relation_size).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_length_bytes: Option<u64>,
+    /// Storage engine (e.g., InnoDB / MyISAM / heap / SQLite).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Last modification timestamp formatted as `YYYY-MM-DD HH:MM:SS` when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_time: Option<String>,
+    /// Table comment / description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
